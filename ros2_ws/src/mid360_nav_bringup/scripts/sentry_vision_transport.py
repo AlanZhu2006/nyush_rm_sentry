@@ -158,6 +158,7 @@ class SharedVisionTransport:
     def __init__(self, path='/tmp/nyush-rm-sentry-vision'):
         self.path = path; self.master = None; self.inode = None
         self.tx = TxQueue(); self.output = TxQueue()
+        self.pty_restarts = 0
         self.parser = MixedParser(); self.commands = MixedParser(True)
         self.status = None; self.status_time = None; self.telemetry_time = None
         self.work_mode = None
@@ -275,6 +276,20 @@ class SharedVisionTransport:
             self.commands.clear()
             self.release(now)
         try: self.output.flush(lambda data: os.write(self.master, data), now)
+        except TimeoutError:
+            # Nobody is draining the PTY (no vision client, or a stuck one), so a
+            # frame stayed half written. That is a vision-link fault: rebuild only
+            # the PTY. Letting it propagate used to drop the MCU USB link too,
+            # every ~19 s whenever no vision client was running.
+            self._restart_pty(now)
         except OSError as error:
             if error.errno != errno.EIO: raise
             self.output.clear(); self.release(now)
+
+    def _restart_pty(self, now):
+        self.release(now)
+        self.close(); self.output.clear(); self.commands.clear()
+        self.client_seen = False
+        self.command_time = self.command_fragment_time = None
+        self.pty_restarts += 1
+        self._create()
