@@ -25,6 +25,15 @@ typedef enum
 #define DM_BOOTSTRAP_STEP_INTERVAL_MS 5u
 #define DM_BOOTSTRAP_RETRY_INTERVAL_MS 50u
 
+static uint16_t DMMotorCanBusNumber(const FDCAN_HandleTypeDef *handle)
+{
+    if (handle == &hfdcan1)
+        return 1u;
+    if (handle == &hfdcan2)
+        return 2u;
+    return handle == &hfdcan3 ? 3u : 0u;
+}
+
 static const char *DMMotorCanLecString(uint32_t lec)
 {
     switch (lec & 0x7u)
@@ -98,7 +107,7 @@ static uint32_t DMMotorModeOffset(DMMotor_Control_Mode_e mode)
     switch (mode)
     {
     case DM_MOTOR_CONTROL_SPEED:
-        return 0x200u;
+        return DM_SPEED_CONTROL_CAN_OFFSET;
     case DM_MOTOR_CONTROL_MIT:
     default:
         return 0x000u;
@@ -252,6 +261,17 @@ static void DMMotorDecode(CANInstance *motor_can)
     DMMotorInstance *motor = (DMMotorInstance *)motor_can->id;
     DM_Motor_Measure_s *measure = &(motor->measure); // 将can实例中保存的id转换成电机实例的指针
 
+    /* ESC_ID readback is diagnostic data, not motion feedback. */
+    const uint16_t probe_id = motor->esc_id_probe_target;
+    if (probe_id != 0u && motor_can->rx_len == 8u &&
+        rxbuff[0] == (uint8_t)probe_id && rxbuff[1] == (uint8_t)(probe_id >> 8) &&
+        rxbuff[2] == 0x33u && rxbuff[3] == 8u)
+    {
+        if (rxbuff[4] == rxbuff[0] && rxbuff[5] == rxbuff[1] && rxbuff[6] == 0u && rxbuff[7] == 0u)
+            ++motor->esc_id_reply_count;
+        return;
+    }
+
     DaemonReload(motor->motor_daemon);
 
     measure->last_position = measure->position;
@@ -288,10 +308,35 @@ uint8_t DMMotorIsEnabled(const DMMotorInstance *motor)
                      motor->measure.state == DM_MOTOR_STATE_ENABLED);
 }
 
+void DMMotorReadEscId(DMMotorInstance *motor, uint16_t probe_id)
+{
+    if (motor == NULL || motor->motor_can_instace == NULL || motor->stop_flag != MOTOR_STOP ||
+        probe_id == 0u || probe_id > 0x7ffu)
+        return;
+
+    const CANInstance *motor_can = motor->motor_can_instace;
+    motor->esc_id_probe_target = probe_id;
+    /* Keep this request separate from the motor task's transmit buffer. */
+    CANInstance request = {
+        .can_handle = motor_can->can_handle,
+        .txconf = {
+            .Identifier = 0x7FFu,
+            .IdType = FDCAN_STANDARD_ID,
+            .TxFrameType = FDCAN_DATA_FRAME,
+            .DataLength = FDCAN_DLC_BYTES_8,
+            .ErrorStateIndicator = FDCAN_ESI_ACTIVE,
+            .BitRateSwitch = FDCAN_BRS_OFF,
+            .FDFormat = FDCAN_CLASSIC_CAN,
+            .TxEventFifoControl = FDCAN_NO_TX_EVENTS,
+        },
+        .tx_buff = {(uint8_t)probe_id, (uint8_t)(probe_id >> 8), 0x33u, 8u},
+    };
+    (void)CANTransmit(&request, 0.0f);
+}
+
 static void DMMotorLostCallback(void *motor_ptr)
 {
     DMMotorInstance *motor = (DMMotorInstance *)motor_ptr;
-    uint16_t can_bus = motor->motor_can_instace->can_handle == &hfdcan1 ? 1u : 2u;
 
     if (motor->stop_flag == MOTOR_STOP)
     {
@@ -301,6 +346,7 @@ static void DMMotorLostCallback(void *motor_ptr)
 
     if (motor->ever_online && !motor->offline_reported)
     {
+        uint16_t can_bus = DMMotorCanBusNumber(motor->motor_can_instace->can_handle);
         LOGWARNING("[dmmotor] motor lost, can bus [%d], tx id [0x%x]",
                    can_bus,
                    motor->motor_can_instace->tx_id);
@@ -420,7 +466,7 @@ void DMMotorLogDebug(DMMotorInstance *motor)
         return;
 
     CANGetDebugInfo(motor->motor_can_instace->can_handle, &can_debug);
-    can_bus = motor->motor_can_instace->can_handle == &hfdcan1 ? 1u : 2u;
+    can_bus = DMMotorCanBusNumber(motor->motor_can_instace->can_handle);
     ecr = can_debug.esr;
     psr = can_debug.msr;
     lec = psr & 0x7u;
