@@ -47,7 +47,10 @@ class ProcessManager:
         self._lock = threading.Lock()
         self._closed = False
 
-    def start(self, key: str, args: list[str], env_overrides: dict[str, str] | None = None) -> None:
+    def start(
+        self, key: str, args: list[str], env_overrides: dict[str, str] | None = None,
+        *, pass_fds: tuple[int, ...] = (),
+    ) -> None:
         with self._lock:
             if self._closed:
                 raise RuntimeError('Process manager is closed')
@@ -62,6 +65,7 @@ class ProcessManager:
                 [runner, '--justfile', str(self._project / 'justfile'), *args],
                 cwd=self._project, env=env, stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
+                pass_fds=pass_fds,
             )
             self._processes[key] = process
             if process.stdout is not None:

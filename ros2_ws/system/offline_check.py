@@ -50,7 +50,7 @@ def main():
     vision_port = Path(vision_directory.name) / 'vision'
     rclpy.init(args=[
         '--ros-args', '-p', f'port:={port}', '-p', f'vision_pty:={vision_port}',
-        '-p', 'telemetry_reconnect_timeout_s:=5.0',
+        '-p', 'telemetry_reconnect_timeout_s:=15.0',
     ])
     vision_fd = None
     nodes = []
@@ -71,9 +71,13 @@ def main():
         client.create_subscription(Odometry, '/odom', odom_messages.append, 10)
         client.create_subscription(TFMessage, '/tf', transforms.append, 10)
         teleop_module = load_module('wasd_web_teleop')
-        teleop = teleop_module.BrowserTeleop(
-            topic='/cmd_vel_teleop', linear_speed=0.8, angular_speed=2.4,
-            watchdog_s=0.35, publish_rate_hz=30.0)
+
+        def make_teleop(angular_speed):
+            return teleop_module.BrowserTeleop(
+                topic='/cmd_vel_teleop', linear_speed=0.8, angular_speed=angular_speed,
+                watchdog_s=0.35, publish_rate_hz=30.0)
+
+        teleop = make_teleop(2.4)
         nodes.append(teleop)
         manual_overrides = []
         client.create_subscription(
@@ -118,7 +122,7 @@ def main():
         def nav_frame(body):
             return body + struct.pack('<H', binascii.crc_hqx(body, 0xffff))
 
-        def aim_telemetry(sequence, time_ms, flags):
+        def head_telemetry(sequence, time_ms, flags):
             return nav_frame(struct.pack(
                 '<2sBBHIHfffhB', b'\xa5\x5a', 1, 0x82,
                 sequence, time_ms, 1234, 0.0, 0.0, 0.0, 0, flags,
@@ -141,17 +145,17 @@ def main():
               'controller vision status and telemetry cross the shared PTY')
 
         teleop.control_state.claim('offline-check-client')
-        os.write(master_fd, aim_telemetry(1, 900, 0x01))
+        os.write(master_fd, head_telemetry(1, 900, 0x01))
         spin(0.06)
         frames.clear()
         accepted, _, _ = teleop.control_state.update(
-            'offline-check-client', 0, False, ['j'], 1.0, small_yaw_armed=True)
+            'offline-check-client', 0, False, ['j'], 1.0, head_yaw_armed=True)
         spin(0.15)
         check(accepted and (600, 0, 0, 1) in commands_of_type(0x02),
-              'fresh controller limit feedback allows the browser small-yaw command')
+              'fresh controller limit feedback allows the browser head-yaw command')
         check(all(command == (0, 0, 0, 0) for command in commands_of_type(0x01)),
               'gimbal-only command leaves chassis disabled')
-        os.write(master_fd, aim_telemetry(2, 925, 0x03))
+        os.write(master_fd, head_telemetry(2, 925, 0x03))
         frames.clear()
         spin(0.08)
         check(commands_of_type(0x02)[-1][:3] == (0, 0, 0),
@@ -164,7 +168,7 @@ def main():
               'browser chassis motion publishes manual takeover')
         spin(0.48)
         check(not teleop.control_state.snapshot()['armed']
-              and not teleop.control_state.snapshot()['small_yaw_armed']
+              and not teleop.control_state.snapshot()['head_yaw_armed']
               and not manual_overrides[-1].data,
               'browser watchdog releases manual control')
 
@@ -198,6 +202,90 @@ def main():
         spin(0.40)
         check(commands_of_type(0x01) and commands_of_type(0x01)[-1] == (0, 0, 0, 0),
               'stale ROS input disables the controller command')
+
+        teleop_twists = []
+
+        def relay_teleop(message):
+            teleop_twists.append((message.linear.x, message.linear.y, message.angular.z))
+            commands.publish(message)
+
+        relay = client.create_subscription(Twist, '/cmd_vel_teleop', relay_teleop, 10)
+        owner = 'offline-spin-client'
+        sequence = -1
+        teleop.control_state.claim(owner)
+
+        def hold(*keys, speed_scale=1.0, spin_enabled=False):
+            nonlocal sequence
+            sequence += 1
+            accepted, reason, _ = teleop.control_state.update(
+                owner, sequence, True, list(keys), speed_scale, spin_enabled=spin_enabled,
+            )
+            if not accepted:
+                raise RuntimeError(f'Lost browser ownership during held-spin test: {reason}')
+
+        for keys in (('q',), ('e',), ('q', 'e')):
+            hold(*keys, speed_scale=0.2)
+            spin(0.13)
+            check(teleop_twists and teleop_twists[-1] == (0.0, 0.0, 0.50)
+                  and commands_of_type(0x01)[-1] == (0, 0, 500, 1),
+                  f'{"/".join(keys).upper()} sends pure +0.50 rad/s on ROS and USB')
+        check(manual_overrides[-1].data and not (wheel_messages or odom_messages),
+              'held spin signals navigation manual takeover without odometry')
+
+        start = len(teleop_twists)
+        deadline = time.monotonic() + math.pi / 0.50 + 0.15
+        while time.monotonic() < deadline:
+            hold('q', 'e', 'w', 'a')
+            spin(0.12)
+        check(teleop_twists[start:] and all(twist == (0.0, 0.0, 0.50) for twist in teleop_twists[start:])
+              and not (commands_of_type(0x02)[-1][3] & 0x02),
+              'held spin suppresses translation beyond a half-turn command duration without lower-yaw spin')
+        hold('w')
+        spin(0.13)
+        check(teleop_twists[-1] == (0.8, 0.0, 0.0), 'releasing Q/E restores held W translation')
+        hold('q', 'e')
+        spin(0.13)
+        stops.publish(Bool(data=True))
+        hold('q', 'e')
+        spin(0.13)
+        check(teleop_twists[-1] == (0.0, 0.0, 0.0) and commands_of_type(0x01)[-1] == (0, 0, 0, 0),
+              'emergency stop suppresses the held spin on ROS and USB')
+        stops.publish(Bool(data=False))
+        hold('e')
+        spin(0.13)
+        check(teleop_twists[-1] == (0.0, 0.0, 0.0) and commands_of_type(0x01)[-1][:3] == (0, 0, 0),
+              'clearing emergency stop does not replay an existing spin hold')
+        hold()
+        spin(0.13)
+        hold('q')
+        spin(0.13)
+        check(teleop_twists[-1] == (0.0, 0.0, 0.50), 'releasing both keys allows a new spin after emergency stop')
+        hold()
+        spin(0.13)
+        check(teleop_twists[-1] == (0.0, 0.0, 0.0) and commands_of_type(0x01)[-1][:3] == (0, 0, 0),
+              'releasing Q/E with no other drive key sends zero speed')
+        hold('w', spin_enabled=True)
+        spin(0.13)
+        check(teleop_twists[-1] == (0.8, 0.0, 0.50) and commands_of_type(0x02)[-1][3] & 0x02,
+              'B mode retains translation and its lower-yaw spin request')
+        hold('q', 'w', spin_enabled=True)
+        spin(0.13)
+        check(teleop_twists[-1] == (0.0, 0.0, 0.50) and commands_of_type(0x02)[-1][3] & 0x02,
+              'Q takes precedence over B-mode translation without changing the gimbal request')
+
+        executor.remove_node(teleop)
+        nodes.remove(teleop)
+        teleop.destroy_node()
+        teleop = make_teleop(0.25)
+        nodes.append(teleop)
+        executor.add_node(teleop)
+        sequence = -1
+        teleop.control_state.claim(owner)
+        hold('e')
+        spin(0.18)
+        check(teleop_twists[-1] == (0.0, 0.0, 0.25) and commands_of_type(0x01)[-1] == (0, 0, 250, 1),
+              'held spin honors a lower configured angular limit')
+        client.destroy_subscription(relay)
 
         def telemetry(sequence, time_ms, corrupt=False):
             # Encoder order is LF, RF, RR, LR in the wire protocol.

@@ -2,7 +2,7 @@
 """Bounded shared SP/nav USB transport; deliberately independent of ROS/serial.
 
 SP29: <2sB6fH (yaw,yaw rate,yaw accel,pitch,pitch rate,pitch accel).
-SP43: <2sB9fHH (wxyz,yaw,yaw rate,pitch,pitch rate,bullet speed,count,crc).
+SP43: <2sB9fHH (wxyz,yaw,yaw rate,pitch,pitch rate,piece speed,count,crc).
 SC12: <2sBBBBHHH (version,caps,flags,last mode,accepted,rejected,crc).
 SP angles retain legacy right/up signs; this bridge performs no conversion.
 """
@@ -103,7 +103,7 @@ class MixedParser:
                     if len(self.buffer) < 4: break
                     packet_type = self.buffer[3]
                     if self.buffer[2] == 1 and packet_type in (0x81, 0x82):
-                        size, kind = 29, ('nav' if packet_type == 0x81 else 'aim')
+                        size, kind = 29, ('nav' if packet_type == 0x81 else 'head')
                 if not size:
                     self._consume(1); self.discarded += 1; continue
                 if len(self.buffer) < size: break

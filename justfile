@@ -241,7 +241,13 @@ logger-cli *args:
 # Ensure python env/deps, then serve the RTT dashboard and WebSocket on LAN port 8765.
 # Extra args pass-through: just logger --serial 69655005
 logger *args:
-  just _py scripts/dashboard/rtt_ws_bridge.py --dashboard-channel 1 --log-channel 0 --ws-host 0.0.0.0 --ws-port 8765 --http-host 0.0.0.0 --http-port 8765 {{args}}
+  @runner=(just _py scripts/dashboard/rtt_ws_bridge.py --dashboard-channel 1 --log-channel 0 --ws-host 0.0.0.0 --ws-port 8765 --http-host 0.0.0.0 --http-port 8765 {{args}}); \
+  if [[ "$(uname -s)" == Linux && -x /usr/bin/sg && " $(id -Gn) " != *" plugdev "* && \
+        " $(id -Gn "$(id -un)") " == *" plugdev "* ]]; then \
+    group_command="$(python3 -c 'import shlex, sys; print("exec " + shlex.join(sys.argv[1:]))' "${runner[@]}")"; \
+    exec /usr/bin/sg plugdev -c "${group_command}"; \
+  fi; \
+  exec "${runner[@]}"
 
 # Ensure python env/deps, then run interactive vision serial tool.
 vision *args:
@@ -262,6 +268,34 @@ map *args:
     echo "Mapping launcher not found: ${launcher}" >&2; exit 2; \
   fi; \
   exec "${launcher}" {{args}}
+
+# Start the two LiDARs and static transforms for stationary inspection.
+sensors:
+  #!/usr/bin/env bash
+  set -eo pipefail
+  workspace="${ROBOT_WS:-$HOME/robot_ws}"
+  ros_setup="${ROS_SETUP:-/opt/ros/${ROS_DISTRO:-humble}/setup.bash}"
+  stack_lock="${MID360_STACK_LOCK:-$workspace/.mid360_mapping_navigation.lock}"
+  mount_file="${MID360_SENSOR_MOUNT_FILE:-$workspace/install/mid360_nav_bringup/share/mid360_nav_bringup/config/secondary_mount_candidate.yaml}"
+  if [[ ! -r "$ros_setup" || ! -r "$workspace/install/setup.bash" || ! -r "$mount_file" ]]; then
+    printf 'ROS setup or the secondary LiDAR mount file is missing for %s\n' "$workspace" >&2
+    exit 2
+  fi
+  source "$ros_setup"
+  source "$workspace/install/setup.bash"
+  export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-42}" RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}" ROS_LOCALHOST_ONLY=1
+  ulimit -c 0
+  command=(ros2 launch mid360_nav_bringup sensors.launch.py "dual_lidar_mount_file:=$mount_file" use_scan:=false)
+  inherited="${MID360_STACK_LOCK_FD:-}"
+  if [[ -n "$inherited" ]]; then
+    if [[ ! "$inherited" =~ ^[0-9]+$ || ! "$stack_lock" -ef "/proc/$$/fd/$inherited" ]] ||
+       ! flock -n -E 75 "$inherited"; then
+      printf 'Could not inherit the workspace lock.\n' >&2
+      exit 75
+    fi
+    exec "${command[@]}"
+  fi
+  exec flock -n -E 75 -F "$stack_lock" "${command[@]}"
 
 # Start the Foxglove operator backend on localhost:8766.
 foxglove:
@@ -434,8 +468,8 @@ vision-protocol-check:
 vision-bridge-check:
   python3 scripts/diagnostics/check_vision_bridge.py
 
-small-yaw-check:
-  just _py scripts/diagnostics/check_small_yaw_control.py
+head-yaw-check:
+  just _py scripts/diagnostics/check_head_yaw_control.py
 
 # Own USB for this checkout and expose the shared SP vision PTY.
 # Do not run alongside another navigation bridge owning the same USB device.

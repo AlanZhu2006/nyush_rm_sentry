@@ -1,17 +1,20 @@
-# NYUSH Sentry 操作台
+# NYUSH Sentry Console
 
-使用 Foxglove 面板管理建图、导航、手动底盘和 RTT 日志。连接 Sentry 的 Foxglove WebSocket 后，在布局中添加 **NYUSH Sentry 操作台**。
+Add **NYUSH Sentry Console** to a Foxglove layout. The console has three workspaces:
 
-在 3D 面板用 **2D Pose** 选定目标，然后回到操作台点击 **执行目标**。使用 **取消目标** 清除待执行的目标或取消正在执行的目标。
+- **Map & Navigation** shows the live ROS occupancy grid and same-frame paths. Open the native Foxglove 3D view for the available LiDAR clouds and the 2D Pose tool. A separate action in the console confirms a staged goal.
+- **Logs** shows actual and target wheel RPM, power, voltage, and process messages. Filter the log by source or search its text.
+- **WASD** shows the chassis control lease, direction controls, and per-wheel feedback. The standalone demo includes a local Head Yaw preview.
 
-取得手动控制后，可按住方向按钮，或聚焦 **键盘控制** 后同时按住空格和 WASD 或 QE。结束操作时点击 **停止并释放**。
+The standalone demo uses simulated scans and signals. It can display the scan returns separately from the derived 2D occupancy grid and 3D voxels.
 
-在本目录构建扩展包。
+Build both deliverables from this directory:
 
 ```sh
 npm ci
 npm run check
 npm run package
+python3 scripts/build-demo.py
 ```
 
-后端安装与连接步骤见源码仓库中的 `ros2_ws/foxglove/README.md`。扩展包包含项目的 MIT 许可证和第三方声明。
+See the project checkout's `ros2_ws/foxglove/README.md` for the gateway setup.

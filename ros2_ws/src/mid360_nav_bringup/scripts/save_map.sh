@@ -49,40 +49,6 @@ if [ "$#" -ne 0 ]; then
   exit 2
 fi
 
-if ! service_list="$(timeout 5 ros2 service list --no-daemon --spin-time 0.5)"; then
-  echo "Error: could not discover the active ROS map save service." >&2
-  exit 1
-fi
-if grep -qx /dual_map_save <<<"$service_list"; then
-  map_mode=dual
-  map_node=/dual_mid360_map
-  map_service=/dual_map_save
-elif grep -qx /map_save <<<"$service_list"; then
-  map_mode=primary
-  map_node=/laser_mapping
-  map_service=/map_save
-  if ! pcd_save_state="$(timeout 5 ros2 param get "$map_node" pcd_save.pcd_save_en --hide-type)" ||
-     [ "$pcd_save_state" != "True" ]; then
-    echo "Error: FAST-LIO PCD saving is disabled and the dual map saver is unavailable." >&2
-    exit 1
-  fi
-else
-  echo "Error: no active FAST-LIO or dual MID-360 map save service." >&2
-  echo "Start mapping first with: just map $map_name" >&2
-  exit 1
-fi
-
-if ! producer_path="$(timeout 5 ros2 param get "$map_node" map_file_path --hide-type)"; then
-  echo "Error: could not read the output path from $map_node." >&2
-  exit 1
-fi
-if [[ "$producer_path" != /* ]] ||
-   [ "$(realpath -m -- "$(dirname -- "$producer_path")")/$(basename -- "$producer_path")" != "$pcd_path" ]; then
-  echo "Error: $map_node is saving to '$producer_path', but this save expects '$pcd_path'." >&2
-  echo "Use the same map name that started the mapping session." >&2
-  exit 1
-fi
-
 if ! pcd2pgm_prefix="$(ros2 pkg prefix pcd2pgm 2>/dev/null)"; then
   echo "Error: upstream pcd2pgm is not installed in $workspace_root/install." >&2
   echo "Build $workspace_root/src/pcd2pgm before saving a map." >&2
@@ -170,11 +136,12 @@ for file in "${map_files[@]}"; do
 done
 backup_complete=1
 
-echo ">>> Saving $map_mode PCD from $map_node"
-map_save_response="$(ros2 service call "$map_service" std_srvs/srv/Trigger '{}')"
-printf '%s\n' "$map_save_response"
-if [[ "$map_save_response" != *"success=True"* ]] || [ ! -s "$pcd_path" ]; then
-  echo "Error: $map_service did not save a new PCD at $pcd_path." >&2
+# Keep discovery, parameter validation and the save request in one short-lived
+# ROS node. The helper verifies the producer path before requesting a write.
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+if ! map_mode="$(python3 "$script_dir/request_map_save.py" "$pcd_path")" ||
+   [ ! -s "$pcd_path" ]; then
+  echo "Error: the map producer did not save a new PCD at $pcd_path." >&2
   exit 1
 fi
 
@@ -185,27 +152,15 @@ echo ">>> Filtering PCD and publishing the occupancy grid with upstream pcd2pgm"
   -p map_topic_name:="$map_topic" &
 pcd2pgm_pid=$!
 
-# pcd2pgm performs its PCL filters during node construction and publishes the
-# resulting transient-local map once per second. Wait for the first complete
-# map so map_saver_cli never races node startup on a large PCD.
-if ! timeout 60 ros2 topic echo "$map_topic" nav_msgs/msg/OccupancyGrid \
-    --once \
-    --qos-reliability reliable \
-    --qos-durability transient_local >/dev/null; then
-  if ! kill -0 "$pcd2pgm_pid" 2>/dev/null; then
-    wait "$pcd2pgm_pid" || true
-  fi
-  echo "Error: pcd2pgm did not publish $map_topic within 60 seconds." >&2
-  exit 1
-fi
-
+# Subscribe while the converter is still filtering. Transient-local durability
+# also covers a first grid published before the saver discovers the topic.
 echo ">>> Saving the filtered occupancy grid as Nav2 PGM/YAML"
 ros2 run nav2_map_server map_saver_cli \
   -t "$map_topic" \
   -f "$staged_base" \
   --fmt pgm \
   --mode trinary \
-  --ros-args -p save_map_timeout:=30.0
+  --ros-args -p map_subscribe_transient_local:=true -p save_map_timeout:=75.0
 
 stop_pcd2pgm
 pcd2pgm_pid=""

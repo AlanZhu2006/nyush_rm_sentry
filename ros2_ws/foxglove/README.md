@@ -1,6 +1,6 @@
 # Foxglove robot operator
 
-The NUC runs Foxglove Bridge and a workflow supervisor. The **NYUSH Sentry 操作台** panel uses them to start sessions, manage maps, reserve manual chassis control, and view RTT text. Native Foxglove panels display the ROS data.
+The NUC runs Foxglove Bridge and a workflow supervisor. The **NYUSH Sentry Console** panel uses them to start sessions, manage maps, reserve manual chassis control, and view RTT text. Native Foxglove panels display the ROS data.
 
 ## Install on the NUC
 
@@ -34,7 +34,7 @@ The service starts in idle mode. To start the user manager at boot before login,
 
 ## Connect
 
-Open the built `.foxe` file in Foxglove Desktop and add **NYUSH Sentry 操作台** and a **3D** panel to a layout. Foxglove requires a developer seat for local extensions.
+Open the built `.foxe` file in Foxglove Desktop and add **NYUSH Sentry Console** and a **3D** panel to a layout. Foxglove requires a developer seat for local extensions.
 
 Set up an SSH alias named `sentry-nuc` on the operator computer. Replace the example hostname and user with the ones for your installation in `~/.ssh/config`.
 
@@ -47,7 +47,7 @@ Host sentry-nuc
 If the extension archive is staged in the NUC user's data directory, copy it to the operator computer.
 
 ```bash
-scp sentry-nuc:.local/share/sentry-foxglove/nyushrobotics.sentry-operator-0.1.0.foxe .
+scp sentry-nuc:.local/share/sentry-foxglove/nyushrobotics.sentry-operator-0.1.3.foxe .
 ```
 
 Open the SSH tunnel on the operator computer and keep it running while connected.
@@ -62,13 +62,20 @@ In Foxglove choose **Foxglove WebSocket** and connect to `ws://127.0.0.1:8766`.
 
 | Task | Controls and data |
 | --- | --- |
-| Mapping | Enter a new map name, select Start mapping, and wait for a live dual-LiDAR cloud. In a 3D panel set the display frame to `camera_init`, then enable `/lidar/points_fused` and `/scan`. Select Save map to snapshot or Save and stop to close the session. |
-| Manual control | Reserve control in the operator panel. Hold the direction buttons or Space with WASD and Q/E in the focused control area. The NUC reuses the existing WASD control lease and 350 ms command watchdog. Releasing control sends a stop. Manual reservations also expire after the panel stops sending its heartbeat. |
+| Mapping | Enter a map name, select Start mapping, and wait for a live dual-LiDAR cloud. In a 3D panel set the display frame to `camera_init`, then enable `/lidar/points_fused` and `/scan`. Select Save map to snapshot or Save and stop to close the session. |
+| Manual control | Reserve control in the operator panel. Hold a direction button or Space with WASD in the focused control area. Hold Space with either Q or E to spin counterclockwise in place at up to 0.50 rad/s. Release both turn keys to return to the other active inputs. The NUC uses the WASD control lease and 350 ms command watchdog. Releasing control sends a stop. Manual reservations expire if the panel stops sending its heartbeat. |
 | Navigation | Select a saved map. In the navigation 3D panel use the `map` frame, an overhead view, `/map`, `/scan`, and `/plan`. A map is ready once ICP is localized and Nav2 is accepting goals. The controller telemetry indicator must also be live to send a goal. |
 | Initial pose and goals | In the 3D panel's **Publish** settings, set **2D pose estimate** to `/sentry/operator/initialpose` and **2D pose** to `/sentry/operator/goal`. Use the estimate if ICP needs an initial pose. Selecting a goal stages it in the operator panel. Confirm it with Send goal. Cancel goal cancels the owned Nav2 goal. |
 | RTT | Select Start RTT to attach the existing logger in its normal connection mode. Text appears in the operator panel. A missing or busy probe appears in the log. Add Plot series for `/sentry/operator/rtt/chassis_power_w.data`, `chassis_voltage_v.data`, `wheel_rpm.data[0]` and `wheel_target_rpm.data[0]` under the same prefix. Wheel indices 0–3 are left front, right front, left rear and right rear. |
 
+**Open 3D** uses `base_link` for sensor-only preview, `camera_init` during
+mapping, and `map` during navigation. Use `/lidar/points_fused` to inspect full
+dual-LiDAR coverage. The `/lidar/points_primary` and `/lidar/points_secondary`
+layers retain the 0.05–0.50 m obstacle height band in `base_link`.
+
 Mapping and navigation share the existing workspace lock. A terminal-owned session keeps that lock and must be stopped in its own terminal. The operator never takes over its process. A failed save keeps mapping running so it can be retried. Stop without saving is a separate confirmed action. End an active mapping session with the panel's Save and stop before stopping the user service.
+
+When you reuse a saved map name, the operator saves the new files in a temporary directory. A successful save replaces the files for that name and archives the previous set in `.foxglove-map-backups` in the maps directory. Stopping without saving keeps the last saved version.
 
 ## Backend and boundaries
 

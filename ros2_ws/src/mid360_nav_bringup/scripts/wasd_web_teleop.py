@@ -24,17 +24,15 @@ from rclpy.signals import SignalHandlerOptions
 from std_msgs.msg import Bool, Float64MultiArray
 
 
-CHASSIS_KEYS = frozenset({"w", "a", "s", "d", "q", "e"})
-SMALL_YAW_KEYS = frozenset({"j", "l"})
-ALLOWED_KEYS = CHASSIS_KEYS | SMALL_YAW_KEYS
+IN_PLACE_SPIN_KEYS = frozenset({"q", "e"})
+CHASSIS_KEYS = frozenset({"w", "a", "s", "d"}) | IN_PLACE_SPIN_KEYS
+HEAD_YAW_KEYS = frozenset({"j", "l"})
+ALLOWED_KEYS = CHASSIS_KEYS | HEAD_YAW_KEYS
 MAX_REQUEST_BODY = 4096
 ZERO_BURST_FRAMES = 4
-SMALL_YAW_RATE_RAD_S = 0.60
+HEAD_YAW_RATE_RAD_S = 0.60
 CONTROLLER_STATUS_TIMEOUT_S = 0.25
-# B toggles beyblade mode: the chassis spins at this fixed rate while W/A/S/D
-# still drive translation on top of it, and the lower yaw is asked to
-# counter-spin (see _publish_tick). This is below the standalone manual
-# controller's 2.4 rad/s command ceiling.
+# Nominal chassis spin rate before applying the manual yaw limit.
 BEYBLADE_SPIN_RATE_RAD_S = 0.50
 
 
@@ -51,15 +49,15 @@ class SharedControlState:
         self._keys: set[str] = set()
         self._speed_scale = 1.0
         self._spin_enabled = False
-        self._small_yaw_armed = False
-        self._small_yaw_online: bool | None = None
-        self._small_yaw_status_seen: float | None = None
-        self._small_yaw_right_limit: bool | None = None
-        self._small_yaw_limit_seen: float | None = None
-        self._small_yaw_left_limit: bool | None = None
-        self._small_yaw_left_limit_seen: float | None = None
-        self._small_yaw_diagnostics: dict[str, float] = {}
-        self._small_yaw_diagnostic_seen: float | None = None
+        self._head_yaw_armed = False
+        self._head_yaw_online: bool | None = None
+        self._head_yaw_status_seen: float | None = None
+        self._head_yaw_right_limit: bool | None = None
+        self._head_yaw_limit_seen: float | None = None
+        self._head_yaw_left_limit: bool | None = None
+        self._head_yaw_left_limit_seen: float | None = None
+        self._head_yaw_diagnostics: dict[str, float] = {}
+        self._head_yaw_diagnostic_seen: float | None = None
         self._chassis_diagnostics: dict[str, bool | None] = {}
 
     @staticmethod
@@ -77,7 +75,7 @@ class SharedControlState:
             self._armed = False
             self._keys.clear()
             self._spin_enabled = False
-            self._small_yaw_armed = False
+            self._head_yaw_armed = False
             return self._snapshot_locked(time.monotonic())
 
     def update(
@@ -88,7 +86,7 @@ class SharedControlState:
         keys: Any,
         speed_scale: Any,
         spin_enabled: Any = False,
-        small_yaw_armed: Any = False,
+        head_yaw_armed: Any = False,
     ) -> tuple[bool, str, dict[str, Any]]:
         client_id = self._validate_client(client)
         if type(sequence) is not int or sequence < 0:
@@ -97,8 +95,8 @@ class SharedControlState:
             raise ValueError("armed must be a boolean")
         if not isinstance(spin_enabled, bool):
             raise ValueError("spin_enabled must be a boolean")
-        if not isinstance(small_yaw_armed, bool):
-            raise ValueError("small_yaw_armed must be a boolean")
+        if not isinstance(head_yaw_armed, bool):
+            raise ValueError("head_yaw_armed must be a boolean")
         if not isinstance(keys, list) or any(not isinstance(key, str) for key in keys):
             raise ValueError("keys must be a string array")
         requested_keys = {key.lower() for key in keys}
@@ -123,11 +121,11 @@ class SharedControlState:
             self._last_sequence = sequence
             self._last_seen = now
             self._armed = armed
-            self._small_yaw_armed = (
-                small_yaw_armed and self._small_yaw_online_locked(now) is True
+            self._head_yaw_armed = (
+                head_yaw_armed and self._head_yaw_online_locked(now) is True
             )
             enabled_keys = (CHASSIS_KEYS if armed else frozenset()) | (
-                SMALL_YAW_KEYS if self._small_yaw_armed else frozenset()
+                HEAD_YAW_KEYS if self._head_yaw_armed else frozenset()
             )
             self._keys = requested_keys & enabled_keys
             self._filter_yaw_limits_locked(now)
@@ -145,38 +143,38 @@ class SharedControlState:
                 self._armed = False
                 self._keys.clear()
                 self._spin_enabled = False
-                self._small_yaw_armed = False
+                self._head_yaw_armed = False
             return self._snapshot_locked(time.monotonic())
 
-    def set_small_yaw_online(self, online: bool) -> None:
+    def set_head_yaw_online(self, online: bool) -> None:
         with self._lock:
             now = time.monotonic()
-            self._small_yaw_online = online
-            self._small_yaw_status_seen = now
+            self._head_yaw_online = online
+            self._head_yaw_status_seen = now
             self._expire_locked(now)
 
-    def _small_yaw_online_locked(self, now: float) -> bool | None:
-        if self._small_yaw_status_seen is None or (
-            now - self._small_yaw_status_seen > CONTROLLER_STATUS_TIMEOUT_S
+    def _head_yaw_online_locked(self, now: float) -> bool | None:
+        if self._head_yaw_status_seen is None or (
+            now - self._head_yaw_status_seen > CONTROLLER_STATUS_TIMEOUT_S
         ):
             return None
-        return self._small_yaw_online
+        return self._head_yaw_online
 
-    def set_small_yaw_right_limit(self, at_limit: bool) -> None:
+    def set_head_yaw_right_limit(self, at_limit: bool) -> None:
         with self._lock:
             now = time.monotonic()
-            self._small_yaw_right_limit = at_limit
-            self._small_yaw_limit_seen = now
+            self._head_yaw_right_limit = at_limit
+            self._head_yaw_limit_seen = now
             self._filter_yaw_limits_locked(now)
 
-    def set_small_yaw_left_limit(self, at_limit: bool) -> None:
+    def set_head_yaw_left_limit(self, at_limit: bool) -> None:
         with self._lock:
             now = time.monotonic()
-            self._small_yaw_left_limit = at_limit
-            self._small_yaw_left_limit_seen = now
+            self._head_yaw_left_limit = at_limit
+            self._head_yaw_left_limit_seen = now
             self._filter_yaw_limits_locked(now)
 
-    def set_small_yaw_feedback(self, values: list[float]) -> bool:
+    def set_head_yaw_feedback(self, values: list[float]) -> bool:
         """Store a validated two-edge sample and its diagnostics atomically."""
         if len(values) != 7 or not all(math.isfinite(value) for value in values):
             return False
@@ -189,22 +187,22 @@ class SharedControlState:
             return False
         with self._lock:
             now = time.monotonic()
-            self._small_yaw_online = bool(int(flags) & 0x01)
-            self._small_yaw_status_seen = now
-            self._small_yaw_left_limit = bool(int(flags) & 0x02)
-            self._small_yaw_left_limit_seen = now
-            self._small_yaw_right_limit = bool(int(flags) & 0x04)
-            self._small_yaw_limit_seen = now
-            self._small_yaw_diagnostic_seen = now
-            self._small_yaw_diagnostics = {
-                "small_yaw_ecd": int(ecd),
-                "small_yaw_actual_deg": actual,
-                "small_yaw_target_deg": target,
-                "small_yaw_error_deg": target - actual,
-                "small_yaw_speed_deg_s": speed,
-                "small_yaw_output": int(output),
-                "small_yaw_controller_active": bool(int(flags) & 0x08),
-                "small_yaw_mcu_time_ms": int(mcu_ms),
+            self._head_yaw_online = bool(int(flags) & 0x01)
+            self._head_yaw_status_seen = now
+            self._head_yaw_left_limit = bool(int(flags) & 0x02)
+            self._head_yaw_left_limit_seen = now
+            self._head_yaw_right_limit = bool(int(flags) & 0x04)
+            self._head_yaw_limit_seen = now
+            self._head_yaw_diagnostic_seen = now
+            self._head_yaw_diagnostics = {
+                "head_yaw_ecd": int(ecd),
+                "head_yaw_actual_deg": actual,
+                "head_yaw_target_deg": target,
+                "head_yaw_error_deg": target - actual,
+                "head_yaw_speed_deg_s": speed,
+                "head_yaw_output": int(output),
+                "head_yaw_controller_active": bool(int(flags) & 0x08),
+                "head_yaw_mcu_time_ms": int(mcu_ms),
             }
             chassis_supported = bool(int(flags) & 0x10)
             self._chassis_diagnostics = {
@@ -215,23 +213,23 @@ class SharedControlState:
             self._expire_locked(now)
         return True
 
-    def _small_yaw_left_limit_locked(self, now: float) -> bool | None:
-        if self._small_yaw_left_limit_seen is None or (
-            now - self._small_yaw_left_limit_seen > CONTROLLER_STATUS_TIMEOUT_S
+    def _head_yaw_left_limit_locked(self, now: float) -> bool | None:
+        if self._head_yaw_left_limit_seen is None or (
+            now - self._head_yaw_left_limit_seen > CONTROLLER_STATUS_TIMEOUT_S
         ):
             return None
-        return self._small_yaw_left_limit
+        return self._head_yaw_left_limit
 
-    def _small_yaw_right_limit_locked(self, now: float) -> bool | None:
-        if self._small_yaw_limit_seen is None or (
-            now - self._small_yaw_limit_seen > CONTROLLER_STATUS_TIMEOUT_S
+    def _head_yaw_right_limit_locked(self, now: float) -> bool | None:
+        if self._head_yaw_limit_seen is None or (
+            now - self._head_yaw_limit_seen > CONTROLLER_STATUS_TIMEOUT_S
         ):
             return None
-        return self._small_yaw_right_limit
+        return self._head_yaw_right_limit
 
     def _filter_yaw_limits_locked(self, now: float) -> None:
-        if ((self._small_yaw_right_limit_locked(now) is not False and "l" in self._keys) or
-                (self._small_yaw_left_limit_locked(now) is not False and "j" in self._keys)):
+        if ((self._head_yaw_right_limit_locked(now) is not False and "l" in self._keys) or
+                (self._head_yaw_left_limit_locked(now) is not False and "j" in self._keys)):
             # Opposing keys remain a zero request, including at the limit.
             self._keys.discard("l")
             self._keys.discard("j")
@@ -243,24 +241,24 @@ class SharedControlState:
             return self._snapshot_locked(now)
 
     def _expire_locked(self, now: float) -> None:
-        if (self._armed or self._small_yaw_armed) and now - self._last_seen > self._watchdog_s:
+        if (self._armed or self._head_yaw_armed) and now - self._last_seen > self._watchdog_s:
             self._active_client = None
             self._last_sequence = -1
             self._last_seen = 0.0
             self._armed = False
             self._keys.clear()
             self._spin_enabled = False
-            self._small_yaw_armed = False
-        if self._small_yaw_armed and self._small_yaw_online_locked(now) is not True:
-            self._small_yaw_armed = False
-            self._keys.difference_update(SMALL_YAW_KEYS)
+            self._head_yaw_armed = False
+        if self._head_yaw_armed and self._head_yaw_online_locked(now) is not True:
+            self._head_yaw_armed = False
+            self._keys.difference_update(HEAD_YAW_KEYS)
         self._filter_yaw_limits_locked(now)
 
     def _snapshot_locked(self, now: float) -> dict[str, Any]:
         age_s = None if self._last_seen == 0.0 else max(0.0, now - self._last_seen)
         diagnostic_age = (
-            None if self._small_yaw_diagnostic_seen is None
-            else max(0.0, now - self._small_yaw_diagnostic_seen)
+            None if self._head_yaw_diagnostic_seen is None
+            else max(0.0, now - self._head_yaw_diagnostic_seen)
         )
         diagnostics_fresh = (
             diagnostic_age is not None and diagnostic_age <= CONTROLLER_STATUS_TIMEOUT_S
@@ -291,30 +289,30 @@ class SharedControlState:
             **chassis,
             "chassis_ready": chassis_ready,
             "chassis_block_reason": chassis_reason,
-            "small_yaw_armed": self._small_yaw_armed,
-            "small_yaw_online": self._small_yaw_online_locked(now),
-            "small_yaw_right_limit": self._small_yaw_right_limit_locked(now),
-            "small_yaw_left_limit": self._small_yaw_left_limit_locked(now),
-            "small_yaw_left_limit_feedback_age_s": (
-                None if self._small_yaw_left_limit_seen is None
-                else max(0.0, now - self._small_yaw_left_limit_seen)
+            "head_yaw_armed": self._head_yaw_armed,
+            "head_yaw_online": self._head_yaw_online_locked(now),
+            "head_yaw_right_limit": self._head_yaw_right_limit_locked(now),
+            "head_yaw_left_limit": self._head_yaw_left_limit_locked(now),
+            "head_yaw_left_limit_feedback_age_s": (
+                None if self._head_yaw_left_limit_seen is None
+                else max(0.0, now - self._head_yaw_left_limit_seen)
             ),
-            "small_yaw_diagnostic_age_s": diagnostic_age,
+            "head_yaw_diagnostic_age_s": diagnostic_age,
             **{
-                key: self._small_yaw_diagnostics.get(key) if diagnostics_fresh else None
+                key: self._head_yaw_diagnostics.get(key) if diagnostics_fresh else None
                 for key in (
-                    "small_yaw_ecd", "small_yaw_actual_deg", "small_yaw_target_deg",
-                    "small_yaw_error_deg", "small_yaw_speed_deg_s", "small_yaw_output",
-                    "small_yaw_controller_active", "small_yaw_mcu_time_ms",
+                    "head_yaw_ecd", "head_yaw_actual_deg", "head_yaw_target_deg",
+                    "head_yaw_error_deg", "head_yaw_speed_deg_s", "head_yaw_output",
+                    "head_yaw_controller_active", "head_yaw_mcu_time_ms",
                 )
             },
-            "small_yaw_limit_feedback_age_s": (
-                None if self._small_yaw_limit_seen is None
-                else max(0.0, now - self._small_yaw_limit_seen)
+            "head_yaw_limit_feedback_age_s": (
+                None if self._head_yaw_limit_seen is None
+                else max(0.0, now - self._head_yaw_limit_seen)
             ),
-            "small_yaw_feedback_age_s": (
-                None if self._small_yaw_status_seen is None
-                else max(0.0, now - self._small_yaw_status_seen)
+            "head_yaw_feedback_age_s": (
+                None if self._head_yaw_status_seen is None
+                else max(0.0, now - self._head_yaw_status_seen)
             ),
             "keys": sorted(self._keys),
             "spin_enabled": self._spin_enabled,
@@ -352,16 +350,16 @@ class BrowserTeleop(Node):
         self._manual_override_publisher.publish(Bool(data=False))
         self._gimbal_publisher = self.create_publisher(Vector3, "/sentry/gimbal_manual", 10)
         self.create_subscription(
-            Bool, "/sentry/aim_yaw_online", self._small_yaw_status_callback, 10
+            Bool, "/sentry/head_yaw_online", self._head_yaw_status_callback, 10
         )
         self.create_subscription(
-            Bool, "/sentry/aim_yaw_right_limit", self._small_yaw_limit_callback, 10
+            Bool, "/sentry/head_yaw_right_limit", self._head_yaw_limit_callback, 10
         )
         self.create_subscription(
-            Bool, "/sentry/aim_yaw_left_limit", self._small_yaw_left_limit_callback, 10
+            Bool, "/sentry/head_yaw_left_limit", self._head_yaw_left_limit_callback, 10
         )
         self.create_subscription(
-            Float64MultiArray, "/sentry/aim_yaw_feedback", self._small_yaw_feedback_callback, 10
+            Float64MultiArray, "/sentry/head_yaw_feedback", self._head_yaw_feedback_callback, 10
         )
         self._linear_speed = linear_speed
         self._angular_speed = angular_speed
@@ -369,6 +367,9 @@ class BrowserTeleop(Node):
         self._zero_frames_remaining = 0
         self._was_gimbal_armed = False
         self._gimbal_zero_frames_remaining = 0
+        self._emergency_stop = False
+        self._spin_requires_release = False
+        self.create_subscription(Bool, "/emergency_stop", self._on_emergency_stop, 10)
         self.create_timer(1.0 / publish_rate_hz, self._publish_tick)
         self.get_logger().info(
             f"Browser teleop ready: topic={topic}, linear={linear_speed:.2f} m/s, "
@@ -381,55 +382,64 @@ class BrowserTeleop(Node):
             "linear_speed": self._linear_speed,
             "angular_speed": self._angular_speed,
             "lower_spin_available": True,
-            "beyblade_spin_rate": BEYBLADE_SPIN_RATE_RAD_S,
-            "small_yaw_rate": SMALL_YAW_RATE_RAD_S,
+            "beyblade_spin_rate": min(self._angular_speed, BEYBLADE_SPIN_RATE_RAD_S),
+            "head_yaw_rate": HEAD_YAW_RATE_RAD_S,
         }
 
-    def _small_yaw_status_callback(self, message: Bool) -> None:
-        self.control_state.set_small_yaw_online(bool(message.data))
+    def _head_yaw_status_callback(self, message: Bool) -> None:
+        self.control_state.set_head_yaw_online(bool(message.data))
 
-    def _small_yaw_limit_callback(self, message: Bool) -> None:
-        self.control_state.set_small_yaw_right_limit(bool(message.data))
+    def _head_yaw_limit_callback(self, message: Bool) -> None:
+        self.control_state.set_head_yaw_right_limit(bool(message.data))
 
-    def _small_yaw_left_limit_callback(self, message: Bool) -> None:
-        self.control_state.set_small_yaw_left_limit(bool(message.data))
+    def _head_yaw_left_limit_callback(self, message: Bool) -> None:
+        self.control_state.set_head_yaw_left_limit(bool(message.data))
 
-    def _small_yaw_feedback_callback(self, message: Float64MultiArray) -> None:
-        self.control_state.set_small_yaw_feedback(message.data)
+    def _head_yaw_feedback_callback(self, message: Float64MultiArray) -> None:
+        self.control_state.set_head_yaw_feedback(message.data)
 
     def _set_manual_override(self, active: bool) -> None:
         if self._manual_override != active:
             self._manual_override = active
             self._manual_override_publisher.publish(Bool(data=active))
 
+    def _on_emergency_stop(self, message: Bool) -> None:
+        self._emergency_stop = message.data
+        if self._emergency_stop:
+            self._spin_requires_release = True
+
     def _publish_tick(self) -> None:
         snapshot = self.control_state.snapshot()
         keys = set(snapshot["keys"])
         scale = float(snapshot["speed_scale"])
         armed = bool(snapshot["armed"])
-        small_yaw_armed = bool(snapshot["small_yaw_armed"])
+        head_yaw_armed = bool(snapshot["head_yaw_armed"])
 
         vx_scale = float(("w" in keys) - ("s" in keys))
         vy_scale = float(("a" in keys) - ("d" in keys))
-        wz_scale = float(("q" in keys) - ("e" in keys))
         translation_norm = math.hypot(vx_scale, vy_scale)
         if translation_norm > 1.0:
             vx_scale /= translation_norm
             vy_scale /= translation_norm
 
         beyblading = bool(snapshot["spin_enabled"])
+        spin_in_place = bool(keys & IN_PLACE_SPIN_KEYS)
+        spin_rate = min(self._angular_speed, BEYBLADE_SPIN_RATE_RAD_S)
+        if not spin_in_place:
+            self._spin_requires_release = False
+        elif self._emergency_stop:
+            self._spin_requires_release = True
 
         if armed:
             message = Twist()
-            message.linear.x = vx_scale * self._linear_speed * scale
-            message.linear.y = vy_scale * self._linear_speed * scale
-            # Beyblade mode: spin the chassis at a fixed rate regardless of
-            # Q/E, while W/A/S/D translation above keeps working, so the
-            # robot can move around while spinning. Toggle B off to get
-            # direct Q/E control back.
-            message.angular.z = (
-                BEYBLADE_SPIN_RATE_RAD_S if beyblading else wz_scale * self._angular_speed * scale
-            )
+            if spin_in_place:
+                if not self._spin_requires_release:
+                    message.angular.z = spin_rate
+            else:
+                message.linear.x = vx_scale * self._linear_speed * scale
+                message.linear.y = vy_scale * self._linear_speed * scale
+                if beyblading:
+                    message.angular.z = spin_rate
             if message.linear.x or message.linear.y or message.angular.z:
                 self._set_manual_override(True)
             self._publisher.publish(message)
@@ -444,14 +454,12 @@ class BrowserTeleop(Node):
                 self._publisher.publish(Twist())
                 self._zero_frames_remaining -= 1
 
-        if armed or small_yaw_armed:
-            # Lower yaw is asked to counter-spin whenever beyblade mode is
-            # on. This is sent unconditionally -- the firmware already
-            # no-ops safely if that motor isn't online, so we don't gate
-            # the request on hardware presence here.
+        if armed or head_yaw_armed:
+            # B mode sends an independent lower-yaw request. The MCU owns
+            # that motor's setpoint and gates motion on its feedback.
             gimbal = Vector3()
-            if small_yaw_armed:
-                gimbal.x = float(("j" in keys) - ("l" in keys)) * SMALL_YAW_RATE_RAD_S * scale
+            if head_yaw_armed:
+                gimbal.x = float(("j" in keys) - ("l" in keys)) * HEAD_YAW_RATE_RAD_S * scale
             gimbal.z = 1.0 if beyblading else 0.0
             self._gimbal_publisher.publish(gimbal)
             self._was_gimbal_armed = True
@@ -599,7 +607,7 @@ class TeleopRequestHandler(BaseHTTPRequestHandler):
                     payload.get("keys"),
                     payload.get("speed_scale", 1.0),
                     payload.get("spin_enabled", False),
-                    payload.get("small_yaw_armed", False),
+                    payload.get("head_yaw_armed", False),
                 )
                 state.update(self.server.teleop_node.limits)
                 status = 200 if accepted else 409
@@ -708,7 +716,7 @@ def main() -> int:
             node.get_logger().warning(
                 "Access token disabled: any device on the reachable LAN can open the controller."
             )
-        node.get_logger().info("Enable chassis for W/A/S/D/Q/E; enable small yaw separately for J/L.")
+        node.get_logger().info("Enable chassis for W/A/S/D/Q/E; enable head yaw separately for J/L.")
         rclpy.spin(node)
     except KeyboardInterrupt:
         pass

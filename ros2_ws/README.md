@@ -165,7 +165,11 @@ fresh `--token`, bind to localhost and tunnel over SSH, or restrict port 8088 in
 the firewall. The RTT dashboard on 8765 is also unauthenticated and should be
 treated as trusted-LAN diagnostics.
 
-The WASD page has a separate small-yaw enable control and shows its online
+With manual control enabled, hold either Q or E to spin counterclockwise in
+place at up to 0.50 rad/s. Q/E take priority over translation while held.
+Releasing both turn keys returns control to the other active inputs.
+
+The WASD page has a separate head-yaw enable control and shows its online
 status and software limits. The host and controller use the shared USB
 protocol described in
 [`application/sentry/SENTRY_STEER_NAV2.md`](../application/sentry/SENTRY_STEER_NAV2.md).
