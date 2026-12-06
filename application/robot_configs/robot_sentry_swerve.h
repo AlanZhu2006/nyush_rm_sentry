@@ -218,4 +218,23 @@
 
 #define SENTRY_DM_BUS_PROBE 0
 
+/* ---- Feed mechanism: indexer (拨盘, M2006) + two rollers (供弹口, M3508) ----
+ * Driven by application/sentry/sentry_feed.c. There is no USB command yet; test
+ * it over J-Link with scripts/diagnostics/feed_board_test.py.
+ * All feed motors are on the CAN3 network together with the head yaw (GM6020
+ * CAN ID 4, 0x208) and the DaMiao lower yaw (CAN ID 7): left roller CAN ID 1,
+ * right roller CAN ID 3, indexer CAN ID 6. No ID clash on CAN3. Verified on the
+ * robot 2026-12-06: 0 bus errors, all three motors track speed commands and
+ * the indexer steps one piece per command. A clashing ID is refused at
+ * registration (status registration=2) instead of hanging the DJI driver. */
+#define SENTRY_FEED_ENABLED 1
+#define SENTRY_FEED_INDEXER_CAN_BUS hfdcan3
+#define SENTRY_FEED_ROLLER_CAN_BUS hfdcan3
+#define SENTRY_FEED_INDEXER_ID 6
+#define SENTRY_FEED_ROLLER_L_ID 1
+#define SENTRY_FEED_ROLLER_R_ID 3
+/* Checked on the robot: with both NORMAL the left roller spun the wrong way. */
+#define SENTRY_FEED_ROLLER_L_REVERSE MOTOR_DIRECTION_REVERSE
+#define SENTRY_FEED_ROLLER_R_REVERSE MOTOR_DIRECTION_NORMAL
+
 #endif // ROBOT_SENTRY_SWERVE_CONFIG_H

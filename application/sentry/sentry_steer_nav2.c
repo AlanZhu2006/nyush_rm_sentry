@@ -1,5 +1,6 @@
 #include "sentry_steer_nav2.h"
 #include "sentry_vision.h"
+#include "sentry_feed.h"
 
 #include "FreeRTOS.h"
 #include "bsp_can.h"
@@ -850,6 +851,27 @@ static void PollLowerYawStatus(uint32_t now_ms)
     DMMotorReadEscId(lower_yaw_motor, SENTRY_LOWER_YAW_MOTOR_ID);
 }
 
+static uint8_t DjiRxIdTakenBy(const DJIMotorInstance *motor, const FDCAN_HandleTypeDef *bus, uint32_t rx_id)
+{
+    return motor != NULL && motor->motor_can_instance != NULL &&
+           motor->motor_can_instance->can_handle == bus && motor->motor_can_instance->rx_id == rx_id;
+}
+
+/* The DJI driver spins forever on an ID clash, so feed registration asks here first. */
+static uint8_t Nav2DjiRxIdTaken(const FDCAN_HandleTypeDef *bus, uint32_t rx_id)
+{
+    for (uint8_t i = 0u; i < SENTRY_STEER_NAV2_MOTOR_COUNT; ++i)
+    {
+        if (DjiRxIdTakenBy(steer_motors[i], bus, rx_id) || DjiRxIdTakenBy(drive_motors[i], bus, rx_id))
+            return 1u;
+    }
+#if SENTRY_HEAD_PITCH_ENABLED
+    if (DjiRxIdTakenBy(head_pitch_motor, bus, rx_id))
+        return 1u;
+#endif
+    return DjiRxIdTakenBy(head_yaw_motor, bus, rx_id);
+}
+
 static uint8_t LowerYawSpeedIdConflicts(const FDCAN_HandleTypeDef *lower_bus, uint32_t lower_id,
                                         const FDCAN_HandleTypeDef *head_bus, uint32_t head_feedback_id)
 {
@@ -1663,6 +1685,8 @@ void SentrySteerNav2Init(void)
         DJIMotorStop(head_pitch_motor);
 #endif
 
+    SentryFeedInit(Nav2DjiRxIdTaken);
+
     usb_rx_buffer = USBInit(usb_config);
     LEDSetStatus(LED_STATUS_RED_ON);
     LOGINFO("[steer-nav2] waiting for motor feedback and USB velocity commands");
@@ -1682,6 +1706,7 @@ void SentrySteerNav2Task(void)
     float wz_mrad_s;
 
     UpdateManualHead(now_ms);
+    SentryFeedTask(now_ms);
 
     if (handled_rx_sequence != rx_sequence)
     {
