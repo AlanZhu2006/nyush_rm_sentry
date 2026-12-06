@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Inspect small-yaw feedback without sending motor commands or changing flash."""
+"""Inspect head-yaw feedback without sending motor commands or changing flash."""
 
 import argparse
 import io
@@ -206,14 +206,14 @@ def probe_status(args):
                     compared += len(chunk)
         if compared == 0:
             raise RuntimeError("ELF has no loadable internal-flash segments")
-        if "aim_yaw_motor" not in symbols:
-            print(json.dumps({"elf_matches_flash": True, "registered_small_yaw": False,
-                              "message": "This firmware has no aim_yaw_motor symbol."}))
+        if "head_yaw_motor" not in symbols:
+            print(json.dumps({"elf_matches_flash": True, "registered_head_yaw": False,
+                              "message": "This firmware has no head_yaw_motor symbol."}))
             return 4
 
-        motor = _read_u32(link, symbols["aim_yaw_motor"])
+        motor = _read_u32(link, symbols["head_yaw_motor"])
         if not 0x20000000 <= motor < 0x30000000:
-            print(json.dumps({"elf_matches_flash": True, "registered_small_yaw": False,
+            print(json.dumps({"elf_matches_flash": True, "registered_head_yaw": False,
                               "motor_pointer": hex(motor)}))
             return 4
 
@@ -259,10 +259,10 @@ def probe_status(args):
                 "current_raw": struct.unpack_from("<h", measure, _member(measure_type, "real_current")[0])[0],
                 "stop_flag": int.from_bytes(bytes(link.memory_read8(motor + stop_offset, stop_size)), "little"),
                 "daemon_count": daemon_count,
-                "aim_reference_deg": {
+                "head_reference_deg": {
                     name: struct.unpack("<f", bytes(link.memory_read8(symbols[name], 4)))[0]
-                    for name in ("aim_yaw_origin_deg", "aim_yaw_target_deg",
-                                 "aim_yaw_profile_rate_deg_s", "aim_yaw_speed_feedforward_deg_s")
+                    for name in ("head_yaw_origin_deg", "head_yaw_target_deg",
+                                 "head_yaw_profile_rate_deg_s", "head_yaw_speed_feedforward_deg_s")
                     if name in symbols
                 },
                 "usb_last_payload": (
@@ -351,7 +351,7 @@ def usb_status(args):
                 statuses[hex(status)] = statuses.get(hex(status), 0) + 1
     print(json.dumps({"port": port, "received_bytes": received, "valid_frames": count,
                       "status_histogram": statuses,
-                      "aim_yaw_online_bit_observed": any(int(value, 16) & 4 for value in statuses),
+                      "head_yaw_online_bit_observed": any(int(value, 16) & 4 for value in statuses),
                       "message": "No USB writes. An absent online bit is inconclusive on older firmware."}))
     return 0 if count else 4
 

@@ -46,13 +46,13 @@ typedef struct
     uint8_t referee_robot_level;
     uint16_t referee_current_hp;
     uint16_t referee_maximum_hp;
-    uint16_t referee_shooter_barrel_cooling_value;
-    uint16_t referee_shooter_barrel_heat_limit;
+    uint16_t referee_feed_barrel_cooling_value;
+    uint16_t referee_feed_barrel_heat_limit;
     uint16_t referee_chassis_power_limit;
-    uint8_t referee_power_management_flags; // bit0: gimbal, bit1: chassis, bit2: shooter
+    uint8_t referee_power_management_flags; // bit0: gimbal, bit1: chassis, bit2: feed
     uint8_t remote_packed; // bit[3:0]=rc_switches, bit[5:4]=remote_protocol, bit[7:6]=mode_switch(3=N/A)
     uint8_t motor_online_bitmap;
-    uint8_t link_bitmap_packed; // bit[1:0]=gimbal, bit[4:2]=shoot, bit[6:5]=can
+    uint8_t link_bitmap_packed; // bit[1:0]=gimbal, bit[4:2]=feed, bit[6:5]=can
     uint8_t status_flags;
     uint8_t remote_state_flags; // bit[4:0]=buttons, bit[7:5]=control flags(vision/km/estop)
     int16_t rc_rocker_l_x;
@@ -65,24 +65,24 @@ typedef struct
     int16_t mouse_z;
     uint8_t mouse_buttons; // bit0: left, bit1: right
     uint16_t key_pressed_bits;
-    uint8_t mode_packed_low; // bit[1:0]=chassis, bit[3:2]=gimbal, bit4=shoot, bit[7:5]=load
-    uint8_t mode_packed_high; // bit0=lid, bit1=friction, bit[4:2]=bullet_speed_code
-    uint8_t shoot_rest_heat;
+    uint8_t mode_packed_low; // bit[1:0]=chassis, bit[3:2]=gimbal, bit4=feed, bit[7:5]=load
+    uint8_t mode_packed_high; // bit0=hatch, bit1=roller, bit[4:2]=piece_speed_code
+    uint8_t feed_rest_heat;
     uint16_t referee_chassis_current;
     uint16_t referee_buffer_energy;
-    uint16_t referee_shooter_17mm_1_barrel_heat;
-    uint16_t referee_shooter_17mm_2_barrel_heat;
-    uint16_t referee_shooter_42mm_barrel_heat;
-    float referee_shoot_bullet_speed_mps;
+    uint16_t referee_feed_17mm_1_barrel_heat;
+    uint16_t referee_feed_17mm_2_barrel_heat;
+    uint16_t referee_feed_42mm_barrel_heat;
+    float referee_feed_piece_speed_mps;
     uint32_t telemetry_drop_count;
     uint32_t free_heap_bytes;
     float chassis_cmd_vx;
     float chassis_cmd_vy;
     float chassis_cmd_wz;
-    float shoot_rate;
-    float shoot_loader_speed_aps;
-    float shoot_friction_l_speed_aps;
-    float shoot_friction_r_speed_aps;
+    float feed_rate;
+    float feed_indexer_speed_aps;
+    float feed_roller_l_speed_aps;
+    float feed_roller_r_speed_aps;
     uint8_t vision_meta_flags; // bit0: recv new_data latch, bit1: recv raw snapshot valid, bit2: send raw snapshot valid
     uint8_t vision_sp_mode_packed; // bit[3:0]=recv mode, bit[7:4]=send mode
     float vision_recv_yaw_raw_rad;
@@ -96,8 +96,8 @@ typedef struct
     float vision_send_yaw_vel_raw_rad_s;
     float vision_send_pitch_raw_rad;
     float vision_send_pitch_vel_raw_rad_s;
-    float vision_send_bullet_speed_mps;
-    uint16_t vision_send_bullet_count;
+    float vision_send_piece_speed_mps;
+    uint16_t vision_send_piece_count;
     uint8_t swerve_flags;
     uint8_t swerve_steer_online_bitmap;
     uint8_t swerve_drive_online_bitmap;

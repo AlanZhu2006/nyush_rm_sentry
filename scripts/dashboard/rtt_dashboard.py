@@ -393,7 +393,7 @@ def _build_dashboard_lines(
             0xFF: "NA",
         }.get(raw_mode, f"?{raw_mode}")
 
-    def short_bullet_speed(speed: int) -> str:
+    def short_piece_speed(speed: int) -> str:
         return {
             0: "N",
             10: "B10",
@@ -462,7 +462,7 @@ def _build_dashboard_lines(
     chassis_msg_on = (latest.status_flags & 0x10) != 0
     gimbal_cmd_on = (latest.status_flags & 0x20) != 0
     chassis_cmd_on = (latest.status_flags & 0x40) != 0
-    shoot_msg_on = (latest.status_flags & 0x80) != 0
+    feed_msg_on = (latest.status_flags & 0x80) != 0
     live_color = C_OK if frame_age_ms < 200 else C_WARN
 
     header_main = (
@@ -505,13 +505,13 @@ def _build_dashboard_lines(
                 kv("game", f"0x{latest.referee_game_state_raw:02x} / type {latest.referee_game_type} / prog {latest.referee_status}"),
                 kv("stage", f"{latest.referee_stage_remain_time}s / id {latest.referee_robot_id} / lv {latest.referee_robot_level}"),
                 kv("hp", f"{latest.referee_current_hp} / {latest.referee_maximum_hp}"),
-                kv("cool/heat", f"{latest.referee_shooter_barrel_cooling_value} / {latest.referee_shooter_barrel_heat_limit}"),
+                kv("cool/heat", f"{latest.referee_feed_barrel_cooling_value} / {latest.referee_feed_barrel_heat_limit}"),
                 kv("power lim", f"{latest.referee_chassis_power_limit}W"),
                 kv("curr/buf", f"{fnum(latest.referee_chassis_current * 0.001, 2)}A / {latest.referee_buffer_energy}"),
                 kv("pwr ctl", f"{latest.chassis_power_buffer_energy} / {fnum(latest.chassis_power_budget_w, 2)} / {fnum(latest.chassis_power_estimated_w, 2)} / {fnum(latest.chassis_power_scale, 3)} / 0x{latest.chassis_power_mode_flags:02x}"),
                 kv("pm g/c/s", f"{bit((latest.referee_power_management_flags & 0x01) != 0)} / {bit((latest.referee_power_management_flags & 0x02) != 0)} / {bit((latest.referee_power_management_flags & 0x04) != 0)}"),
-                kv("barrel", f"{latest.referee_shooter_17mm_1_barrel_heat} / {latest.referee_shooter_17mm_2_barrel_heat} / {latest.referee_shooter_42mm_barrel_heat}"),
-                kv("shot spd", f"{fnum(latest.referee_shoot_bullet_speed_mps, 2)}m/s"),
+                kv("barrel", f"{latest.referee_feed_17mm_1_barrel_heat} / {latest.referee_feed_17mm_2_barrel_heat} / {latest.referee_feed_42mm_barrel_heat}"),
+                kv("shot spd", f"{fnum(latest.referee_feed_piece_speed_mps, 2)}m/s"),
             ],
         ),
         (
@@ -521,9 +521,9 @@ def _build_dashboard_lines(
                 kv("chassis", pack([fnum(latest.chassis_cmd_vx, 2), fnum(latest.chassis_cmd_vy, 2), fnum(latest.chassis_cmd_wz, 2)])),
                 kv("gimbal", pack([fnum(latest.gimbal_cmd_yaw_deg, 1), fnum(latest.gimbal_cmd_pitch_deg, 1), fnum(latest.gimbal_cmd_chassis_rotate_wz, 2)])),
                 kv("mode", f"{short_chassis_mode(latest.chassis_mode)} / {short_gimbal_mode(latest.gimbal_mode)}"),
-                kv("shoot", f"{latest.shoot_mode} / {latest.shoot_load_mode} / {latest.shoot_lid_mode} / {latest.shoot_friction_mode}"),
-                kv("bullet", f"{latest.shoot_bullet_speed} ({short_bullet_speed(latest.shoot_bullet_speed)})"),
-                kv("rest/rate", f"{latest.shoot_rest_heat} / {fnum(latest.shoot_rate, 2)}Hz"),
+                kv("feed", f"{latest.feed_mode} / {latest.feed_load_mode} / {latest.feed_hatch_mode} / {latest.feed_roller_mode}"),
+                kv("piece", f"{latest.feed_piece_speed} ({short_piece_speed(latest.feed_piece_speed)})"),
+                kv("rest/rate", f"{latest.feed_rest_heat} / {fnum(latest.feed_rate, 2)}Hz"),
             ],
         ),
         (
@@ -534,8 +534,8 @@ def _build_dashboard_lines(
                 kv("actual", pack([fnum(v, 0) for v in latest.motor_rpm])),
                 kv("error", pack([fnum(v, 0) for v in rpm_err])),
                 kv("bit ch/gm", f"0x{latest.motor_online_bitmap:02x} / 0x{latest.gimbal_motor_online_bitmap:02x}"),
-                kv("bit sh/cn", f"0x{latest.shoot_motor_online_bitmap:02x} / 0x{latest.can_link_bitmap:02x}"),
-                kv("online", f"g {bit((latest.gimbal_motor_online_bitmap & 0x01) != 0)}/{bit((latest.gimbal_motor_online_bitmap & 0x02) != 0)}  s {bit((latest.shoot_motor_online_bitmap & 0x01) != 0)}/{bit((latest.shoot_motor_online_bitmap & 0x02) != 0)}/{bit((latest.shoot_motor_online_bitmap & 0x04) != 0)}  c {bit((latest.can_link_bitmap & 0x01) != 0)}/{bit((latest.can_link_bitmap & 0x02) != 0)}"),
+                kv("bit fd/cn", f"0x{latest.feed_motor_online_bitmap:02x} / 0x{latest.can_link_bitmap:02x}"),
+                kv("online", f"g {bit((latest.gimbal_motor_online_bitmap & 0x01) != 0)}/{bit((latest.gimbal_motor_online_bitmap & 0x02) != 0)}  f {bit((latest.feed_motor_online_bitmap & 0x01) != 0)}/{bit((latest.feed_motor_online_bitmap & 0x02) != 0)}/{bit((latest.feed_motor_online_bitmap & 0x04) != 0)}  c {bit((latest.can_link_bitmap & 0x01) != 0)}/{bit((latest.can_link_bitmap & 0x02) != 0)}"),
             ],
         ),
         (
@@ -547,7 +547,7 @@ def _build_dashboard_lines(
                 kv("enc raw", f"{latest.gimbal_yaw_encoder_raw} / {latest.gimbal_pitch_encoder_raw}"),
                 kv("imu ang", pack([fnum(v, 1) for v in latest.imu_angle_deg])),
                 kv("imu gyr", pack([fnum(v, 1) for v in latest.imu_gyro_deg_s])),
-                kv("shoot aps", pack([fnum(latest.shoot_loader_speed_aps, 2), fnum(latest.shoot_friction_l_speed_aps, 2), fnum(latest.shoot_friction_r_speed_aps, 2)])),
+                kv("feed aps", pack([fnum(latest.feed_indexer_speed_aps, 2), fnum(latest.feed_roller_l_speed_aps, 2), fnum(latest.feed_roller_r_speed_aps, 2)])),
             ],
         ),
         (
@@ -571,7 +571,7 @@ def _build_dashboard_lines(
             [
                 kv("bits", f"0x{latest.status_flags:02x}"),
                 kv("ref/rc/imu", f"{bit(ref_on)} / {bit(remote_on)} / {bit(imu_on)}"),
-                kv("feed", f"g {bit(gimbal_msg_on)} / c {bit(chassis_msg_on)} / s {bit(shoot_msg_on)}"),
+                kv("feedback", f"g {bit(gimbal_msg_on)} / c {bit(chassis_msg_on)} / f {bit(feed_msg_on)}"),
                 kv("cmd", f"g {bit(gimbal_cmd_on)} / c {bit(chassis_cmd_on)}"),
             ],
         ),
@@ -585,7 +585,7 @@ def _build_dashboard_lines(
                 kv("send q", pack([fnum(v, 3) for v in latest.vision_send_q])),
                 kv("send ang", f"{fnum(latest.vision_send_yaw_raw_rad, 3)} / {fnum(latest.vision_send_pitch_raw_rad, 3)}"),
                 kv("send vel", f"{fnum(latest.vision_send_yaw_vel_raw_rad_s, 3)} / {fnum(latest.vision_send_pitch_vel_raw_rad_s, 3)}"),
-                kv("bullet", f"{fnum(latest.vision_send_bullet_speed_mps, 2)} / {latest.vision_send_bullet_count}"),
+                kv("piece", f"{fnum(latest.vision_send_piece_speed_mps, 2)} / {latest.vision_send_piece_count}"),
             ],
         ),
     ]
@@ -699,7 +699,7 @@ def _build_dashboard_renderable(
             0xFF: "NA",
         }.get(raw_mode, f"?{raw_mode}")
 
-    def short_bullet_speed(speed: int) -> str:
+    def short_piece_speed(speed: int) -> str:
         return {
             0: "N",
             10: "B10",
@@ -787,7 +787,7 @@ def _build_dashboard_renderable(
     chassis_msg_on = (latest.status_flags & 0x10) != 0
     gimbal_cmd_on = (latest.status_flags & 0x20) != 0
     chassis_cmd_on = (latest.status_flags & 0x40) != 0
-    shoot_msg_on = (latest.status_flags & 0x80) != 0
+    feed_msg_on = (latest.status_flags & 0x80) != 0
 
     header_grid = Table.grid(expand=True, padding=(0, 1))
     header_grid.add_column(ratio=1)
@@ -829,13 +829,13 @@ def _build_dashboard_renderable(
                 kv("game", f"0x{latest.referee_game_state_raw:02x} / type {latest.referee_game_type} / prog {latest.referee_status}"),
                 kv("stage", f"{latest.referee_stage_remain_time}s / id {latest.referee_robot_id} / lv {latest.referee_robot_level}"),
                 kv("hp", f"{latest.referee_current_hp} / {latest.referee_maximum_hp}"),
-                kv("cool/heat", f"{latest.referee_shooter_barrel_cooling_value} / {latest.referee_shooter_barrel_heat_limit}"),
+                kv("cool/heat", f"{latest.referee_feed_barrel_cooling_value} / {latest.referee_feed_barrel_heat_limit}"),
                 kv("power lim", f"{latest.referee_chassis_power_limit}W"),
                 kv("curr/buf", f"{fnum(latest.referee_chassis_current * 0.001, 2)}A / {latest.referee_buffer_energy}"),
                 kv("pwr ctl", f"{latest.chassis_power_buffer_energy} / {fnum(latest.chassis_power_budget_w, 2)} / {fnum(latest.chassis_power_estimated_w, 2)} / {fnum(latest.chassis_power_scale, 3)} / 0x{latest.chassis_power_mode_flags:02x}"),
                 kv("pm g/c/s", rjoin(rbit((latest.referee_power_management_flags & 0x01) != 0), " / ", rbit((latest.referee_power_management_flags & 0x02) != 0), " / ", rbit((latest.referee_power_management_flags & 0x04) != 0))),
-                kv("barrel", f"{latest.referee_shooter_17mm_1_barrel_heat} / {latest.referee_shooter_17mm_2_barrel_heat} / {latest.referee_shooter_42mm_barrel_heat}"),
-                kv("shot spd", f"{fnum(latest.referee_shoot_bullet_speed_mps, 2)}m/s"),
+                kv("barrel", f"{latest.referee_feed_17mm_1_barrel_heat} / {latest.referee_feed_17mm_2_barrel_heat} / {latest.referee_feed_42mm_barrel_heat}"),
+                kv("shot spd", f"{fnum(latest.referee_feed_piece_speed_mps, 2)}m/s"),
             ],
         ),
         (
@@ -845,9 +845,9 @@ def _build_dashboard_renderable(
                 kv("chassis", pack([fnum(latest.chassis_cmd_vx, 2), fnum(latest.chassis_cmd_vy, 2), fnum(latest.chassis_cmd_wz, 2)])),
                 kv("gimbal", pack([fnum(latest.gimbal_cmd_yaw_deg, 1), fnum(latest.gimbal_cmd_pitch_deg, 1), fnum(latest.gimbal_cmd_chassis_rotate_wz, 2)])),
                 kv("mode", f"{short_chassis_mode(latest.chassis_mode)} / {short_gimbal_mode(latest.gimbal_mode)}"),
-                kv("shoot", f"{latest.shoot_mode} / {latest.shoot_load_mode} / {latest.shoot_lid_mode} / {latest.shoot_friction_mode}"),
-                kv("bullet", f"{latest.shoot_bullet_speed} ({short_bullet_speed(latest.shoot_bullet_speed)})"),
-                kv("rest/rate", f"{latest.shoot_rest_heat} / {fnum(latest.shoot_rate, 2)}Hz"),
+                kv("feed", f"{latest.feed_mode} / {latest.feed_load_mode} / {latest.feed_hatch_mode} / {latest.feed_roller_mode}"),
+                kv("piece", f"{latest.feed_piece_speed} ({short_piece_speed(latest.feed_piece_speed)})"),
+                kv("rest/rate", f"{latest.feed_rest_heat} / {fnum(latest.feed_rate, 2)}Hz"),
             ],
         ),
         (
@@ -858,8 +858,8 @@ def _build_dashboard_renderable(
                 kv("actual", pack([fnum(v, 0) for v in latest.motor_rpm])),
                 kv("error", pack([fnum(v, 0) for v in rpm_err])),
                 kv("bit ch/gm", f"0x{latest.motor_online_bitmap:02x} / 0x{latest.gimbal_motor_online_bitmap:02x}"),
-                kv("bit sh/cn", f"0x{latest.shoot_motor_online_bitmap:02x} / 0x{latest.can_link_bitmap:02x}"),
-                kv("online", rjoin("g ", rbit((latest.gimbal_motor_online_bitmap & 0x01) != 0), "/", rbit((latest.gimbal_motor_online_bitmap & 0x02) != 0), "  s ", rbit((latest.shoot_motor_online_bitmap & 0x01) != 0), "/", rbit((latest.shoot_motor_online_bitmap & 0x02) != 0), "/", rbit((latest.shoot_motor_online_bitmap & 0x04) != 0), "  c ", rbit((latest.can_link_bitmap & 0x01) != 0), "/", rbit((latest.can_link_bitmap & 0x02) != 0))),
+                kv("bit fd/cn", f"0x{latest.feed_motor_online_bitmap:02x} / 0x{latest.can_link_bitmap:02x}"),
+                kv("online", rjoin("g ", rbit((latest.gimbal_motor_online_bitmap & 0x01) != 0), "/", rbit((latest.gimbal_motor_online_bitmap & 0x02) != 0), "  f ", rbit((latest.feed_motor_online_bitmap & 0x01) != 0), "/", rbit((latest.feed_motor_online_bitmap & 0x02) != 0), "/", rbit((latest.feed_motor_online_bitmap & 0x04) != 0), "  c ", rbit((latest.can_link_bitmap & 0x01) != 0), "/", rbit((latest.can_link_bitmap & 0x02) != 0))),
             ],
         ),
         (
@@ -871,7 +871,7 @@ def _build_dashboard_renderable(
                 kv("enc raw", f"{latest.gimbal_yaw_encoder_raw} / {latest.gimbal_pitch_encoder_raw}"),
                 kv("imu ang", pack([fnum(v, 1) for v in latest.imu_angle_deg])),
                 kv("imu gyr", pack([fnum(v, 1) for v in latest.imu_gyro_deg_s])),
-                kv("shoot aps", pack([fnum(latest.shoot_loader_speed_aps, 2), fnum(latest.shoot_friction_l_speed_aps, 2), fnum(latest.shoot_friction_r_speed_aps, 2)])),
+                kv("feed aps", pack([fnum(latest.feed_indexer_speed_aps, 2), fnum(latest.feed_roller_l_speed_aps, 2), fnum(latest.feed_roller_r_speed_aps, 2)])),
             ],
         ),
         (
@@ -895,7 +895,7 @@ def _build_dashboard_renderable(
             [
                 kv("bits", f"0x{latest.status_flags:02x}"),
                 kv("ref/rc/imu", rjoin(rbit(ref_on), " / ", rbit(remote_on), " / ", rbit(imu_on))),
-                kv("feed", rjoin("g ", rbit(gimbal_msg_on), " / c ", rbit(chassis_msg_on), " / s ", rbit(shoot_msg_on))),
+                kv("feedback", rjoin("g ", rbit(gimbal_msg_on), " / c ", rbit(chassis_msg_on), " / f ", rbit(feed_msg_on))),
                 kv("cmd", rjoin("g ", rbit(gimbal_cmd_on), " / c ", rbit(chassis_cmd_on))),
             ],
         ),
@@ -909,7 +909,7 @@ def _build_dashboard_renderable(
                 kv("send q", pack([fnum(v, 3) for v in latest.vision_send_q])),
                 kv("send ang", f"{fnum(latest.vision_send_yaw_raw_rad, 3)} / {fnum(latest.vision_send_pitch_raw_rad, 3)}"),
                 kv("send vel", f"{fnum(latest.vision_send_yaw_vel_raw_rad_s, 3)} / {fnum(latest.vision_send_pitch_vel_raw_rad_s, 3)}"),
-                kv("bullet", f"{fnum(latest.vision_send_bullet_speed_mps, 2)} / {latest.vision_send_bullet_count}"),
+                kv("piece", f"{fnum(latest.vision_send_piece_speed_mps, 2)} / {latest.vision_send_piece_count}"),
             ],
         ),
     ]

@@ -31,15 +31,15 @@ Payload fields:
   - `referee_stage_remain_time`
   - `referee_robot_id`, `referee_robot_level`
   - `referee_current_hp`, `referee_maximum_hp`
-  - `referee_shooter_barrel_cooling_value`
-  - `referee_shooter_barrel_heat_limit`, `referee_chassis_power_limit`
-  - `referee_power_management_flags`: `bit0=gimbal`, `bit1=chassis`, `bit2=shooter`
+  - `referee_feed_barrel_cooling_value`
+  - `referee_feed_barrel_heat_limit`, `referee_chassis_power_limit`
+  - `referee_power_management_flags`: `bit0=gimbal`, `bit1=chassis`, `bit2=feed`
   - `referee_chassis_current`, `referee_buffer_energy`
-  - `referee_shooter_17mm_1_barrel_heat`, `referee_shooter_17mm_2_barrel_heat`, `referee_shooter_42mm_barrel_heat`
-  - `referee_shoot_bullet_speed_mps`: measured shot speed from referee `0x0207` (`m/s`)
+  - `referee_feed_17mm_1_barrel_heat`, `referee_feed_17mm_2_barrel_heat`, `referee_feed_42mm_barrel_heat`
+  - `referee_feed_piece_speed_mps`: measured shot speed from referee `0x0207` (`m/s`)
 - `remote_packed`: `bit[3:0]=rc_switches`, `bit[5:4]=remote_protocol`, `bit[7:6]=remote_mode_switch(3 means unavailable)`
 - `motor_online_bitmap`: `bit0..bit3 = LF, RF, LB, RB` motor online flags
-- `link_bitmap_packed`: `bit[1:0]=gimbal_motor_online`, `bit[4:2]=shoot_motor_online`, `bit[6:5]=can_link`
+- `link_bitmap_packed`: `bit[1:0]=gimbal_motor_online`, `bit[4:2]=feed_motor_online`, `bit[6:5]=can_link`
 - `status_flags`: system status bitfield:
   - `bit0`: referee online
   - `bit1`: remote online
@@ -48,7 +48,7 @@ Payload fields:
   - `bit4`: chassis feed updated
   - `bit5`: gimbal cmd updated
   - `bit6`: chassis cmd updated
-  - `bit7`: shoot feed updated
+  - `bit7`: feed feed updated
 - `remote_state_flags`:
   - `bit[4:0]`: remote buttons (`pause`, `custom_left`, `custom_right`, `trigger`, `mouse_middle`)
   - `bit[7:5]`: remote control flags (`vision`, `keyboard/mouse`, `emergency stop`)
@@ -56,13 +56,13 @@ Payload fields:
   - `rc_rocker_l_x`, `rc_rocker_l_y`, `rc_rocker_r_x`, `rc_rocker_r_y`, `rc_dial`
   - `mouse_x`, `mouse_y`, `mouse_z`, `mouse_buttons(bit0=left, bit1=right)`
   - `key_pressed_bits`
-- `mode_packed_low`: `chassis_mode`, `gimbal_mode`, `shoot_mode`, `shoot_load_mode`
-- `mode_packed_high`: `shoot_lid_mode`, `shoot_friction_mode`, `shoot_bullet_speed_code`
-- `shoot_rest_heat`, `shoot_rate`
+- `mode_packed_low`: `chassis_mode`, `gimbal_mode`, `feed_mode`, `feed_load_mode`
+- `mode_packed_high`: `feed_hatch_mode`, `feed_roller_mode`, `feed_piece_speed_code`
+- `feed_rest_heat`, `feed_rate`
 - `telemetry_drop_count`: total dropped dashboard frames on MCU side
 - `free_heap_bytes`: current FreeRTOS free heap size in bytes
 - `chassis_cmd_vx`, `chassis_cmd_vy`, `chassis_cmd_wz`: current chassis cmd velocities
-- `shoot_loader_speed_aps`, `shoot_friction_l_speed_aps`, `shoot_friction_r_speed_aps`: shoot motor speed feedback
+- `feed_indexer_speed_aps`, `feed_roller_l_speed_aps`, `feed_roller_r_speed_aps`: feed motor speed feedback
 - `vision_meta_flags`: `bit0=recv new_data`, `bit1=recv snapshot valid`, `bit2=send snapshot valid`
 - `vision_sp_mode_packed`: `bit[3:0]=recv mode`, `bit[7:4]=send mode`
 

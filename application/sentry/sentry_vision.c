@@ -123,8 +123,8 @@ uint8_t SentryVisionFeedbackValid(const SentryVisionFeedback_s *f, uint32_t now)
     }
     if (norm < .95f || norm > 1.05f || fabsf(dot) / sqrtf(norm) < .999687516f)
         return 0;
-    if ((f->capabilities & SENTRY_VISION_BULLET_SPEED) &&
-        (!isfinite(f->bullet_speed) || f->bullet_speed < 0 || f->bullet_speed > 100))
+    if ((f->capabilities & SENTRY_VISION_PIECE_SPEED) &&
+        (!isfinite(f->piece_speed) || f->piece_speed < 0 || f->piece_speed > 100))
         return 0;
     return 1;
 }
@@ -211,7 +211,7 @@ void SentryVisionEncodeTelemetry(const SentryVisionState_s *s, const SentryVisio
     memset(out, 0, 43);
     out[0] = 'S';
     out[1] = 'P';
-    /* Work mode selects the detector; command mode selects aim/fire authority. */
+    /* Work mode selects the detector; command mode selects head/release authority. */
     const uint8_t available = (s->flags & (SENTRY_VISION_ARMED | SENTRY_VISION_FEEDBACK_FRESH)) ==
                               (SENTRY_VISION_ARMED | SENTRY_VISION_FEEDBACK_FRESH);
     const uint8_t inhibited = s->flags & SENTRY_VISION_MANUAL_OVERRIDE;
@@ -226,10 +226,10 @@ void SentryVisionEncodeTelemetry(const SentryVisionState_s *s, const SentryVisio
         SentryVisionWriteFloat(out + 23, f->yaw_rate);
         SentryVisionWriteFloat(out + 27, f->pitch);
         SentryVisionWriteFloat(out + 31, f->pitch_rate);
-        if (f->capabilities & SENTRY_VISION_BULLET_SPEED)
-            SentryVisionWriteFloat(out + 35, f->bullet_speed);
-        if (f->capabilities & SENTRY_VISION_BULLET_COUNT)
-            SentryVisionWriteU16(out + 39, f->bullet_count);
+        if (f->capabilities & SENTRY_VISION_PIECE_SPEED)
+            SentryVisionWriteFloat(out + 35, f->piece_speed);
+        if (f->capabilities & SENTRY_VISION_PIECE_COUNT)
+            SentryVisionWriteU16(out + 39, f->piece_count);
     }
     SentryVisionWriteU16(out + 41, SentryVisionCrc(out, 41));
 }

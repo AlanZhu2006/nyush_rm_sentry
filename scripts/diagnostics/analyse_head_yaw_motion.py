@@ -121,7 +121,7 @@ def plot_trace(samples, segments, output, target_rad_s):
     axes[0].plot(x, [sample["target"] for sample in shown], label="Target angle", linewidth=1.5)
     axes[0].plot(x, [sample["actual"] for sample in shown], label="Actual angle", linewidth=1.2)
     axes[0].set_ylabel("Angle (deg)")
-    axes[0].set_title(f"Small yaw: recorded {target_rad_s:.2f} rad/s target tracking")
+    axes[0].set_title(f"Head yaw tracking at a recorded target of {target_rad_s:.2f} rad/s")
     axes[1].plot(x, [sample["target"] - sample["actual"] for sample in shown], label="Target - actual")
     axes[1].axhline(0, color="black", linewidth=0.5)
     axes[1].set_ylabel("Tracking error (deg)")

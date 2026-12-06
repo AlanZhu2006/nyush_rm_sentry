@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the browser status, optionally performing one bounded small-yaw jog."""
+"""Check the browser status, optionally performing one bounded head-yaw jog."""
 
 import argparse
 import json
@@ -30,20 +30,20 @@ def main():
     if not args.jog:
         print(json.dumps(state))
         return 0
-    if state["active_client"] is not None or state["armed"] or state["small_yaw_armed"]:
+    if state["active_client"] is not None or state["armed"] or state["head_yaw_armed"]:
         raise RuntimeError("Another page owns control; refusing to take it over")
-    if state["small_yaw_online"] is not True:
-        raise RuntimeError("Small yaw does not have fresh online feedback")
-    if args.direction == "j" and state.get("small_yaw_left_limit") is not False:
+    if state["head_yaw_online"] is not True:
+        raise RuntimeError("Head yaw does not have fresh online feedback")
+    if args.direction == "j" and state.get("head_yaw_left_limit") is not False:
         raise RuntimeError("Leftward jog is blocked by the left limit or unknown limit feedback")
-    if args.direction == "l" and state.get("small_yaw_right_limit") is not False:
+    if args.direction == "l" and state.get("head_yaw_right_limit") is not False:
         raise RuntimeError("Rightward jog is blocked by the right limit or unknown limit feedback")
-    jog_rate = float(state["small_yaw_rate"]) * 0.2
+    jog_rate = float(state["head_yaw_rate"]) * 0.2
     if not math.isfinite(jog_rate) or not 0.0 < jog_rate <= 0.12:
-        raise RuntimeError("Unexpected small-yaw speed; refusing the bounded jog")
+        raise RuntimeError("Unexpected head-yaw speed; refusing the bounded jog")
     jog_duration = min(0.1, math.radians(0.17) / jog_rate)
 
-    client = "small-yaw-check-" + uuid4().hex
+    client = "head-yaw-check-" + uuid4().hex
     sequence = 0
     claimed = False
 
@@ -52,13 +52,13 @@ def main():
         sequence += 1
         result = api("/api/control", {
             "client": client, "sequence": sequence, "armed": False,
-            "small_yaw_armed": True, "spin_enabled": False,
+            "head_yaw_armed": True, "spin_enabled": False,
             "keys": keys, "speed_scale": 0.2,
         })
         if result["armed"] or result["spin_enabled"]:
             raise RuntimeError("Unexpected chassis/spin enable")
-        if not result["small_yaw_armed"] or result["small_yaw_online"] is not True:
-            raise RuntimeError("Small-yaw control or feedback was lost")
+        if not result["head_yaw_armed"] or result["head_yaw_online"] is not True:
+            raise RuntimeError("Head-yaw control or feedback was lost")
         return result
 
     try:
@@ -78,15 +78,15 @@ def main():
             api("/api/release", {"client": client})
 
     final = api("/api/state")
-    if final["armed"] or final["small_yaw_armed"] or final["spin_enabled"]:
+    if final["armed"] or final["head_yaw_armed"] or final["spin_enabled"]:
         raise RuntimeError("Control did not disarm after release")
     print(json.dumps({"direction": args.direction,
                       "requested_rate_rad_s": jog_rate if args.direction == "j" else -jog_rate,
                       "jog_elapsed_s": jog_elapsed, "released": True,
                       "chassis_enabled": False, "lower_spin_enabled": False,
-                      "small_yaw_online": final["small_yaw_online"],
-                      "small_yaw_left_limit": final.get("small_yaw_left_limit"),
-                      "small_yaw_right_limit": final.get("small_yaw_right_limit")}))
+                      "head_yaw_online": final["head_yaw_online"],
+                      "head_yaw_left_limit": final.get("head_yaw_left_limit"),
+                      "head_yaw_right_limit": final.get("head_yaw_right_limit")}))
     return 0
 
 

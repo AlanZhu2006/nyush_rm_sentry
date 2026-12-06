@@ -35,14 +35,14 @@ static Subscriber_t *dashboard_chassis_sub;
 static Subscriber_t *dashboard_gimbal_sub;
 static Subscriber_t *dashboard_chassis_cmd_sub;
 static Subscriber_t *dashboard_gimbal_cmd_sub;
-static Subscriber_t *dashboard_shoot_cmd_sub;
-static Subscriber_t *dashboard_shoot_sub;
+static Subscriber_t *dashboard_feed_cmd_sub;
+static Subscriber_t *dashboard_feed_sub;
 static Chassis_Upload_Data_s dashboard_chassis_data;
 static Gimbal_Upload_Data_s dashboard_gimbal_data;
 static Chassis_Ctrl_Cmd_s dashboard_chassis_cmd;
 static Gimbal_Ctrl_Cmd_s dashboard_gimbal_cmd;
-static Shoot_Ctrl_Cmd_s dashboard_shoot_cmd;
-static Shoot_Upload_Data_s dashboard_shoot_data;
+static Feed_Ctrl_Cmd_s dashboard_feed_cmd;
+static Feed_Upload_Data_s dashboard_feed_data;
 #endif
 
 static uint8_t dashboard_inited;
@@ -56,11 +56,11 @@ static uint32_t dashboard_drop_count;
 #ifndef MOTOR_DIRECTION_REVERSE
 #define MOTOR_DIRECTION_REVERSE 1
 #endif
-#ifndef SHOOT_FRICTION_CAN_BUS
-#define SHOOT_FRICTION_CAN_BUS SHOOT_CAN_BUS
+#ifndef FEED_ROLLER_CAN_BUS
+#define FEED_ROLLER_CAN_BUS FEED_CAN_BUS
 #endif
-#ifndef SHOOT_LOADER_CAN_BUS
-#define SHOOT_LOADER_CAN_BUS SHOOT_CAN_BUS
+#ifndef FEED_INDEXER_CAN_BUS
+#define FEED_INDEXER_CAN_BUS FEED_CAN_BUS
 #endif
 
 static float DashboardFiniteOrZero(float v)
@@ -108,21 +108,21 @@ static uint8_t DashboardEncodeRemoteModeSwitch(uint8_t raw_mode)
     }
 }
 
-static uint8_t DashboardEncodeBulletSpeed(Bullet_Speed_e speed)
+static uint8_t DashboardEncodePieceSpeed(Piece_Speed_e speed)
 {
     switch (speed)
     {
-    case BIG_AMU_10:
+    case BIG_PIECE_10:
         return 1u;
-    case SMALL_AMU_15:
+    case SMALL_PIECE_15:
         return 2u;
-    case BIG_AMU_16:
+    case BIG_PIECE_16:
         return 3u;
-    case SMALL_AMU_18:
+    case SMALL_PIECE_18:
         return 4u;
-    case SMALL_AMU_30:
+    case SMALL_PIECE_30:
         return 5u;
-    case BULLET_SPEED_NONE:
+    case PIECE_SPEED_NONE:
     default:
         return 0u;
     }
@@ -158,11 +158,11 @@ static void DashboardCollectPayload(Dashboard_Payload_t *payload)
            sizeof(payload->motor_rpm));
     payload->motor_online_bitmap = dashboard_swerve_data.drive_online_bitmap;
     payload->status_flags = updated ? 0x10u : 0u;
-    payload->gimbal_yaw_target_deg = dashboard_swerve_data.aim_yaw_target_deg;
-    payload->gimbal_yaw_actual_deg = dashboard_swerve_data.aim_yaw_actual_deg;
-    payload->gimbal_yaw_target_deg_s = dashboard_swerve_data.aim_yaw_target_speed_deg_s;
-    payload->gimbal_yaw_actual_deg_s = dashboard_swerve_data.aim_yaw_actual_speed_deg_s;
-    payload->gimbal_yaw_encoder_raw = dashboard_swerve_data.aim_yaw_encoder_raw;
+    payload->gimbal_yaw_target_deg = dashboard_swerve_data.head_yaw_target_deg;
+    payload->gimbal_yaw_actual_deg = dashboard_swerve_data.head_yaw_actual_deg;
+    payload->gimbal_yaw_target_deg_s = dashboard_swerve_data.head_yaw_target_speed_deg_s;
+    payload->gimbal_yaw_actual_deg_s = dashboard_swerve_data.head_yaw_actual_speed_deg_s;
+    payload->gimbal_yaw_encoder_raw = dashboard_swerve_data.head_yaw_encoder_raw;
 
     if ((dashboard_swerve_data.steer_online_bitmap |
          dashboard_swerve_data.drive_online_bitmap) & 0x05u)
@@ -170,15 +170,15 @@ static void DashboardCollectPayload(Dashboard_Payload_t *payload)
     if ((dashboard_swerve_data.steer_online_bitmap |
          dashboard_swerve_data.drive_online_bitmap) & 0x0au)
         can_link_bitmap |= 0x02u;
-    if (dashboard_swerve_data.aim_yaw_online)
+    if (dashboard_swerve_data.head_yaw_online)
     {
-        if (&SENTRY_AIM_YAW_CAN_BUS == &hfdcan1)
+        if (&SENTRY_HEAD_YAW_CAN_BUS == &hfdcan1)
             can_link_bitmap |= 0x01u;
-        else if (&SENTRY_AIM_YAW_CAN_BUS == &hfdcan2)
+        else if (&SENTRY_HEAD_YAW_CAN_BUS == &hfdcan2)
             can_link_bitmap |= 0x02u;
     }
     payload->link_bitmap_packed = (uint8_t)(((can_link_bitmap & 0x03u) << 5) |
-                                         (dashboard_swerve_data.aim_yaw_online ? 0x01u : 0u));
+                                         (dashboard_swerve_data.head_yaw_online ? 0x01u : 0u));
 
     payload->swerve_flags = DASHBOARD_SWERVE_VALID;
     if (dashboard_swerve_data.control_enabled)
@@ -234,23 +234,23 @@ static void DashboardCollectPayload(Dashboard_Payload_t *payload)
     uint8_t gimbal_msg_updated = 0;
     uint8_t chassis_cmd_updated = 0;
     uint8_t gimbal_cmd_updated = 0;
-    uint8_t shoot_cmd_updated = 0;
-    uint8_t shoot_msg_updated = 0;
+    uint8_t feed_cmd_updated = 0;
+    uint8_t feed_msg_updated = 0;
     uint8_t status_flags = 0;
     uint8_t rc_switches = 0u;
     uint8_t remote_mode_code = 3u;
     uint8_t remote_button_bits = 0u;
     uint8_t gimbal_motor_online_bitmap = 0u;
-    uint8_t shoot_motor_online_bitmap = 0u;
+    uint8_t feed_motor_online_bitmap = 0u;
     uint8_t can_link_bitmap = 0u;
     uint8_t power_management_flags = 0u;
     uint8_t chassis_mode = 0u;
     uint8_t gimbal_mode = 0u;
-    uint8_t shoot_mode = 0u;
-    uint8_t shoot_load_mode = 0u;
-    uint8_t shoot_lid_mode = 0u;
-    uint8_t shoot_friction_mode = 0u;
-    Bullet_Speed_e shoot_bullet_speed = BULLET_SPEED_NONE;
+    uint8_t feed_mode = 0u;
+    uint8_t feed_load_mode = 0u;
+    uint8_t feed_hatch_mode = 0u;
+    uint8_t feed_roller_mode = 0u;
+    Piece_Speed_e feed_piece_speed = PIECE_SPEED_NONE;
 
     memset(payload, 0, sizeof(*payload));
     payload->timestamp_ms = HAL_GetTick();
@@ -263,9 +263,9 @@ static void DashboardCollectPayload(Dashboard_Payload_t *payload)
     gimbal_msg_updated = SubGetMessage(dashboard_gimbal_sub, &dashboard_gimbal_data);
     chassis_cmd_updated = SubGetMessage(dashboard_chassis_cmd_sub, &dashboard_chassis_cmd);
     gimbal_cmd_updated = SubGetMessage(dashboard_gimbal_cmd_sub, &dashboard_gimbal_cmd);
-    shoot_cmd_updated = SubGetMessage(dashboard_shoot_cmd_sub, &dashboard_shoot_cmd);
-    shoot_msg_updated = SubGetMessage(dashboard_shoot_sub, &dashboard_shoot_data);
-    (void)shoot_cmd_updated;
+    feed_cmd_updated = SubGetMessage(dashboard_feed_cmd_sub, &dashboard_feed_cmd);
+    feed_msg_updated = SubGetMessage(dashboard_feed_sub, &dashboard_feed_data);
+    (void)feed_cmd_updated;
 
     payload->chassis_cmd_vx = dashboard_chassis_cmd.vx;
     payload->chassis_cmd_vy = dashboard_chassis_cmd.vy;
@@ -275,13 +275,13 @@ static void DashboardCollectPayload(Dashboard_Payload_t *payload)
     payload->gimbal_cmd_yaw_deg = DashboardFiniteOrZero(dashboard_gimbal_cmd.yaw);
     payload->gimbal_cmd_pitch_deg = DashboardFiniteOrZero(dashboard_gimbal_cmd.pitch);
     payload->gimbal_cmd_chassis_rotate_wz = dashboard_gimbal_cmd.chassis_rotate_wz;
-    shoot_mode = (uint8_t)dashboard_shoot_cmd.shoot_mode;
-    shoot_load_mode = (uint8_t)dashboard_shoot_cmd.load_mode;
-    shoot_lid_mode = (uint8_t)dashboard_shoot_cmd.lid_mode;
-    shoot_friction_mode = (uint8_t)dashboard_shoot_cmd.friction_mode;
-    shoot_bullet_speed = dashboard_shoot_cmd.bullet_speed;
-    payload->shoot_rest_heat = dashboard_shoot_cmd.rest_heat;
-    payload->shoot_rate = dashboard_shoot_cmd.shoot_rate;
+    feed_mode = (uint8_t)dashboard_feed_cmd.feed_mode;
+    feed_load_mode = (uint8_t)dashboard_feed_cmd.load_mode;
+    feed_hatch_mode = (uint8_t)dashboard_feed_cmd.hatch_mode;
+    feed_roller_mode = (uint8_t)dashboard_feed_cmd.roller_mode;
+    feed_piece_speed = dashboard_feed_cmd.piece_speed;
+    payload->feed_rest_heat = dashboard_feed_cmd.rest_heat;
+    payload->feed_rate = dashboard_feed_cmd.feed_rate;
 
     payload->chassis_power_buffer_energy = dashboard_chassis_data.power_buffer_energy;
     payload->chassis_power_budget_w = dashboard_chassis_data.power_budget_w;
@@ -298,10 +298,10 @@ static void DashboardCollectPayload(Dashboard_Payload_t *payload)
     payload->motor_rpm[3] = dashboard_chassis_data.motor_rpm[3];
     payload->motor_online_bitmap = dashboard_chassis_data.motor_online_bitmap;
     gimbal_motor_online_bitmap = dashboard_gimbal_data.motor_online_bitmap;
-    shoot_motor_online_bitmap = dashboard_shoot_data.motor_online_bitmap;
-    payload->shoot_loader_speed_aps = dashboard_shoot_data.loader_speed_aps;
-    payload->shoot_friction_l_speed_aps = dashboard_shoot_data.friction_l_speed_aps;
-    payload->shoot_friction_r_speed_aps = dashboard_shoot_data.friction_r_speed_aps;
+    feed_motor_online_bitmap = dashboard_feed_data.motor_online_bitmap;
+    payload->feed_indexer_speed_aps = dashboard_feed_data.indexer_speed_aps;
+    payload->feed_roller_l_speed_aps = dashboard_feed_data.roller_l_speed_aps;
+    payload->feed_roller_r_speed_aps = dashboard_feed_data.roller_r_speed_aps;
 
     payload->imu_angle_deg[0] = dashboard_gimbal_data.gimbal_imu_data.Pitch;
     payload->imu_angle_deg[1] = dashboard_gimbal_data.gimbal_imu_data.Yaw;
@@ -345,7 +345,7 @@ static void DashboardCollectPayload(Dashboard_Payload_t *payload)
     status_flags |= (uint8_t)(chassis_msg_updated ? 0x10u : 0u);
     status_flags |= (uint8_t)(gimbal_cmd_updated ? 0x20u : 0u);
     status_flags |= (uint8_t)(chassis_cmd_updated ? 0x40u : 0u);
-    status_flags |= (uint8_t)(shoot_msg_updated ? 0x80u : 0u);
+    status_flags |= (uint8_t)(feed_msg_updated ? 0x80u : 0u);
 #endif
 
     if (referee_data != NULL)
@@ -359,26 +359,26 @@ static void DashboardCollectPayload(Dashboard_Payload_t *payload)
         payload->referee_robot_level = referee_data->GameRobotState.robot_level;
         payload->referee_current_hp = referee_data->GameRobotState.current_HP;
         payload->referee_maximum_hp = referee_data->GameRobotState.maximum_HP;
-        payload->referee_shooter_barrel_cooling_value =
-            referee_data->GameRobotState.shooter_barrel_cooling_value;
-        payload->referee_shooter_barrel_heat_limit =
-            referee_data->GameRobotState.shooter_barrel_heat_limit;
+        payload->referee_feed_barrel_cooling_value =
+            referee_data->GameRobotState.feed_barrel_cooling_value;
+        payload->referee_feed_barrel_heat_limit =
+            referee_data->GameRobotState.feed_barrel_heat_limit;
         payload->referee_chassis_power_limit = referee_data->GameRobotState.chassis_power_limit;
         power_management_flags = (uint8_t)(
             (referee_data->GameRobotState.power_management_gimbal_output ? 0x01u : 0u) |
             (referee_data->GameRobotState.power_management_chassis_output ? 0x02u : 0u) |
-            (referee_data->GameRobotState.power_management_shooter_output ? 0x04u : 0u));
+            (referee_data->GameRobotState.power_management_feed_output ? 0x04u : 0u));
         payload->referee_power_management_flags = power_management_flags;
         payload->referee_chassis_current = referee_data->PowerHeatData.chassis_current;
         payload->referee_buffer_energy = referee_data->PowerHeatData.buffer_energy;
-        payload->referee_shooter_17mm_1_barrel_heat =
-            referee_data->PowerHeatData.shooter_17mm_1_barrel_heat;
-        payload->referee_shooter_17mm_2_barrel_heat =
-            referee_data->PowerHeatData.shooter_17mm_2_barrel_heat;
-        payload->referee_shooter_42mm_barrel_heat =
-            referee_data->PowerHeatData.shooter_42mm_barrel_heat;
-        payload->referee_shoot_bullet_speed_mps =
-            DashboardFiniteOrZero(referee_data->ShootData.bullet_speed);
+        payload->referee_feed_17mm_1_barrel_heat =
+            referee_data->PowerHeatData.feed_17mm_1_barrel_heat;
+        payload->referee_feed_17mm_2_barrel_heat =
+            referee_data->PowerHeatData.feed_17mm_2_barrel_heat;
+        payload->referee_feed_42mm_barrel_heat =
+            referee_data->PowerHeatData.feed_42mm_barrel_heat;
+        payload->referee_feed_piece_speed_mps =
+            DashboardFiniteOrZero(referee_data->FeedData.piece_speed);
         status_flags |= (uint8_t)(RefereeIsOnline() ? 0x01u : 0u);
     }
 
@@ -428,21 +428,21 @@ static void DashboardCollectPayload(Dashboard_Payload_t *payload)
     {
         DashboardMarkCanOnline(&GIMBAL_PITCH_CAN_BUS, &can_link_bitmap);
     }
-    if (shoot_motor_online_bitmap != 0u)
+    if (feed_motor_online_bitmap != 0u)
     {
-        DashboardMarkCanOnline(&SHOOT_FRICTION_CAN_BUS, &can_link_bitmap);
-        DashboardMarkCanOnline(&SHOOT_LOADER_CAN_BUS, &can_link_bitmap);
+        DashboardMarkCanOnline(&FEED_ROLLER_CAN_BUS, &can_link_bitmap);
+        DashboardMarkCanOnline(&FEED_INDEXER_CAN_BUS, &can_link_bitmap);
     }
     payload->link_bitmap_packed = (uint8_t)((gimbal_motor_online_bitmap & 0x03u) |
-                                            ((shoot_motor_online_bitmap & 0x07u) << 2) |
+                                            ((feed_motor_online_bitmap & 0x07u) << 2) |
                                             ((can_link_bitmap & 0x03u) << 5));
     payload->mode_packed_low = (uint8_t)((chassis_mode & 0x03u) |
                                          ((gimbal_mode & 0x03u) << 2) |
-                                         ((shoot_mode & 0x01u) << 4) |
-                                         ((shoot_load_mode & 0x07u) << 5));
-    payload->mode_packed_high = (uint8_t)((shoot_lid_mode & 0x01u) |
-                                          ((shoot_friction_mode & 0x01u) << 1) |
-                                          ((DashboardEncodeBulletSpeed(shoot_bullet_speed) & 0x07u)
+                                         ((feed_mode & 0x01u) << 4) |
+                                         ((feed_load_mode & 0x07u) << 5));
+    payload->mode_packed_high = (uint8_t)((feed_hatch_mode & 0x01u) |
+                                          ((feed_roller_mode & 0x01u) << 1) |
+                                          ((DashboardEncodePieceSpeed(feed_piece_speed) & 0x07u)
                                            << 2));
 
     payload->telemetry_drop_count = dashboard_drop_count;
@@ -467,8 +467,8 @@ static void DashboardCollectPayload(Dashboard_Payload_t *payload)
     payload->vision_send_yaw_vel_raw_rad_s = vision_send.yaw_vel_rad_s;
     payload->vision_send_pitch_raw_rad = vision_send.pitch_rad;
     payload->vision_send_pitch_vel_raw_rad_s = vision_send.pitch_vel_rad_s;
-    payload->vision_send_bullet_speed_mps = vision_send.bullet_speed_mps;
-    payload->vision_send_bullet_count = vision_send.bullet_count;
+    payload->vision_send_piece_speed_mps = vision_send.piece_speed_mps;
+    payload->vision_send_piece_count = vision_send.piece_count;
 #endif
 }
 
@@ -487,8 +487,8 @@ void DashboardInit(void)
     dashboard_gimbal_sub = SubRegister("gimbal_feed", sizeof(Gimbal_Upload_Data_s));
     dashboard_chassis_cmd_sub = SubRegister("chassis_cmd", sizeof(Chassis_Ctrl_Cmd_s));
     dashboard_gimbal_cmd_sub = SubRegister("gimbal_cmd", sizeof(Gimbal_Ctrl_Cmd_s));
-    dashboard_shoot_cmd_sub = SubRegister("shoot_cmd", sizeof(Shoot_Ctrl_Cmd_s));
-    dashboard_shoot_sub = SubRegister("shoot_feed", sizeof(Shoot_Upload_Data_s));
+    dashboard_feed_cmd_sub = SubRegister("feed_cmd", sizeof(Feed_Ctrl_Cmd_s));
+    dashboard_feed_sub = SubRegister("feed_state", sizeof(Feed_Upload_Data_s));
 #endif
 
     dashboard_inited = 1;

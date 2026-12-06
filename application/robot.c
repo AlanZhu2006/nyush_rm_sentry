@@ -30,7 +30,7 @@
       (SENTRY_STEER_KEYBOARD_TEST || SENTRY_STEER_NAV2_CONTROL)) && \
     (defined(ONE_BOARD) || defined(GIMBAL_BOARD))
 #include "gimbal.h"
-#include "shoot.h"
+#include "feed.h"
 #include "robot_cmd.h"
 #endif
 
@@ -56,7 +56,7 @@ void RobotInit()
 #elif defined(ONE_BOARD) || defined(GIMBAL_BOARD)
     RobotCMDInit();
     GimbalInit();
-    ShootInit();
+    FeedInit();
 #endif
 
 #if !defined(ROBOT_TYPE_damiao) && \
@@ -83,7 +83,7 @@ void RobotTask()
 #elif defined(ONE_BOARD) || defined(GIMBAL_BOARD)
     RobotCMDTask();
     GimbalTask();
-    ShootTask();
+    FeedTask();
 #endif
 
 #if !defined(ROBOT_TYPE_damiao) && \

@@ -132,7 +132,7 @@ class TransportTests(unittest.TestCase):
                 t.feed_usb(status(caps=9)+telemetry(),.4)
                 t.poll(.4); self.assertFalse(t.active)  # command alone expired
                 os.write(client,command(2)); t.poll(.41)
-                self.assertFalse(t.active)  # fire unavailable
+                self.assertFalse(t.active)  # release unavailable
                 os.write(client,command()); t.poll(.42); self.assertTrue(t.active)
                 os.close(client); client=None; t.poll(.43)
                 self.assertFalse(t.active)

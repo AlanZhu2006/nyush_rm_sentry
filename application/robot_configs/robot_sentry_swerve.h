@@ -8,50 +8,49 @@
 #define SENTRY_STEER_KEYBOARD_TEST 0
 #define SENTRY_STEER_NAV2_CONTROL 1
 
-// The inherited sentry ID 6 is the lower yaw on this robot, not aiming yaw.
+// Head yaw uses the GM6020 on FDCAN3 (motor ID 4).
 #undef GIMBAL_YAW_MOTOR_ID
 #define GIMBAL_YAW_MOTOR_ID 4
-#define SENTRY_AIM_YAW_CAN_BUS hfdcan2
-#define SENTRY_AIM_YAW_MOTOR_ID GIMBAL_YAW_MOTOR_ID
+#define SENTRY_HEAD_YAW_CAN_BUS hfdcan3
+#define SENTRY_HEAD_YAW_MOTOR_ID GIMBAL_YAW_MOTOR_ID
 // Operator-confirmed right mechanical edge, captured 2026-10-28 while stopped.
 // Logical +yaw means left; this mechanism's encoder increases toward right.
-#define SENTRY_AIM_YAW_COMMAND_SIGN (-1)
-#define SENTRY_AIM_YAW_MAX_RATE_MRAD_S 600.0f
-#define SENTRY_AIM_YAW_ACCEL_RAD_S2 2.0f
-#define SENTRY_AIM_YAW_BRAKE_RAD_S2 3.0f
-#define SENTRY_AIM_YAW_SPEED_FEEDFORWARD_GAIN 0.8f
-#define SENTRY_AIM_YAW_ANGLE_DEADBAND_DEG 0.10f
+#define SENTRY_HEAD_YAW_COMMAND_SIGN (-1)
+#define SENTRY_HEAD_YAW_MAX_RATE_MRAD_S 600.0f
+#define SENTRY_HEAD_YAW_ACCEL_RAD_S2 2.0f
+#define SENTRY_HEAD_YAW_BRAKE_RAD_S2 3.0f
+#define SENTRY_HEAD_YAW_SPEED_FEEDFORWARD_GAIN 0.8f
+#define SENTRY_HEAD_YAW_ANGLE_DEADBAND_DEG 0.10f
 // Reduce speed-feedback amplification after the recorded 18-20 Hz oscillation.
-#define SENTRY_AIM_YAW_SPEED_PID_KP 20.0f
-#define SENTRY_AIM_YAW_SPEED_PID_KI 40.0f
-#define SENTRY_AIM_YAW_SPEED_PID_INT_LIMIT 3000.0f
-#define SENTRY_AIM_YAW_RIGHT_LIMIT_ECD 7309u
+#define SENTRY_HEAD_YAW_SPEED_PID_KP 20.0f
+#define SENTRY_HEAD_YAW_SPEED_PID_KI 40.0f
+#define SENTRY_HEAD_YAW_SPEED_PID_INT_LIMIT 3000.0f
+#define SENTRY_HEAD_YAW_RIGHT_LIMIT_ECD 7309u
 // Operator-confirmed left mechanical edge, captured 2026-10-30 while stopped.
-#define SENTRY_AIM_YAW_LEFT_LIMIT_ECD 4569u
+#define SENTRY_HEAD_YAW_LEFT_LIMIT_ECD 4569u
 // A six-count release/backlash was observed after reset; keep a wider inward guard.
-#define SENTRY_AIM_YAW_RIGHT_GUARD_ECD 16u
-#define SENTRY_AIM_YAW_LEFT_GUARD_ECD 16u
+#define SENTRY_HEAD_YAW_RIGHT_GUARD_ECD 16u
+#define SENTRY_HEAD_YAW_LEFT_GUARD_ECD 16u
 // Account for observed five-count position tracking/release near a soft stop.
-#define SENTRY_AIM_YAW_LIMIT_TOLERANCE_ECD 8u
-#define SENTRY_AIM_YAW_LIMIT_RELEASE_ECD 32u
-#define SENTRY_AIM_YAW_TRAVEL_ECD \
-    ((SENTRY_AIM_YAW_RIGHT_LIMIT_ECD + 8192u - SENTRY_AIM_YAW_LEFT_LIMIT_ECD) % 8192u)
-// Lower yaw: DaMiao on CAN1 ID 6 (operator-confirmed).
-#define SENTRY_LOWER_YAW_MOTOR_ID 6u
-#define SENTRY_LOWER_YAW_CAN_BUS hfdcan1
+#define SENTRY_HEAD_YAW_LIMIT_TOLERANCE_ECD 8u
+#define SENTRY_HEAD_YAW_LIMIT_BACKOFF_ECD 32u
+#define SENTRY_HEAD_YAW_TRAVEL_ECD \
+    ((SENTRY_HEAD_YAW_RIGHT_LIMIT_ECD + 8192u - SENTRY_HEAD_YAW_LEFT_LIMIT_ECD) % 8192u)
+#define SENTRY_LOWER_YAW_MOTOR_ID 7u
+#define SENTRY_LOWER_YAW_CAN_BUS hfdcan3
 #define SENTRY_LOWER_YAW_MASTER_ID 0u
 #define SENTRY_LOWER_YAW_DM_ENABLED 1
 #define SENTRY_LOWER_YAW_SPIN_RAD_S 0.5f
 #define SENTRY_LOWER_YAW_MOTOR_REVERSE MOTOR_DIRECTION_NORMAL
 // Pitch wiring and travel have not been verified on this robot.
-#define SENTRY_AIM_PITCH_ENABLED 0
-#define SENTRY_AIM_PITCH_CAN_BUS hfdcan2
-#define SENTRY_AIM_PITCH_MOTOR_ID 7
+#define SENTRY_HEAD_PITCH_ENABLED 0
+#define SENTRY_HEAD_PITCH_CAN_BUS hfdcan2
+#define SENTRY_HEAD_PITCH_MOTOR_ID 7
 // The physical span is 120.410 degrees; both guards are applied in the controller.
-#define SENTRY_AIM_YAW_TRAVEL_DEG \
-    ((float)SENTRY_AIM_YAW_TRAVEL_ECD * (360.0f / 8192.0f))
-#define SENTRY_AIM_PITCH_TRAVEL_DEG 5.0f
-#define SENTRY_AIM_COMMAND_TIMEOUT_MS 300u
+#define SENTRY_HEAD_YAW_TRAVEL_DEG \
+    ((float)SENTRY_HEAD_YAW_TRAVEL_ECD * (360.0f / 8192.0f))
+#define SENTRY_HEAD_PITCH_TRAVEL_DEG 5.0f
+#define SENTRY_HEAD_COMMAND_TIMEOUT_MS 300u
 #define SENTRY_STEER_KEYBOARD_LOG_PERIOD_MS 500u
 
 // Both motor types use the same split: IDs 1/4 on CAN1 and IDs 2/3 on CAN2.
@@ -141,7 +140,7 @@
 
 // The 10 ms output filter introduced a 20-30 Hz drive limit cycle in the
 // 2026-08-12 lifted-wheel test. Use a lower-gain, unfiltered P loop and ignore
-// feedback noise within 120 RPM of the requested speed.
+// feedback noise within 120 degrees/s (20 motor RPM) of the requested speed.
 #define CHASSIS_STEER_NAV2_DRIVE_SPEED_PID_KP 6.0f
 #define CHASSIS_STEER_NAV2_DRIVE_SPEED_PID_KI 0.0f
 #define CHASSIS_STEER_NAV2_DRIVE_SPEED_PID_KD 0.0f
@@ -198,5 +197,25 @@
 #define CHASSIS_CURRENT_PID_KD 0.0f
 #define CHASSIS_CURRENT_PID_INT_LIMIT 3000.0f
 #define CHASSIS_CURRENT_PID_MAX_OUT 15000.0f
+
+
+/* ---- 2026-11-22: align the config with what was actually READ on the bus ----
+ * Measured (J-Link dump of can_instance[] + daemon counters):
+ *   CAN1: LF steer GM6020 id1, LF drive M3508 id1, LB steer GM6020 id4,
+ *         LB drive M3508 id4
+ *   CAN2: RF steer GM6020 id2, RF drive M3508 id2, RB steer GM6020 id3,
+ *         RB drive M3508 id3
+ *   CAN3: head yaw GM6020 id4 */
+
+/* Damiao gimbal pitch switch, kept for the day the gimbal task is enabled. */
+#undef  GIMBAL_PITCH_MOTOR_ID
+#define GIMBAL_PITCH_MOTOR_ID 8
+#undef  GIMBAL_PITCH_MOTOR_BACKEND
+#define GIMBAL_PITCH_MOTOR_BACKEND GIMBAL_PITCH_MOTOR_BACKEND_DAMIAO
+#undef  GIMBAL_PITCH_MOTOR_REVERSE
+#define GIMBAL_PITCH_MOTOR_REVERSE MOTOR_DIRECTION_NORMAL
+#define GIMBAL_PITCH_MOTOR_MASTER_ID 0u
+
+#define SENTRY_DM_BUS_PROBE 0
 
 #endif // ROBOT_SENTRY_SWERVE_CONFIG_H

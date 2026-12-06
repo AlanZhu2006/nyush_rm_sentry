@@ -8,14 +8,14 @@
 #define VISION_SEND_SIZE 43u // SP协议: GimbalToVision 43字节(packed)
 
 // flags_register bit layout (LSB -> MSB)
-// [1:0]  fire_mode
+// [1:0]  release_mode
 // [3:2]  target_state
 // [7:4]  target_type
 // [9:8]  enemy_color
 // [11:10] work_mode
-// [15:12] bullet_speed_code
-#define VISION_FLAG_FIRE_MODE_SHIFT 0
-#define VISION_FLAG_FIRE_MODE_MASK  0x0003
+// [15:12] piece_speed_code
+#define VISION_FLAG_RELEASE_MODE_SHIFT 0
+#define VISION_FLAG_RELEASE_MODE_MASK  0x0003
 #define VISION_FLAG_TARGET_STATE_SHIFT 2
 #define VISION_FLAG_TARGET_STATE_MASK  0x000C
 #define VISION_FLAG_TARGET_TYPE_SHIFT 4
@@ -24,22 +24,22 @@
 #define VISION_FLAG_ENEMY_COLOR_MASK  0x0300
 #define VISION_FLAG_WORK_MODE_SHIFT 10
 #define VISION_FLAG_WORK_MODE_MASK  0x0C00
-#define VISION_FLAG_BULLET_SPEED_SHIFT 12
-#define VISION_FLAG_BULLET_SPEED_MASK  0xF000
+#define VISION_FLAG_PIECE_SPEED_SHIFT 12
+#define VISION_FLAG_PIECE_SPEED_MASK  0xF000
 
 #pragma pack(1)
 typedef enum
 {
-	NO_FIRE = 0,
-	AUTO_FIRE = 1,
-	AUTO_AIM = 2
-} Fire_Mode_e;
+	NO_RELEASE = 0,
+	AUTO_RELEASE = 1,
+	AUTO_DIRECT = 2
+} Release_Mode_e;
 
 typedef enum
 {
 	NO_TARGET = 0,
 	TARGET_CONVERGING = 1,
-	READY_TO_FIRE = 2
+	READY_TO_RELEASE = 2
 } Target_State_e;
 
 typedef enum
@@ -57,7 +57,7 @@ typedef enum
 
 typedef struct
 {
-	Fire_Mode_e fire_mode;
+	Release_Mode_e release_mode;
 	Target_State_e target_state;
 	Target_Type_e target_type;
 
@@ -83,26 +83,26 @@ typedef enum
 
 typedef enum
 {
-	VISION_MODE_AIM = 0,
+	VISION_MODE_DIRECT = 0,
 	VISION_MODE_SMALL_BUFF = 1,
 	VISION_MODE_BIG_BUFF = 2
 } Work_Mode_e;
 
 typedef enum
 {
-	BULLET_SPEED_NONE = 0,
-	BIG_AMU_10 = 10,
-	SMALL_AMU_15 = 15,
-	BIG_AMU_16 = 16,
-	SMALL_AMU_18 = 18,
-	SMALL_AMU_30 = 30,
-} Bullet_Speed_e;
+	PIECE_SPEED_NONE = 0,
+	BIG_PIECE_10 = 10,
+	SMALL_PIECE_15 = 15,
+	BIG_PIECE_16 = 16,
+	SMALL_PIECE_18 = 18,
+	SMALL_PIECE_30 = 30,
+} Piece_Speed_e;
 
 typedef struct
 {
 	Enemy_Color_e enemy_color;
 	Work_Mode_e work_mode;
-	Bullet_Speed_e bullet_speed;
+	Piece_Speed_e piece_speed;
 
 	float yaw;   // deg, ctrl坐标(+yaw=向右)
 	float pitch; // deg, ctrl坐标(+pitch=向上)
@@ -112,8 +112,8 @@ typedef struct
 	float yaw_vel_rad_s;   // raw protocol
 	float pitch_rad;       // raw protocol
 	float pitch_vel_rad_s; // raw protocol
-	float bullet_speed_mps;
-	uint16_t bullet_count;
+	float piece_speed_mps;
+	uint16_t piece_count;
 	uint8_t sp_mode; // GimbalToVision_s.mode (raw SP protocol field)
 	uint8_t reserved0;
 } Vision_Send_s;
@@ -130,14 +130,14 @@ typedef struct
 typedef struct
 {
     uint8_t head[2];        // 'S', 'P' 帧头
-    uint8_t mode;           // 工作模式: 0=空闲, 1=自瞄, 2=小符, 3=大符
+    uint8_t mode;           // 工作模式: 0=空闲, 1=指向, 2=小符, 3=大符
     float q[4];             // 四元数 [w,x,y,z]
     float yaw;              // 偏航角 (弧度)
     float yaw_vel;          // 偏航角速度 (rad/s)
     float pitch;            // 俯仰角 (弧度)
     float pitch_vel;        // 俯仰角速度 (rad/s)
-    float bullet_speed;     // 弹速 (m/s)
-    uint16_t bullet_count;  // 累计弹丸数
+    float piece_speed;     // 枚速 (m/s)
+    uint16_t piece_count;  // 累计枚数
     uint16_t crc16;         // CRC16校验
 } GimbalToVision_s;
 
@@ -147,7 +147,7 @@ typedef struct
 typedef struct
 {
     uint8_t head[2];        // 'S', 'P' 帧头
-    uint8_t mode;           // 控制模式: 0=不控制, 1=控制云台, 2=控制云台+开火
+    uint8_t mode;           // 控制模式: 0=不控制, 1=控制云台, 2=控制云台+放行
     float yaw;              // 目标偏航角 (弧度)
     float yaw_vel;          // 目标偏航角速度 (rad/s)
     float yaw_acc;          // 目标偏航角加速度 (rad/s²)
@@ -176,9 +176,9 @@ void VisionSend();
  *
  * @param enemy_color
  * @param work_mode
- * @param bullet_speed
+ * @param piece_speed
  */
-void VisionSetFlag(Enemy_Color_e enemy_color, Work_Mode_e work_mode, Bullet_Speed_e bullet_speed);
+void VisionSetFlag(Enemy_Color_e enemy_color, Work_Mode_e work_mode, Piece_Speed_e piece_speed);
 
 /**
  * @brief 设置发送数据的姿态部分

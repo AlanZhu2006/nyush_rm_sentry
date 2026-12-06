@@ -14,15 +14,15 @@ accelerations rad/s², speed m/s. SP signs: yaw right positive, pitch up positiv
 The vision client converts its internal signs once at its protocol boundary.
 
 - SP29: `SP`, command mode u8, yaw/yaw_rate/yaw_accel/pitch/pitch_rate/pitch_accel
-  f32, CRC u16. Mode 0 releases authority, 1 aims, 2 requests aim and fire.
-- SP43: `SP`, requested **work mode** u8 (0 idle, 1 auto aim, 2 small buff,
+  f32, CRC u16. Mode 0 releases authority, 1 aims, 2 requests head and release.
+- SP43: `SP`, requested **work mode** u8 (0 idle, 1 auto head, 2 small buff,
   3 big buff), quaternion wxyz f32[4], yaw/yaw_rate/pitch/pitch_rate f32,
-  bullet speed f32, cumulative bullet count u16, CRC u16. Work mode is independent
-  of SP29 command mode: fire command 2 never selects small-buff detection.
+  piece speed f32, cumulative piece count u16, CRC u16. Work mode is independent
+  of SP29 command mode: release command 2 never selects small-buff detection.
 - SC12: Python struct `<2sBBBBHHH`: `SC`, version 1, capabilities, flags,
   last accepted command mode, accepted count, rejected count, CRC. Counters wrap.
-- Capabilities: YAW=1, PITCH=2, FIRE=4, ATTITUDE=8, BULLET_SPEED=16,
-  BULLET_COUNT=32. Flags: ARMED=1, ACTIVE=2, REJECTED=4, TIMEOUT=8,
+- Capabilities: YAW=1, PITCH=2, CADENCE=4, ATTITUDE=8, PIECE_SPEED=16,
+  PIECE_COUNT=32. Flags: ARMED=1, ACTIVE=2, REJECTED=4, TIMEOUT=8,
   MANUAL_OVERRIDE=16, FEEDBACK_FRESH=32.
 - SP/SC CRC: init 0xffff, reflected polynomial 0x8408, no final XOR,
   over preceding bytes; stored little-endian. Navigation retains CCITT-FALSE
@@ -30,7 +30,7 @@ The vision client converts its internal signs once at its protocol boundary.
   nav 0x29b1.
 
 Nonfinite fields reject. Absolute angles are bounded to ±3.15, rates ±100,
-accelerations ±1000, bullet speed 0..100. Feedback quaternion norm squared must
+accelerations ±1000, piece speed 0..100. Feedback quaternion norm squared must
 be 0.95..1.05, and normalized angular disagreement with the Euler-derived
 quaternion must be <=0.05 rad. Quaternion and Euler fields describe one calibrated
 camera/gimbal sample. The legacy Euler construction is Z(yaw), Y(roll), X(pitch),
@@ -43,19 +43,19 @@ default. Override it only with real calibrated feedback in the declared frame,
 a sample timestamp from the RTOS millisecond clock, real arm state, requested
 work mode, and capabilities backed by both real services and actuators. A raw
 body IMU quaternion needs a mounting/joint transform first. No INS, pitch,
-bullet or firing feedback is synthesized. Without a provider SP43 stays idle
+piece or releasing feedback is synthesized. Without a provider SP43 stays idle
 with zero unavailable attitude and SC capabilities zero.
 
-The original swerve checkout masks all aim/fire capabilities because it only
+The original swerve checkout masks all head/release capabilities because it only
 registers chassis motors. The beyblading checkout can retain YAW when its
-existing motor is online and a calibrated provider exists; pitch and fire are
-masked because those services are disabled/uninitialized. Bullet capabilities
+existing motor is online and a calibrated provider exists; pitch and release are
+masked because those services are disabled/uninitialized. Piece capabilities
 require actual provider data. A command for an unavailable axis rejects unless
-all three fields for that axis are exactly zero; mode 2 rejects without FIRE.
-Both controllers therefore currently refuse firing.
+all three fields for that axis are exactly zero; mode 2 rejects without CADENCE.
+Both controllers therefore currently refuse releasing.
 
 Real feedback expires after 100 ms, commands after 200 ms. An explicit provider
-work mode 0 revokes cached aim/fire authority and rejects mode-1/2 commands even
+work mode 0 revokes cached head/release authority and rejects mode-1/2 commands even
 with fresh armed feedback; mode-0 release remains accepted. Sensing validity is
 independent of this operator request to idle. Invalid commands,
 missing feedback/authority and unavailable capabilities revoke vision output.
@@ -64,7 +64,7 @@ nonzero yaw/pitch input or lower-yaw spin request takes precedence while fresh;
 vision can resume only while its command and feedback remain fresh.
 
 SP work mode remains available from a fresh, armed provider with yaw capability
-before the first aim command, and after rejected/timed-out commands. This lets
+before the first head command, and after rejected/timed-out commands. This lets
 detection start and recover. SC ACTIVE remains clear until an accepted fresh
 command applies; REJECTED/TIMEOUT report command failure. Manual override,
 unarmed or unavailable feedback produces idle work mode. No error status is
@@ -73,8 +73,8 @@ presented as successful actuation.
 The beyblading adapter forms an absolute angular error against measured
 camera/gimbal attitude and maps that error to measured motor/joint coordinates
 using its existing sign calibration. The motor-relative encoder interval is
-`[-AIM_YAW_LEFT_TRAVEL_DEG, -AIM_YAW_RIGHT_GUARD_DEG]`; SP right-positive uses
-`AIM_YAW_SP_COMMAND_SIGN = -SENTRY_AIM_YAW_COMMAND_SIGN` because the existing
+`[-HEAD_YAW_LEFT_TRAVEL_DEG, -HEAD_YAW_RIGHT_GUARD_DEG]`; SP right-positive uses
+`HEAD_YAW_SP_COMMAND_SIGN = -SENTRY_HEAD_YAW_COMMAND_SIGN` because the existing
 manual convention is left-positive. Targets beyond the existing guarded travel
 reject. A bounded position servo plus command derivative feedforward enters the
 existing speed/acceleration/braking profile, encoder edge protections and motor
@@ -87,10 +87,10 @@ The first host-compiles the actual application helpers, checks golden bytes,
 both CRCs, fragmented/corrupt mixed streams, semantic limits, mode/capability
 rejection, timeout/manual override, quaternion consistency and joint mapping;
 it also compares helper copies between checkouts. In beyblading, run
-`just small-yaw-check` to preserve existing manual-yaw regressions.
+`just head-yaw-check` to preserve existing manual-yaw regressions.
 
 No hardware was used. Motor direction, IMU mounting/calibration, real provider,
-pitch, firing, actual bullet feedback and live USB timing remain hardware checks.
+pitch, releasing, actual piece feedback and live USB timing remain hardware checks.
 Never flash as part of these software checks.
 
 The existing non-swerve SP path retains its packet and application behavior,

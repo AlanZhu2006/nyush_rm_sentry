@@ -74,14 +74,14 @@ typedef enum
 	ID_game_robot_survivors = 0x0003,	   // 比赛机器人血量数据
 	ID_event_data = 0x0101,				   // 场地事件数据
 	ID_supply_projectile_action = 0x0102,  // 场地补给站动作标识数据
-	ID_supply_projectile_booking = 0x0103, // 场地补给站预约子弹数据
+	ID_supply_projectile_booking = 0x0103, // 场地补给站预约枚数据
 	ID_game_robot_state = 0x0201,		   // 机器人状态数据
 	ID_power_heat_data = 0x0202,		   // 实时功率热量数据
 	ID_game_robot_pos = 0x0203,			   // 机器人位置数据
 	ID_buff_musk = 0x0204,				   // 机器人增益数据
 	ID_aerial_robot_energy = 0x0205,	   // 空中机器人能量状态数据
 	ID_robot_hurt = 0x0206,				   // 伤害状态数据
-	ID_shoot_data = 0x0207,				   // 实时射击数据
+	ID_feed_data = 0x0207,				   // 实时供弹数据
 	ID_student_interactive = 0x0301,	   // 机器人间交互数据
 } CmdID_e;
 
@@ -99,7 +99,7 @@ typedef enum
 	LEN_buff_musk = 6,							 // 0x0204
 	LEN_aerial_robot_energy = 2,				 // 0x0205
 	LEN_robot_hurt = 1,							 // 0x0206
-	LEN_shoot_data = 7,							 // 0x0207
+	LEN_feed_data = 7,							 // 0x0207
 	LEN_receive_data = 6 + Communicate_Data_LEN, // 0x0301
 
 } JudgeDataLength_e;
@@ -165,12 +165,12 @@ typedef struct
 	uint8_t robot_level; 
 	uint16_t current_HP; 
 	uint16_t maximum_HP; 
-	uint16_t shooter_barrel_cooling_value; 
-	uint16_t shooter_barrel_heat_limit; 
+	uint16_t feed_barrel_cooling_value;
+	uint16_t feed_barrel_heat_limit;
 	uint16_t chassis_power_limit; 
 	uint8_t power_management_gimbal_output : 1; 
 	uint8_t power_management_chassis_output : 1; 
-	uint8_t power_management_shooter_output : 1; 
+	uint8_t power_management_feed_output : 1;
 } ext_game_robot_state_t;
 
 /* ID: 0X0202  Byte: 16    实时功率热量数据 */
@@ -180,9 +180,9 @@ typedef struct
 	uint16_t chassis_current; 
 	float chassis_power; 
 	uint16_t buffer_energy; 
-	uint16_t shooter_17mm_1_barrel_heat; 
-	uint16_t shooter_17mm_2_barrel_heat; 
-	uint16_t shooter_42mm_barrel_heat; 
+	uint16_t feed_17mm_1_barrel_heat;
+	uint16_t feed_17mm_2_barrel_heat;
+	uint16_t feed_42mm_barrel_heat;
 } ext_power_heat_data_t;
 
 /* ID: 0x0203  Byte: 16    机器人位置数据 */
@@ -218,14 +218,14 @@ typedef struct
 	uint8_t hurt_type : 4;
 } ext_robot_hurt_t;
 
-/* ID: 0x0207  Byte:  7    实时射击数据 */
+/* ID: 0x0207  Byte:  7    实时供弹数据 */
 typedef struct
 {
-	uint8_t bullet_type;
-	uint8_t shooter_id;
-	uint8_t bullet_freq;
-	float bullet_speed;
-} ext_shoot_data_t;
+	uint8_t piece_type;
+	uint8_t feed_id;
+	uint8_t piece_freq;
+	float piece_speed;
+} ext_feed_data_t;
 
 /****************************机器人交互数据****************************/
 /****************************机器人交互数据****************************/

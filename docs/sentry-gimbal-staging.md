@@ -18,7 +18,7 @@ or combined pitch/yaw scan modes.
 ## Axis names
 
 The proposed serial kinematic chain is chassis -> LK9025 large yaw -> upper
-platform -> GM6020 small yaw -> head -> GM6020 pitch. "Large" describes the
+platform -> GM6020 head yaw -> head -> GM6020 pitch. "Large" describes the
 upstream joint carrying the upper assembly; "small" describes the downstream
 joint adjusting the head. These are two distinct relative angles. Confirm the
 actual mechanical chain before using this convention in a controller.
@@ -29,8 +29,8 @@ actual mechanical chain before using this convention in a controller.
 `geometry_msgs/Vector3` on `/gimbal/cmd_vel_preview` at 30 Hz only while the
 page owns control and its separate preview toggle is enabled. The gimbal
 preview may be enabled without arming the chassis. The fields are
-angular-rate requests in rad/s: `x` small yaw, `y` pitch, `z` large yaw.
-`J/L` request small-yaw left/right, `I/K` pitch up/down, and `U/O` large-yaw
+angular-rate requests in rad/s: `x` head yaw, `y` pitch, `z` large yaw.
+`J/L` request head-yaw left/right, `I/K` pitch up/down, and `U/O` large-yaw
 counterclockwise/clockwise. Simultaneous manual keys are supported. The maximum
 preview rates are 0.25, 0.18, and 0.15 rad/s respectively, multiplied by the
 page's speed scale.
@@ -53,7 +53,7 @@ energize the three gimbal motors.
 
 Record all three actual CAN buses and motor IDs, feedback protocol/firmware
 versions, encoder zero references, motor directions, joint gear ratios, pitch
-and small-yaw mechanical travel, large-yaw cable/slip-ring travel, and which
+and head-yaw mechanical travel, large-yaw cable/slip-ring travel, and which
 rigid body carries each IMU and MID-360. The old sentry pitch min/max are both
 zero and are not valid travel limits. The repository's LK9025 driver uses a
 16-bit angle scale whereas its included protocol example describes a 14-bit

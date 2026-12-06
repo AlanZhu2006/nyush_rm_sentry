@@ -483,9 +483,9 @@
         store.cmd.vy.length = 0;
         store.cmd.wz.length = 0;
         store.referee.status.length = 0;
-        store.referee.bulletSpeed.length = 0;
+        store.referee.pieceSpeed.length = 0;
         store.referee.restHeat.length = 0;
-        store.referee.shootRate.length = 0;
+        store.referee.feedRate.length = 0;
       }
 
       function pushDashboardSample(store, latest) {
@@ -526,9 +526,9 @@
         store.cmd.vy.push(latest.chassis_cmd_vy);
         store.cmd.wz.push(latest.chassis_cmd_wz);
         store.referee.status.push(latest.referee_status);
-        store.referee.bulletSpeed.push(latest.shoot_bullet_speed);
-        store.referee.restHeat.push(latest.shoot_rest_heat);
-        store.referee.shootRate.push(latest.shoot_rate);
+        store.referee.pieceSpeed.push(latest.feed_piece_speed);
+        store.referee.restHeat.push(latest.feed_rest_heat);
+        store.referee.feedRate.push(latest.feed_rate);
       }
 
       function trimLeading(arr, count) {
@@ -592,9 +592,9 @@
         trimLeading(store.cmd.vy, trimCount);
         trimLeading(store.cmd.wz, trimCount);
         trimLeading(store.referee.status, trimCount);
-        trimLeading(store.referee.bulletSpeed, trimCount);
+        trimLeading(store.referee.pieceSpeed, trimCount);
         trimLeading(store.referee.restHeat, trimCount);
-        trimLeading(store.referee.shootRate, trimCount);
+        trimLeading(store.referee.feedRate, trimCount);
       }
 
       function formatWindowLabel(seconds) {
@@ -1089,9 +1089,9 @@
           cmd: { vx: [], vy: [], wz: [] },
           referee: {
             status: [],
-            bulletSpeed: [],
+            pieceSpeed: [],
             restHeat: [],
-            shootRate: [],
+            feedRate: [],
           },
           latest: null,
         });
@@ -1230,7 +1230,7 @@
               const readF32Array = (count) => Array.from({ length: count }, () => readF32());
               const readI16Array = (count) => Array.from({ length: count }, () => readI16());
               const readU16Array = (count) => Array.from({ length: count }, () => readU16());
-              const decodeBulletSpeed = (code) => ({
+              const decodePieceSpeed = (code) => ({
                 0: 0,
                 1: 10,
                 2: 15,
@@ -1290,8 +1290,8 @@
                 const refereeRobotLevel = readU8();
                 const refereeCurrentHp = readU16();
                 const refereeMaximumHp = readU16();
-                const refereeShooterBarrelCoolingValue = readU16();
-                const refereeShooterBarrelHeatLimit = readU16();
+                const refereeFeedBarrelCoolingValue = readU16();
+                const refereeFeedBarrelHeatLimit = readU16();
                 const refereeChassisPowerLimit = readU16();
                 const refereePowerManagementFlags = readU8();
                 const remotePacked = readU8();
@@ -1311,22 +1311,22 @@
                 const keyPressedBits = readU16();
                 const modePackedLow = readU8();
                 const modePackedHigh = readU8();
-                const shootRestHeat = readU8();
+                const feedRestHeat = readU8();
                 const refereeChassisCurrent = readU16();
                 const refereeBufferEnergy = readU16();
-                const refereeShooter17mm1BarrelHeat = readU16();
-                const refereeShooter17mm2BarrelHeat = readU16();
-                const refereeShooter42mmBarrelHeat = readU16();
-                const refereeShootBulletSpeedMps = version >= 6 ? readF32() : 0;
+                const refereeFeed17mm1BarrelHeat = readU16();
+                const refereeFeed17mm2BarrelHeat = readU16();
+                const refereeFeed42mmBarrelHeat = readU16();
+                const refereeFeedPieceSpeedMps = version >= 6 ? readF32() : 0;
                 const telemetryDropCount = readU32();
                 const freeHeapBytes = readU32();
                 const chassisCmdVx = readF32();
                 const chassisCmdVy = readF32();
                 const chassisCmdWz = readF32();
-                const shootRate = readF32();
-                const shootLoaderSpeedAps = readF32();
-                const shootFrictionLSpeedAps = readF32();
-                const shootFrictionRSpeedAps = readF32();
+                const feedRate = readF32();
+                const feedIndexerSpeedAps = readF32();
+                const feedRollerLSpeedAps = readF32();
+                const feedRollerRSpeedAps = readF32();
                 const visionMetaFlags = readU8();
                 const visionSpModePacked = readU8();
 
@@ -1339,20 +1339,20 @@
                   referee_robot_level: refereeRobotLevel,
                   referee_current_hp: refereeCurrentHp,
                   referee_maximum_hp: refereeMaximumHp,
-                  referee_shooter_barrel_cooling_value: refereeShooterBarrelCoolingValue,
-                  referee_shooter_barrel_heat_limit: refereeShooterBarrelHeatLimit,
+                  referee_feed_barrel_cooling_value: refereeFeedBarrelCoolingValue,
+                  referee_feed_barrel_heat_limit: refereeFeedBarrelHeatLimit,
                   referee_chassis_power_limit: refereeChassisPowerLimit,
                   referee_power_management_flags: refereePowerManagementFlags,
                   referee_chassis_current: refereeChassisCurrent,
                   referee_buffer_energy: refereeBufferEnergy,
-                  referee_shooter_17mm_1_barrel_heat: refereeShooter17mm1BarrelHeat,
-                  referee_shooter_17mm_2_barrel_heat: refereeShooter17mm2BarrelHeat,
-                  referee_shooter_42mm_barrel_heat: refereeShooter42mmBarrelHeat,
-                  referee_shoot_bullet_speed_mps: refereeShootBulletSpeedMps,
+                  referee_feed_17mm_1_barrel_heat: refereeFeed17mm1BarrelHeat,
+                  referee_feed_17mm_2_barrel_heat: refereeFeed17mm2BarrelHeat,
+                  referee_feed_42mm_barrel_heat: refereeFeed42mmBarrelHeat,
+                  referee_feed_piece_speed_mps: refereeFeedPieceSpeedMps,
                   rc_switches: remotePacked & 0x0f,
                   motor_online_bitmap: motorOnlineBitmap,
                   gimbal_motor_online_bitmap: linkBitmapPacked & 0x03,
-                  shoot_motor_online_bitmap: (linkBitmapPacked >> 2) & 0x07,
+                  feed_motor_online_bitmap: (linkBitmapPacked >> 2) & 0x07,
                   can_link_bitmap: (linkBitmapPacked >> 5) & 0x03,
                   status_flags: statusFlags,
                   remote_protocol: (remotePacked >> 4) & 0x03,
@@ -1372,21 +1372,21 @@
                   key_pressed_bits: keyPressedBits,
                   chassis_mode: modePackedLow & 0x03,
                   gimbal_mode: (modePackedLow >> 2) & 0x03,
-                  shoot_mode: (modePackedLow >> 4) & 0x01,
-                  shoot_load_mode: (modePackedLow >> 5) & 0x07,
-                  shoot_lid_mode: modePackedHigh & 0x01,
-                  shoot_friction_mode: (modePackedHigh >> 1) & 0x01,
-                  shoot_bullet_speed: decodeBulletSpeed((modePackedHigh >> 2) & 0x07),
-                  shoot_rest_heat: shootRestHeat,
+                  feed_mode: (modePackedLow >> 4) & 0x01,
+                  feed_load_mode: (modePackedLow >> 5) & 0x07,
+                  feed_hatch_mode: modePackedHigh & 0x01,
+                  feed_roller_mode: (modePackedHigh >> 1) & 0x01,
+                  feed_piece_speed: decodePieceSpeed((modePackedHigh >> 2) & 0x07),
+                  feed_rest_heat: feedRestHeat,
                   telemetry_drop_count: telemetryDropCount,
                   free_heap_bytes: freeHeapBytes,
                   chassis_cmd_vx: chassisCmdVx,
                   chassis_cmd_vy: chassisCmdVy,
                   chassis_cmd_wz: chassisCmdWz,
-                  shoot_rate: shootRate,
-                  shoot_loader_speed_aps: shootLoaderSpeedAps,
-                  shoot_friction_l_speed_aps: shootFrictionLSpeedAps,
-                  shoot_friction_r_speed_aps: shootFrictionRSpeedAps,
+                  feed_rate: feedRate,
+                  feed_indexer_speed_aps: feedIndexerSpeedAps,
+                  feed_roller_l_speed_aps: feedRollerLSpeedAps,
+                  feed_roller_r_speed_aps: feedRollerRSpeedAps,
                   vision_meta_flags: visionMetaFlags,
                   vision_recv_sp_mode: visionSpModePacked & 0x0f,
                   vision_send_sp_mode: (visionSpModePacked >> 4) & 0x0f,
@@ -1398,7 +1398,7 @@
                 const refereeRobotLevel = readU8();
                 const refereeCurrentHp = readU16();
                 const refereeMaximumHp = readU16();
-                const refereeShooterBarrelHeatLimit = readU16();
+                const refereeFeedBarrelHeatLimit = readU16();
                 const refereeChassisPowerLimit = readU16();
                 const refereePowerManagementFlags = readU8();
                 const remotePacked = readU8();
@@ -1418,16 +1418,16 @@
                 const keyPressedBits = readU16();
                 const modePackedLow = readU8();
                 const modePackedHigh = readU8();
-                const shootRestHeat = readU8();
+                const feedRestHeat = readU8();
                 const telemetryDropCount = readU32();
                 const freeHeapBytes = readU32();
                 const chassisCmdVx = readF32();
                 const chassisCmdVy = readF32();
                 const chassisCmdWz = readF32();
-                const shootRate = readF32();
-                const shootLoaderSpeedAps = readF32();
-                const shootFrictionLSpeedAps = readF32();
-                const shootFrictionRSpeedAps = readF32();
+                const feedRate = readF32();
+                const feedIndexerSpeedAps = readF32();
+                const feedRollerLSpeedAps = readF32();
+                const feedRollerRSpeedAps = readF32();
                 const visionMetaFlags = readU8();
                 const visionSpModePacked = readU8();
 
@@ -1440,20 +1440,20 @@
                   referee_robot_level: refereeRobotLevel,
                   referee_current_hp: refereeCurrentHp,
                   referee_maximum_hp: refereeMaximumHp,
-                  referee_shooter_barrel_cooling_value: 0,
-                  referee_shooter_barrel_heat_limit: refereeShooterBarrelHeatLimit,
+                  referee_feed_barrel_cooling_value: 0,
+                  referee_feed_barrel_heat_limit: refereeFeedBarrelHeatLimit,
                   referee_chassis_power_limit: refereeChassisPowerLimit,
                   referee_power_management_flags: refereePowerManagementFlags,
                   referee_chassis_current: 0,
                   referee_buffer_energy: 0,
-                  referee_shooter_17mm_1_barrel_heat: 0,
-                  referee_shooter_17mm_2_barrel_heat: 0,
-                  referee_shooter_42mm_barrel_heat: 0,
-                  referee_shoot_bullet_speed_mps: 0,
+                  referee_feed_17mm_1_barrel_heat: 0,
+                  referee_feed_17mm_2_barrel_heat: 0,
+                  referee_feed_42mm_barrel_heat: 0,
+                  referee_feed_piece_speed_mps: 0,
                   rc_switches: remotePacked & 0x0f,
                   motor_online_bitmap: motorOnlineBitmap,
                   gimbal_motor_online_bitmap: linkBitmapPacked & 0x03,
-                  shoot_motor_online_bitmap: (linkBitmapPacked >> 2) & 0x07,
+                  feed_motor_online_bitmap: (linkBitmapPacked >> 2) & 0x07,
                   can_link_bitmap: (linkBitmapPacked >> 5) & 0x03,
                   status_flags: statusFlags,
                   remote_protocol: (remotePacked >> 4) & 0x03,
@@ -1473,21 +1473,21 @@
                   key_pressed_bits: keyPressedBits,
                   chassis_mode: modePackedLow & 0x03,
                   gimbal_mode: (modePackedLow >> 2) & 0x03,
-                  shoot_mode: (modePackedLow >> 4) & 0x01,
-                  shoot_load_mode: (modePackedLow >> 5) & 0x07,
-                  shoot_lid_mode: modePackedHigh & 0x01,
-                  shoot_friction_mode: (modePackedHigh >> 1) & 0x01,
-                  shoot_bullet_speed: decodeBulletSpeed((modePackedHigh >> 2) & 0x07),
-                  shoot_rest_heat: shootRestHeat,
+                  feed_mode: (modePackedLow >> 4) & 0x01,
+                  feed_load_mode: (modePackedLow >> 5) & 0x07,
+                  feed_hatch_mode: modePackedHigh & 0x01,
+                  feed_roller_mode: (modePackedHigh >> 1) & 0x01,
+                  feed_piece_speed: decodePieceSpeed((modePackedHigh >> 2) & 0x07),
+                  feed_rest_heat: feedRestHeat,
                   telemetry_drop_count: telemetryDropCount,
                   free_heap_bytes: freeHeapBytes,
                   chassis_cmd_vx: chassisCmdVx,
                   chassis_cmd_vy: chassisCmdVy,
                   chassis_cmd_wz: chassisCmdWz,
-                  shoot_rate: shootRate,
-                  shoot_loader_speed_aps: shootLoaderSpeedAps,
-                  shoot_friction_l_speed_aps: shootFrictionLSpeedAps,
-                  shoot_friction_r_speed_aps: shootFrictionRSpeedAps,
+                  feed_rate: feedRate,
+                  feed_indexer_speed_aps: feedIndexerSpeedAps,
+                  feed_roller_l_speed_aps: feedRollerLSpeedAps,
+                  feed_roller_r_speed_aps: feedRollerRSpeedAps,
                   vision_meta_flags: visionMetaFlags,
                   vision_recv_sp_mode: visionSpModePacked & 0x0f,
                   vision_send_sp_mode: (visionSpModePacked >> 4) & 0x0f,
@@ -1500,7 +1500,7 @@
                   rc_switches: readU8(),
                   motor_online_bitmap: readU8(),
                   gimbal_motor_online_bitmap: readU8(),
-                  shoot_motor_online_bitmap: readU8(),
+                  feed_motor_online_bitmap: readU8(),
                   status_flags: readU8(),
                   remote_protocol: readU8(),
                   remote_mode_switch: readU8(),
@@ -1519,21 +1519,21 @@
                   key_pressed_bits: readU16(),
                   chassis_mode: readU8(),
                   gimbal_mode: readU8(),
-                  shoot_mode: readU8(),
-                  shoot_load_mode: readU8(),
-                  shoot_lid_mode: readU8(),
-                  shoot_friction_mode: readU8(),
-                  shoot_bullet_speed: readU8(),
-                  shoot_rest_heat: readU8(),
+                  feed_mode: readU8(),
+                  feed_load_mode: readU8(),
+                  feed_hatch_mode: readU8(),
+                  feed_roller_mode: readU8(),
+                  feed_piece_speed: readU8(),
+                  feed_rest_heat: readU8(),
                   telemetry_drop_count: readU32(),
                   free_heap_bytes: readU32(),
                   chassis_cmd_vx: readF32(),
                   chassis_cmd_vy: readF32(),
                   chassis_cmd_wz: readF32(),
-                  shoot_rate: readF32(),
-                  shoot_loader_speed_aps: readF32(),
-                  shoot_friction_l_speed_aps: readF32(),
-                  shoot_friction_r_speed_aps: readF32(),
+                  feed_rate: readF32(),
+                  feed_indexer_speed_aps: readF32(),
+                  feed_roller_l_speed_aps: readF32(),
+                  feed_roller_r_speed_aps: readF32(),
                   can_link_bitmap: readU8(),
                   vision_meta_flags: readU16(),
                   vision_recv_sp_mode: readU8(),
@@ -1543,16 +1543,16 @@
                   referee_robot_level: 0,
                   referee_current_hp: 0,
                   referee_maximum_hp: 0,
-                  referee_shooter_barrel_cooling_value: 0,
-                  referee_shooter_barrel_heat_limit: 0,
+                  referee_feed_barrel_cooling_value: 0,
+                  referee_feed_barrel_heat_limit: 0,
                   referee_chassis_power_limit: 0,
                   referee_power_management_flags: 0,
                   referee_chassis_current: 0,
                   referee_buffer_energy: 0,
-                  referee_shooter_17mm_1_barrel_heat: 0,
-                  referee_shooter_17mm_2_barrel_heat: 0,
-                  referee_shooter_42mm_barrel_heat: 0,
-                  referee_shoot_bullet_speed_mps: 0,
+                  referee_feed_17mm_1_barrel_heat: 0,
+                  referee_feed_17mm_2_barrel_heat: 0,
+                  referee_feed_42mm_barrel_heat: 0,
+                  referee_feed_piece_speed_mps: 0,
                 });
                 latest.referee_game_state_raw = (latest.referee_status & 0x0f) << 4;
               }
@@ -1569,8 +1569,8 @@
                 vision_send_yaw_vel_raw_rad_s: readF32(),
                 vision_send_pitch_raw_rad: readF32(),
                 vision_send_pitch_vel_raw_rad_s: readF32(),
-                vision_send_bullet_speed_mps: readF32(),
-                vision_send_bullet_count: readU16(),
+                vision_send_piece_speed_mps: readF32(),
+                vision_send_piece_count: readU16(),
                 swerve_flags: 0,
                 swerve_steer_online_bitmap: 0,
                 swerve_drive_online_bitmap: 0,
@@ -1689,13 +1689,13 @@
           2: "S",
           255: "N/A",
         }[raw] ?? `UNKNOWN(${raw})`);
-        const bulletSpeedName = (speed) => ({
+        const pieceSpeedName = (speed) => ({
           0: "NONE",
-          10: "BIG_AMU_10",
-          15: "SMALL_AMU_15",
-          16: "BIG_AMU_16",
-          18: "SMALL_AMU_18",
-          30: "SMALL_AMU_30",
+          10: "BIG_PIECE_10",
+          15: "SMALL_PIECE_15",
+          16: "BIG_PIECE_16",
+          18: "SMALL_PIECE_18",
+          30: "SMALL_PIECE_30",
         }[speed] ?? `UNKNOWN(${speed})`);
         const visionYawRawDeg = mapSeries(s.vision.recvYawRad, (value) => radToDeg(value));
         const visionPitchRawDeg = mapSeries(s.vision.recvPitchRad, (value) => radToDeg(value));
@@ -1727,22 +1727,22 @@
               { name: "chassis_power_mode_flags", value: `0x${latest.chassis_power_mode_flags.toString(16).padStart(2, "0")}` },
               { name: "referee_chassis_current (A)", value: (latest.referee_chassis_current * 0.001).toFixed(3) },
               { name: "referee_buffer_energy", value: latest.referee_buffer_energy },
-              { name: "referee_shoot_bullet_speed_mps", value: fmtMaybe(latest.referee_shoot_bullet_speed_mps, 3) },
+              { name: "referee_feed_piece_speed_mps", value: fmtMaybe(latest.referee_feed_piece_speed_mps, 3) },
               { name: "referee_game_state_raw", value: `0x${latest.referee_game_state_raw.toString(16).padStart(2, "0")}` },
               { name: "referee_game_type", value: latest.referee_game_type },
               { name: "referee_status", value: latest.referee_status },
               { name: "referee_stage_remain_time", value: latest.referee_stage_remain_time },
               { name: "referee_robot_id", value: latest.referee_robot_id },
               { name: "referee_robot_level", value: latest.referee_robot_level },
-              { name: "referee_shooter_barrel_cooling_value", value: latest.referee_shooter_barrel_cooling_value },
+              { name: "referee_feed_barrel_cooling_value", value: latest.referee_feed_barrel_cooling_value },
               { name: "chassis_mode", value: latest.chassis_mode },
               { name: "gimbal_mode", value: latest.gimbal_mode },
-              { name: "shoot_mode", value: latest.shoot_mode },
-              { name: "shoot_load_mode", value: latest.shoot_load_mode },
-              { name: "shoot_lid_mode", value: latest.shoot_lid_mode },
-              { name: "shoot_friction_mode", value: latest.shoot_friction_mode },
-              { name: "shoot_bullet_speed", value: `${latest.shoot_bullet_speed} (${bulletSpeedName(latest.shoot_bullet_speed)})` },
-              { name: "shoot_rest_heat", value: latest.shoot_rest_heat },
+              { name: "feed_mode", value: latest.feed_mode },
+              { name: "feed_load_mode", value: latest.feed_load_mode },
+              { name: "feed_hatch_mode", value: latest.feed_hatch_mode },
+              { name: "feed_roller_mode", value: latest.feed_roller_mode },
+              { name: "feed_piece_speed", value: `${latest.feed_piece_speed} (${pieceSpeedName(latest.feed_piece_speed)})` },
+              { name: "feed_rest_heat", value: latest.feed_rest_heat },
               { name: "can_link_bitmap", value: `0x${latest.can_link_bitmap.toString(16).padStart(2, "0")}` },
               { name: "can1_online(bit0)", value: avail(bitOn(latest.can_link_bitmap, 0)) },
               { name: "can2_online(bit1)", value: avail(bitOn(latest.can_link_bitmap, 1)) },
@@ -1755,16 +1755,16 @@
           ? [
               { name: "motor_online_bitmap", value: `0x${latest.motor_online_bitmap.toString(16).padStart(2, "0")}` },
               { name: "gimbal_motor_online_bitmap", value: `0x${latest.gimbal_motor_online_bitmap.toString(16).padStart(2, "0")}` },
-              { name: "shoot_motor_online_bitmap", value: `0x${latest.shoot_motor_online_bitmap.toString(16).padStart(2, "0")}` },
+              { name: "feed_motor_online_bitmap", value: `0x${latest.feed_motor_online_bitmap.toString(16).padStart(2, "0")}` },
               { name: "motor_online_lf", value: avail(bitOn(latest.motor_online_bitmap, 0)) },
               { name: "motor_online_rf", value: avail(bitOn(latest.motor_online_bitmap, 1)) },
               { name: "motor_online_lb", value: avail(bitOn(latest.motor_online_bitmap, 2)) },
               { name: "motor_online_rb", value: avail(bitOn(latest.motor_online_bitmap, 3)) },
               { name: "gimbal_yaw_online", value: avail(bitOn(latest.gimbal_motor_online_bitmap, 0)) },
               { name: "gimbal_pitch_online", value: avail(bitOn(latest.gimbal_motor_online_bitmap, 1)) },
-              { name: "shoot_loader_online", value: avail(bitOn(latest.shoot_motor_online_bitmap, 0)) },
-              { name: "shoot_friction_l_online", value: avail(bitOn(latest.shoot_motor_online_bitmap, 1)) },
-              { name: "shoot_friction_r_online", value: avail(bitOn(latest.shoot_motor_online_bitmap, 2)) },
+              { name: "feed_indexer_online", value: avail(bitOn(latest.feed_motor_online_bitmap, 0)) },
+              { name: "feed_roller_l_online", value: avail(bitOn(latest.feed_motor_online_bitmap, 1)) },
+              { name: "feed_roller_r_online", value: avail(bitOn(latest.feed_motor_online_bitmap, 2)) },
               { name: "motor_target_rpm_lf", value: latest.motor_target_rpm[0].toFixed(2) },
               { name: "motor_target_rpm_rf", value: latest.motor_target_rpm[1].toFixed(2) },
               { name: "motor_target_rpm_lb", value: latest.motor_target_rpm[2].toFixed(2) },
@@ -1814,7 +1814,7 @@
               { name: "status_chassis_feed_updated(bit4)", value: onOff(bitOn(latest.status_flags, 4)) },
               { name: "status_gimbal_cmd_updated(bit5)", value: onOff(bitOn(latest.status_flags, 5)) },
               { name: "status_chassis_cmd_updated(bit6)", value: onOff(bitOn(latest.status_flags, 6)) },
-              { name: "status_shoot_feed_updated(bit7)", value: onOff(bitOn(latest.status_flags, 7)) },
+              { name: "status_feed_state_updated(bit7)", value: onOff(bitOn(latest.status_flags, 7)) },
               { name: "vision_enabled(flag0)", value: onOff(bitOn(latest.remote_control_flags, 0)) },
               { name: "keyboard_mode(flag1)", value: onOff(bitOn(latest.remote_control_flags, 1)) },
               { name: "emergency_stop(flag2)", value: onOff(bitOn(latest.remote_control_flags, 2)) },
@@ -1869,10 +1869,10 @@
               { name: "chassis_cmd_vx", value: latest.chassis_cmd_vx.toFixed(3) },
               { name: "chassis_cmd_vy", value: latest.chassis_cmd_vy.toFixed(3) },
               { name: "chassis_cmd_wz", value: latest.chassis_cmd_wz.toFixed(3) },
-              { name: "shoot_rate", value: latest.shoot_rate.toFixed(3) },
-              { name: "shoot_loader_speed_aps", value: latest.shoot_loader_speed_aps.toFixed(3) },
-              { name: "shoot_friction_l_speed_aps", value: latest.shoot_friction_l_speed_aps.toFixed(3) },
-              { name: "shoot_friction_r_speed_aps", value: latest.shoot_friction_r_speed_aps.toFixed(3) },
+              { name: "feed_rate", value: latest.feed_rate.toFixed(3) },
+              { name: "feed_indexer_speed_aps", value: latest.feed_indexer_speed_aps.toFixed(3) },
+              { name: "feed_roller_l_speed_aps", value: latest.feed_roller_l_speed_aps.toFixed(3) },
+              { name: "feed_roller_r_speed_aps", value: latest.feed_roller_r_speed_aps.toFixed(3) },
             ]
           : [];
 
@@ -1912,8 +1912,8 @@
               { name: "gimbal_to_vision.pitch_rad", value: fmtMaybe(latest.vision_send_pitch_raw_rad, 6) },
               { name: "gimbal_to_vision.pitch_deg", value: fmtMaybe(radToDeg(latest.vision_send_pitch_raw_rad), 3) },
               { name: "gimbal_to_vision.pitch_vel_rad_s", value: fmtMaybe(latest.vision_send_pitch_vel_raw_rad_s, 6) },
-              { name: "gimbal_to_vision.bullet_speed_mps", value: fmtMaybe(latest.vision_send_bullet_speed_mps, 3) },
-              { name: "gimbal_to_vision.bullet_count", value: latest.vision_send_bullet_count },
+              { name: "gimbal_to_vision.piece_speed_mps", value: fmtMaybe(latest.vision_send_piece_speed_mps, 3) },
+              { name: "gimbal_to_vision.piece_count", value: latest.vision_send_piece_count },
             ]
           : [];
 
@@ -1934,24 +1934,24 @@
               { name: "chassis_power_estimated_w", value: latest.chassis_power_estimated_w.toFixed(3) },
               { name: "chassis_power_scale", value: latest.chassis_power_scale.toFixed(3) },
               { name: "chassis_power_mode_flags", value: `0x${latest.chassis_power_mode_flags.toString(16).padStart(2, "0")}` },
-              { name: "referee_shooter_barrel_cooling_value", value: latest.referee_shooter_barrel_cooling_value },
-              { name: "referee_shooter_barrel_heat_limit", value: latest.referee_shooter_barrel_heat_limit },
+              { name: "referee_feed_barrel_cooling_value", value: latest.referee_feed_barrel_cooling_value },
+              { name: "referee_feed_barrel_heat_limit", value: latest.referee_feed_barrel_heat_limit },
               { name: "referee_chassis_power_limit", value: latest.referee_chassis_power_limit },
-              { name: "referee_shooter_17mm_1_barrel_heat", value: latest.referee_shooter_17mm_1_barrel_heat },
-              { name: "referee_shooter_17mm_2_barrel_heat", value: latest.referee_shooter_17mm_2_barrel_heat },
-              { name: "referee_shooter_42mm_barrel_heat", value: latest.referee_shooter_42mm_barrel_heat },
-              { name: "referee_shoot_bullet_speed_mps", value: fmtMaybe(latest.referee_shoot_bullet_speed_mps, 3) },
+              { name: "referee_feed_17mm_1_barrel_heat", value: latest.referee_feed_17mm_1_barrel_heat },
+              { name: "referee_feed_17mm_2_barrel_heat", value: latest.referee_feed_17mm_2_barrel_heat },
+              { name: "referee_feed_42mm_barrel_heat", value: latest.referee_feed_42mm_barrel_heat },
+              { name: "referee_feed_piece_speed_mps", value: fmtMaybe(latest.referee_feed_piece_speed_mps, 3) },
               { name: "referee_power_management_flags", value: `0x${latest.referee_power_management_flags.toString(16).padStart(2, "0")}` },
               { name: "power_mgmt_gimbal(bit0)", value: onOff(bitOn(latest.referee_power_management_flags, 0)) },
               { name: "power_mgmt_chassis(bit1)", value: onOff(bitOn(latest.referee_power_management_flags, 1)) },
-              { name: "power_mgmt_shooter(bit2)", value: onOff(bitOn(latest.referee_power_management_flags, 2)) },
+              { name: "power_mgmt_feed(bit2)", value: onOff(bitOn(latest.referee_power_management_flags, 2)) },
               { name: "status_referee_online(bit0)", value: onOff(bitOn(latest.status_flags, 0)) },
-              { name: "shoot_mode", value: latest.shoot_mode },
-              { name: "shoot_load_mode", value: latest.shoot_load_mode },
-              { name: "shoot_friction_mode", value: latest.shoot_friction_mode },
-              { name: "shoot_bullet_speed", value: `${latest.shoot_bullet_speed} (${bulletSpeedName(latest.shoot_bullet_speed)})` },
-              { name: "shoot_rest_heat", value: latest.shoot_rest_heat },
-              { name: "shoot_rate", value: latest.shoot_rate.toFixed(3) },
+              { name: "feed_mode", value: latest.feed_mode },
+              { name: "feed_load_mode", value: latest.feed_load_mode },
+              { name: "feed_roller_mode", value: latest.feed_roller_mode },
+              { name: "feed_piece_speed", value: `${latest.feed_piece_speed} (${pieceSpeedName(latest.feed_piece_speed)})` },
+              { name: "feed_rest_heat", value: latest.feed_rest_heat },
+              { name: "feed_rate", value: latest.feed_rate.toFixed(3) },
               { name: "telemetry_drop_count", value: latest.telemetry_drop_count },
               { name: "can_link_bitmap", value: `0x${latest.can_link_bitmap.toString(16).padStart(2, "0")}` },
               { name: "can1_online(bit0)", value: avail(bitOn(latest.can_link_bitmap, 0)) },
@@ -2311,13 +2311,13 @@
                     ]}
                   />
                   <LineChartPanel
-                    title="Shoot Bullet Speed & Rate"
+                    title="Feed Piece Speed & Rate"
                     timestamps={s.timeline}
                     historyWindowMs={historyWindowMs}
-                    meta={`window=${historyWindowSec}s points=${s.referee.bulletSpeed.length}`}
+                    meta={`window=${historyWindowSec}s points=${s.referee.pieceSpeed.length}`}
                     series={[
-                      { name: "bullet_speed", color: "#1d4ed8", values: s.referee.bulletSpeed },
-                      { name: "shoot_rate", color: "#a21caf", values: s.referee.shootRate },
+                      { name: "piece_speed", color: "#1d4ed8", values: s.referee.pieceSpeed },
+                      { name: "feed_rate", color: "#a21caf", values: s.referee.feedRate },
                     ]}
                   />
                 </div>

@@ -87,22 +87,22 @@ with tempfile.TemporaryDirectory(prefix="sentry-uart-length-") as d:
     subprocess.run([str(exe)],check=True)
 print("production UART short-read length propagation: PASS")
 
-if (root/"application/sentry/sentry_aim_yaw_limit.h").is_file():
-    # Compile the actual vision branch of UpdateAimYawMotor with the real robot
+if (root/"application/sentry/sentry_head_yaw_limit.h").is_file():
+    # Compile the actual vision branch of UpdateHeadYawMotor with the real robot
     # calibration and encoder-coordinate helper. Motor/RTOS dependencies are
     # replaced only outside this adapter branch.
     adapter_source=(root/"application/sentry/sentry_steer_nav2.c").read_text()
-    start=adapter_source.index("    if (vision_state.active)",adapter_source.index("static void UpdateAimYawMotor("))
+    start=adapter_source.index("    if (vision_state.active)",adapter_source.index("static void UpdateHeadYawMotor("))
     pos=adapter_source.index("{",start);end=pos+1;depth=1
     while depth:
         depth+=(adapter_source[end]=="{")-(adapter_source[end]=="}");end+=1
     branch=adapter_source[start:end]
-    define_begin=adapter_source.index("#define AIM_YAW_SP_COMMAND_SIGN")
+    define_begin=adapter_source.index("#define HEAD_YAW_SP_COMMAND_SIGN")
     define_end=adapter_source.index("#if",define_begin)
     definitions=adapter_source[define_begin:define_end]
     adapter_preamble=r"""
 #include "sentry_vision.h"
-#include "sentry_aim_yaw_limit.h"
+#include "sentry_head_yaw_limit.h"
 #include "robot_sentry_swerve.h"
 #include <assert.h>
 #include <math.h>
@@ -114,9 +114,9 @@ static SentryVisionFeedback_s vision_feedback;
 """
     wrapper=r"""
 static float Adapter(uint16_t ecd,int16_t manual,uint8_t *was_enabled){
- const float relative=SentryYawRelativeDeg(ecd,SENTRY_AIM_YAW_RIGHT_LIMIT_ECD);
+ const float relative=SentryYawRelativeDeg(ecd,SENTRY_HEAD_YAW_RIGHT_LIMIT_ECD);
  uint8_t enabled=1u;
- float motor_rate=(float)manual*(float)SENTRY_AIM_YAW_COMMAND_SIGN;
+ float motor_rate=(float)manual*(float)SENTRY_HEAD_YAW_COMMAND_SIGN;
 """+branch+r"""
  *was_enabled=enabled;return motor_rate;
 }
@@ -126,16 +126,16 @@ static void Prepare(float target){
  vision_state.command.mode=1;vision_state.command.yaw=target;vision_state.command_ms=100;
 }
 int main(void){
- const uint16_t middle=(SENTRY_AIM_YAW_RIGHT_LIMIT_ECD+8192u-1365u)%8192u;
- const float relative=SentryYawRelativeDeg(middle,SENTRY_AIM_YAW_RIGHT_LIMIT_ECD);
+ const uint16_t middle=(SENTRY_HEAD_YAW_RIGHT_LIMIT_ECD+8192u-1365u)%8192u;
+ const float relative=SentryYawRelativeDeg(middle,SENTRY_HEAD_YAW_RIGHT_LIMIT_ECD);
  assert(relative<-59&&relative>-61);uint8_t enabled;
  Prepare(0);float rate=Adapter(middle,0,&enabled);assert(enabled&&vision_state.active&&fabsf(rate)<1e-6f);
  Prepare(.1f);rate=Adapter(middle,0,&enabled);assert(enabled&&vision_state.active&&rate>0); /* SP positive yaw is RIGHT, encoder increases RIGHT. */
  assert(fabsf(rate-400)<.01f);
  Prepare(-.1f);rate=Adapter(middle,0,&enabled);assert(enabled&&rate<0&&fabsf(rate+400)<.01f);
- const uint16_t right=(SENTRY_AIM_YAW_RIGHT_LIMIT_ECD+8192u-SENTRY_AIM_YAW_RIGHT_GUARD_ECD)%8192u;
+ const uint16_t right=(SENTRY_HEAD_YAW_RIGHT_LIMIT_ECD+8192u-SENTRY_HEAD_YAW_RIGHT_GUARD_ECD)%8192u;
  Prepare(.1f);rate=Adapter(right,0,&enabled);assert(!enabled&&!vision_state.active&&rate==0);
- const uint16_t left=(SENTRY_AIM_YAW_RIGHT_LIMIT_ECD+8192u-(SENTRY_AIM_YAW_TRAVEL_ECD-SENTRY_AIM_YAW_LEFT_GUARD_ECD))%8192u;
+ const uint16_t left=(SENTRY_HEAD_YAW_RIGHT_LIMIT_ECD+8192u-(SENTRY_HEAD_YAW_TRAVEL_ECD-SENTRY_HEAD_YAW_LEFT_GUARD_ECD))%8192u;
  Prepare(-.1f);rate=Adapter(left,0,&enabled);assert(!enabled&&!vision_state.active&&rate==0);
  Prepare(0);vision_state.active=0;rate=Adapter(middle,100,&enabled);assert(enabled&&rate==-100); /* Existing manual positive LEFT stays unchanged. */
  return 0;

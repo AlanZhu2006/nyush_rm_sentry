@@ -43,10 +43,10 @@ typedef enum
     UI_FIELD_CTRL = 0,
     UI_FIELD_VISION,
     UI_FIELD_CHASSIS,
-    UI_FIELD_SHOOTER,
-    UI_FIELD_FIRE,
-    UI_FIELD_LID,
-    UI_FIELD_BSPD,
+    UI_FIELD_FEED,
+    UI_FIELD_CADENCE,
+    UI_FIELD_HATCH,
+    UI_FIELD_PIECE_SPEED,
     UI_FIELD_HEAT,
     UI_FIELD_POWER,
     UI_FIELD_ESTOP,
@@ -63,8 +63,8 @@ typedef struct
 {
     Chassis_Ctrl_Cmd_s chassis_cmd;
     Gimbal_Ctrl_Cmd_s gimbal_cmd;
-    Shoot_Ctrl_Cmd_s shoot_cmd;
-    Shoot_Upload_Data_s shoot_feed;
+    Feed_Ctrl_Cmd_s feed_cmd;
+    Feed_Upload_Data_s feed_state;
     RobotCMDDebugState_s cmd_debug;
 } Referee_UI_Runtime_s;
 
@@ -77,8 +77,8 @@ static const char ui_value_names[UI_FIELD_COUNT][4] = {
     "d05", "d06", "d07", "d08", "d09",
 };
 static const char *const ui_label_text[UI_FIELD_COUNT] = {
-    "CTRL:", "VISION:", "CHASSIS:", "SHOOTER:", "FIRE:",
-    "LID:", "BSPD:", "HEAT:", "POWER:", "ESTOP:",
+    "CTRL:", "VISION:", "CHASSIS:", "FEED:", "CADENCE:",
+    "HATCH:", "PIECE SPD:", "HEAT:", "POWER:", "ESTOP:",
 };
 static const UI_Field_Layout_s ui_field_layout[UI_FIELD_COUNT] = {
     {120u, 300u, 760u},
@@ -100,14 +100,14 @@ static const uint32_t ui_label_color[UI_FIELD_COUNT] = {
 static referee_info_t *referee_recv_info;
 static Subscriber_t *ui_chassis_cmd_sub;
 static Subscriber_t *ui_gimbal_cmd_sub;
-static Subscriber_t *ui_shoot_cmd_sub;
-static Subscriber_t *ui_shoot_feed_sub;
+static Subscriber_t *ui_feed_cmd_sub;
+static Subscriber_t *ui_feed_state_sub;
 static Referee_UI_Runtime_s ui_runtime_state;
 static uint8_t ui_runtime_initialized;
 
 uint8_t UI_Seq;
 
-static Graph_Data_t ui_shoot_line[5];
+static Graph_Data_t ui_feed_line[5];
 static Graph_Data_t ui_power_graph[2];
 static String_Data_t ui_state_label[UI_FIELD_COUNT];
 static String_Data_t ui_state_value[UI_FIELD_COUNT];
@@ -151,24 +151,24 @@ static const char *ChassisModeText(chassis_mode_e mode)
     }
 }
 
-static const char *ShooterStateText(const Referee_UI_Runtime_s *state)
+static const char *FeederStateText(const Referee_UI_Runtime_s *state)
 {
-    float loader_speed_abs = fabsf(state->shoot_feed.loader_speed_aps);
+    float indexer_speed_abs = fabsf(state->feed_state.indexer_speed_aps);
 
     if (state->cmd_debug.reverse_request_active ||
-        state->shoot_cmd.load_mode == LOAD_REVERSE)
+        state->feed_cmd.load_mode == LOAD_REVERSE)
     {
         return "REVERSE";
     }
 
-    if (state->shoot_cmd.load_mode != LOAD_STOP &&
-        (state->cmd_debug.fire_request_active || loader_speed_abs > 1.0f))
+    if (state->feed_cmd.load_mode != LOAD_STOP &&
+        (state->cmd_debug.release_request_active || indexer_speed_abs > 1.0f))
     {
-        return "FIRING";
+        return "FEEDING";
     }
 
-    if (state->cmd_debug.shooter_ready ||
-        state->shoot_cmd.friction_mode == FRICTION_ON)
+    if (state->cmd_debug.feed_ready ||
+        state->feed_cmd.roller_mode == ROLLER_ON)
     {
         return "READY";
     }
@@ -176,34 +176,34 @@ static const char *ShooterStateText(const Referee_UI_Runtime_s *state)
     return "SAFE";
 }
 
-static const char *FireSelectText(shoot_fire_select_e select)
+static const char *CadenceText(feed_cadence_e select)
 {
     switch (select)
     {
-    case FIRE_SELECT_SINGLE:
+    case CADENCE_SINGLE:
         return "1";
-    case FIRE_SELECT_TRIPLE:
+    case CADENCE_TRIPLE:
         return "3";
-    case FIRE_SELECT_AUTO:
+    case CADENCE_STREAM:
     default:
         return "AUTO";
     }
 }
 
-static const char *LidModeText(lid_mode_e mode)
+static const char *HatchModeText(hatch_mode_e mode)
 {
-    return (mode == LID_OPEN) ? "OPEN" : "CLOSE";
+    return (mode == HATCH_OPEN) ? "OPEN" : "CLOSE";
 }
 
-static const char *BulletSpeedText(Bullet_Speed_e speed)
+static const char *PieceSpeedText(Piece_Speed_e speed)
 {
     switch (speed)
     {
-    case SMALL_AMU_15:
+    case SMALL_PIECE_15:
         return "15";
-    case SMALL_AMU_18:
+    case SMALL_PIECE_18:
         return "18";
-    case SMALL_AMU_30:
+    case SMALL_PIECE_30:
         return "30";
     default:
         return "--";
@@ -221,17 +221,17 @@ static uint32_t VisionFieldColor(const Referee_UI_Runtime_s *state)
                                                               : UI_Color_Yellow;
 }
 
-static uint32_t ShooterFieldColor(const char *shooter_state)
+static uint32_t FeederFieldColor(const char *feed_state)
 {
-    if (strcmp(shooter_state, "REVERSE") == 0)
+    if (strcmp(feed_state, "REVERSE") == 0)
     {
         return UI_Color_Yellow;
     }
-    if (strcmp(shooter_state, "FIRING") == 0)
+    if (strcmp(feed_state, "FEEDING") == 0)
     {
         return UI_Color_Pink;
     }
-    if (strcmp(shooter_state, "READY") == 0)
+    if (strcmp(feed_state, "READY") == 0)
     {
         return UI_Color_Green;
     }
@@ -284,13 +284,13 @@ static void CollectRuntimeState(void)
     {
         SubGetMessage(ui_gimbal_cmd_sub, &ui_runtime_state.gimbal_cmd);
     }
-    if (ui_shoot_cmd_sub != NULL)
+    if (ui_feed_cmd_sub != NULL)
     {
-        SubGetMessage(ui_shoot_cmd_sub, &ui_runtime_state.shoot_cmd);
+        SubGetMessage(ui_feed_cmd_sub, &ui_runtime_state.feed_cmd);
     }
-    if (ui_shoot_feed_sub != NULL)
+    if (ui_feed_state_sub != NULL)
     {
-        SubGetMessage(ui_shoot_feed_sub, &ui_runtime_state.shoot_feed);
+        SubGetMessage(ui_feed_state_sub, &ui_runtime_state.feed_state);
     }
 
     RobotCMDGetDebugState(&ui_runtime_state.cmd_debug);
@@ -342,14 +342,14 @@ static void DrawFieldValues(uint32_t graph_operate)
 {
     char heat_text[20] = {0};
     char power_text[20] = {0};
-    const char *shooter_state;
+    const char *feed_state;
     uint16_t current_heat;
     uint16_t heat_limit;
     float chassis_power;
 
-    shooter_state = ShooterStateText(&ui_runtime_state);
-    current_heat = referee_recv_info->PowerHeatData.shooter_17mm_1_barrel_heat;
-    heat_limit = referee_recv_info->GameRobotState.shooter_barrel_heat_limit;
+    feed_state = FeederStateText(&ui_runtime_state);
+    current_heat = referee_recv_info->PowerHeatData.feed_17mm_1_barrel_heat;
+    heat_limit = referee_recv_info->GameRobotState.feed_barrel_heat_limit;
     chassis_power = referee_recv_info->PowerHeatData.chassis_power;
 
     snprintf(heat_text, sizeof(heat_text), "%u/%u",
@@ -370,14 +370,14 @@ static void DrawFieldValues(uint32_t graph_operate)
                        ui_runtime_state.cmd_debug.vision_enabled ? "ON" : "OFF");
         DrawValueField(UI_FIELD_CHASSIS, graph_operate, UI_Color_Main,
                        ChassisModeText(ui_runtime_state.chassis_cmd.chassis_mode));
-        DrawValueField(UI_FIELD_SHOOTER, graph_operate,
-                       ShooterFieldColor(shooter_state), shooter_state);
-        DrawValueField(UI_FIELD_FIRE, graph_operate, UI_Color_White,
-                       FireSelectText(ui_runtime_state.cmd_debug.fire_select));
-        DrawValueField(UI_FIELD_LID, graph_operate, UI_Color_White,
-                       LidModeText(ui_runtime_state.shoot_cmd.lid_mode));
-        DrawValueField(UI_FIELD_BSPD, graph_operate, UI_Color_White,
-                       BulletSpeedText(ui_runtime_state.shoot_cmd.bullet_speed));
+        DrawValueField(UI_FIELD_FEED, graph_operate,
+                       FeederFieldColor(feed_state), feed_state);
+        DrawValueField(UI_FIELD_CADENCE, graph_operate, UI_Color_White,
+                       CadenceText(ui_runtime_state.cmd_debug.cadence));
+        DrawValueField(UI_FIELD_HATCH, graph_operate, UI_Color_White,
+                       HatchModeText(ui_runtime_state.feed_cmd.hatch_mode));
+        DrawValueField(UI_FIELD_PIECE_SPEED, graph_operate, UI_Color_White,
+                       PieceSpeedText(ui_runtime_state.feed_cmd.piece_speed));
         DrawValueField(UI_FIELD_HEAT, graph_operate,
                        HeatFieldColor(current_heat, heat_limit), heat_text);
         DrawValueField(UI_FIELD_POWER, graph_operate,
@@ -402,14 +402,14 @@ static void DrawFieldValues(uint32_t graph_operate)
                      ui_runtime_state.cmd_debug.vision_enabled ? "ON" : "OFF");
     UpdateValueField(UI_FIELD_CHASSIS, UI_Color_Main,
                      ChassisModeText(ui_runtime_state.chassis_cmd.chassis_mode));
-    UpdateValueField(UI_FIELD_SHOOTER, ShooterFieldColor(shooter_state),
-                     shooter_state);
-    UpdateValueField(UI_FIELD_FIRE, UI_Color_White,
-                     FireSelectText(ui_runtime_state.cmd_debug.fire_select));
-    UpdateValueField(UI_FIELD_LID, UI_Color_White,
-                     LidModeText(ui_runtime_state.shoot_cmd.lid_mode));
-    UpdateValueField(UI_FIELD_BSPD, UI_Color_White,
-                     BulletSpeedText(ui_runtime_state.shoot_cmd.bullet_speed));
+    UpdateValueField(UI_FIELD_FEED, FeederFieldColor(feed_state),
+                     feed_state);
+    UpdateValueField(UI_FIELD_CADENCE, UI_Color_White,
+                     CadenceText(ui_runtime_state.cmd_debug.cadence));
+    UpdateValueField(UI_FIELD_HATCH, UI_Color_White,
+                     HatchModeText(ui_runtime_state.feed_cmd.hatch_mode));
+    UpdateValueField(UI_FIELD_PIECE_SPEED, UI_Color_White,
+                     PieceSpeedText(ui_runtime_state.feed_cmd.piece_speed));
     UpdateValueField(UI_FIELD_HEAT,
                      HeatFieldColor(current_heat, heat_limit), heat_text);
     UpdateValueField(UI_FIELD_POWER,
@@ -491,19 +491,19 @@ static void RedrawFullUI(uint8_t delete_first)
         UIDelete(&referee_recv_info->referee_id, UI_Data_Del_ALL, 0);
     }
 
-    UILineDraw(&ui_shoot_line[0], "c00", UI_Graph_ADD, UI_LABEL_LAYER, UI_Color_White,
+    UILineDraw(&ui_feed_line[0], "c00", UI_Graph_ADD, UI_LABEL_LAYER, UI_Color_White,
                3, 710, 540, 1210, 540);
-    UILineDraw(&ui_shoot_line[1], "c01", UI_Graph_ADD, UI_LABEL_LAYER, UI_Color_White,
+    UILineDraw(&ui_feed_line[1], "c01", UI_Graph_ADD, UI_LABEL_LAYER, UI_Color_White,
                3, 960, 340, 960, 740);
-    UILineDraw(&ui_shoot_line[2], "c02", UI_Graph_ADD, UI_LABEL_LAYER, UI_Color_Yellow,
+    UILineDraw(&ui_feed_line[2], "c02", UI_Graph_ADD, UI_LABEL_LAYER, UI_Color_Yellow,
                2, 810, 490, 1110, 490);
-    UILineDraw(&ui_shoot_line[3], "c03", UI_Graph_ADD, UI_LABEL_LAYER, UI_Color_Yellow,
+    UILineDraw(&ui_feed_line[3], "c03", UI_Graph_ADD, UI_LABEL_LAYER, UI_Color_Yellow,
                2, 810, 515, 1110, 515);
-    UILineDraw(&ui_shoot_line[4], "c04", UI_Graph_ADD, UI_LABEL_LAYER, UI_Color_Yellow,
+    UILineDraw(&ui_feed_line[4], "c04", UI_Graph_ADD, UI_LABEL_LAYER, UI_Color_Yellow,
                2, 810, 565, 1110, 565);
     UIGraphRefresh(&referee_recv_info->referee_id, 5,
-                   ui_shoot_line[0], ui_shoot_line[1], ui_shoot_line[2],
-                   ui_shoot_line[3], ui_shoot_line[4]);
+                   ui_feed_line[0], ui_feed_line[1], ui_feed_line[2],
+                   ui_feed_line[3], ui_feed_line[4]);
 
     for (i = 0; i < UI_FIELD_COUNT; ++i)
     {
@@ -532,8 +532,8 @@ referee_info_t *UITaskInit(UART_HandleTypeDef *referee_usart_handle)
     referee_recv_info = RefereeInit(referee_usart_handle);
     ui_chassis_cmd_sub = SubRegister("chassis_cmd", sizeof(Chassis_Ctrl_Cmd_s));
     ui_gimbal_cmd_sub = SubRegister("gimbal_cmd", sizeof(Gimbal_Ctrl_Cmd_s));
-    ui_shoot_cmd_sub = SubRegister("shoot_cmd", sizeof(Shoot_Ctrl_Cmd_s));
-    ui_shoot_feed_sub = SubRegister("shoot_feed", sizeof(Shoot_Upload_Data_s));
+    ui_feed_cmd_sub = SubRegister("feed_cmd", sizeof(Feed_Ctrl_Cmd_s));
+    ui_feed_state_sub = SubRegister("feed_state", sizeof(Feed_Upload_Data_s));
 
     memset(&ui_runtime_state, 0, sizeof(ui_runtime_state));
     memset(ui_value_cache, 0, sizeof(ui_value_cache));

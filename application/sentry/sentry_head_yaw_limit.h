@@ -1,5 +1,5 @@
-#ifndef SENTRY_AIM_YAW_LIMIT_H
-#define SENTRY_AIM_YAW_LIMIT_H
+#ifndef SENTRY_HEAD_YAW_LIMIT_H
+#define SENTRY_HEAD_YAW_LIMIT_H
 
 #include <math.h>
 #include <stdint.h>
@@ -128,4 +128,4 @@ static inline float SentryYawClampOutput(float output, float relative_deg,
     return output;
 }
 
-#endif /* SENTRY_AIM_YAW_LIMIT_H */
+#endif /* SENTRY_HEAD_YAW_LIMIT_H */

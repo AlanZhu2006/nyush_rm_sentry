@@ -11,7 +11,7 @@ import statistics
 import time
 
 
-def summarize_small_yaw(rows):
+def summarize_head_yaw(rows):
     """Summarize mapped yaw feedback without inferring a control-loop cause."""
     online_count = 0
     samples = []
@@ -30,7 +30,7 @@ def summarize_small_yaw(rows):
         return {
             **result,
             "motion_observed": None,
-            "assessment": "Small yaw is not online or this older export lacks standalone-yaw mapping; cannot assess prior J/L motion.",
+            "assessment": "Head yaw is not online or this older export lacks standalone-yaw mapping. Prior J/L motion cannot be assessed.",
         }
     if not samples:
         return {
@@ -56,7 +56,7 @@ def summarize_small_yaw(rows):
     if len(samples) <= 10:
         assessment = "Too few mapped online samples to assess motion."
     elif not motion_observed:
-        assessment = "Mapped small-yaw feedback is present, but this window is static; cannot assess motion pauses."
+        assessment = "Mapped head-yaw feedback is present, but this window is static; cannot assess motion pauses."
     else:
         assessment = "Motion is present; summary statistics alone do not establish pause causes or whether PID needs adjustment."
     return {
@@ -105,7 +105,7 @@ def main():
         },
         "last_steer_ecd": {wheel: int(last[f"swerve_steer_actual_ecd_{wheel}"])
                            for wheel in ("lf", "rf", "lr", "rr")},
-        "small_yaw": summarize_small_yaw(list(rows)),
+        "head_yaw": summarize_head_yaw(list(rows)),
         "note": "Only parsed RTT monitor records are checked; rejected CRC frames are not included in the export.",
     }))
     return 0

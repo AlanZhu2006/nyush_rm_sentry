@@ -20,31 +20,32 @@ body-frame velocity commands.
 ROS coordinates are `+x` forward, `+y` left, and `+yaw` counter-clockwise.
 Controller command units are mm/s and mrad/s. Motor order is LF, RF, LR, RR.
 
-## Browser aiming and lower-yaw request
+## Browser head and lower-yaw request
 
-Run `just wasd` and enable `ENABLE SMALL YAW` separately from chassis control.
-Hold `J` or the left button for a positive logical small-yaw rate, and `L` or the right
+Run `just wasd` and enable `ENABLE HEAD YAW` separately from chassis control.
+Hold `J` or the left button for a positive logical head-yaw rate, and `L` or the right
 button for a negative logical rate. The MCU maps positive logical input to
 decreasing motor encoder angle, matching physical left on this mechanism.
 The maximum request is 0.60 rad/s (34.4 degrees/s),
 scaled by the selected speed setting. Releasing the key sends zero rate;
 inside the permitted range it holds the target, while at an edge it stops
 output. Escape, Space, losing page focus, and the
-350 ms browser watchdog release small-yaw control. A yaw-only session does
+350 ms browser watchdog release head-yaw control. A yaw-only session does
 not publish chassis commands, including when it exits.
-The 20/40/60/80/100 percent settings scale translation, Q/E and J/L. Chassis
-maximums remain 0.8 m/s and 2.4 rad/s; B-mode chassis and lower-yaw requests
-remain 0.5 rad/s. MCU chassis caps are 800 mm/s, 2400 mrad/s and 2500 RPM.
-Only small yaw has the increased 0.60 rad/s request; its USB clamp and target
+The 20/40/60/80/100 percent settings scale translation and J/L. Holding Q or E
+requests a chassis spin in place and pauses translation. Q/E and B request up
+to 0.5 rad/s, bounded by the browser controller's `--turn` limit. The lower-yaw
+request has a separate MCU setpoint. MCU chassis caps are 800 mm/s, 2400
+mrad/s and 2500 RPM.
+Only head yaw has the increased 0.60 rad/s request; its USB clamp and target
 integrator both accept up to 600 mrad/s. The bridge's pitch limit is unchanged.
 
 The browser sends these rates in the `x` field of `/sentry/gimbal_manual`;
 the USB bridge encodes them in a second 15-byte CRC-protected frame (type
-`0x02`). The current configuration assigns upper GM6020 yaw to CAN2 motor
-ID 4 (feedback ID `0x208`); this setting must match the physical wiring.
-The inherited ID 6 belongs to the lower yaw. On 2026-10-28, the operator placed
-small yaw at its right mechanical stop; read-only feedback was stable at ECD
-7309. `SENTRY_AIM_YAW_RIGHT_LIMIT_ECD` stores that absolute position, so a
+`0x02`). The current configuration assigns upper GM6020 yaw to CAN3 motor
+ID 4 (feedback ID `0x208`). On 2026-10-28, the operator placed
+head yaw at its right mechanical stop; read-only feedback was stable at ECD
+7309. `SENTRY_HEAD_YAW_RIGHT_LIMIT_ECD` stores that absolute position, so a
 reboot does not redefine the stop. Encoder angle increases toward physical
 right. The mechanism relaxed from 7309 to about 7303 after reset, so the
 controller stops rightward requests sixteen encoder counts (0.703 degrees)
@@ -54,7 +55,7 @@ can leave the boundary in small increments without jumping to a new reference.
 A motor-task output hook also clips any positive residual PI output at the
 edge. This protection is independent of the browser and ROS command source.
 On 2026-10-30, the operator confirmed the current position as the left stop;
-read-only feedback remained at ECD 4569. `SENTRY_AIM_YAW_LEFT_LIMIT_ECD`
+read-only feedback remained at ECD 4569. `SENTRY_HEAD_YAW_LEFT_LIMIT_ECD`
 stores this second absolute boundary. The physical span is 2740 counts
 (120.410 degrees). A sixteen-count inward guard also applies at the left:
 the permitted target interval is ECD 4585 through 7293 (119.004 degrees),
@@ -72,16 +73,16 @@ outward/zero control and outward motor output, in addition to the original
 exact target/output clamps. An inward request remains allowed. A restart
 at ECD 4590 therefore immediately reports the left software limit. This is
 encoder-based software protection; there are no physical limit-switch inputs.
-The MCU stops output when aim commands expire after 300 ms. Chassis/B mode
-continues publishing the shared aim frame, so zero yaw rate can still hold
+The MCU stops output when head commands expire after 300 ms. Chassis/B mode
+continues publishing the shared head frame, so zero yaw rate can still hold
 the current angle while that mode remains enabled. The chassis command
-remains type `0x01`, so aiming cannot silently change chassis `wz`.
+remains type `0x01`, so head cannot silently change chassis `wz`.
 
-USB telemetry status bit `0x40` identifies firmware that reports small-yaw
+USB telemetry status bit `0x40` identifies firmware that reports head-yaw
 feedback, and bit `0x04` reports a fresh GM6020 feedback stream. The bridge
-publishes `/sentry/aim_yaw_online` (`std_msgs/Bool`) for each valid supported
+publishes `/sentry/head_yaw_online` (`std_msgs/Bool`) for each valid supported
 telemetry frame. The browser requires a fresh online sample (within 250 ms)
-to arm small-yaw control. Missing capability, missing USB telemetry, or stale
+to arm head-yaw control. Missing capability, missing USB telemetry, or stale
 ROS feedback displays unknown instead of claiming the motor is offline.
 Offline or expired feedback disarms manual yaw and requires enabling it again.
 The original type `0x81` frame retains status bit `0x80` for the right guard.
@@ -98,17 +99,17 @@ enabled `0x80`. High status bits without their capability bit are rejected.
 Older low-four-bit frames remain valid yaw feedback but report chassis state
 as unknown. The HTTP state exposes `chassis_ready`, steering/drive group
 online state, actual output enable and `chassis_block_reason`; the page shows
-why the base cannot move. The chassis and small-yaw arm buttons stay separate.
+why the base cannot move. The chassis and head-yaw arm buttons stay separate.
 The two frames share one 58-byte USB transfer every 50 ms; chassis cadence
 and the old frame layout are unchanged. The bridge publishes
-`/sentry/aim_yaw_left_limit` and `/sentry/aim_yaw_right_limit` as `std_msgs/Bool`.
+`/sentry/head_yaw_left_limit` and `/sentry/head_yaw_right_limit` as `std_msgs/Bool`.
 The page and HTTP server suppress `J` at the left guard and `L` at the right;
 unknown or expired feedback blocks its corresponding direction. The other
 direction remains available to leave a boundary. Firmware enforces the same
 restriction for direct ROS or USB input. Tests exercise the compiled C helper
 without issuing commands into either mechanical stop.
 
-`/sentry/aim_yaw_feedback` is `std_msgs/Float64MultiArray` containing
+`/sentry/head_yaw_feedback` is `std_msgs/Float64MultiArray` containing
 `[ecd, actual_deg, target_deg, speed_deg_s, output, flags, mcu_ms]`.
 The HTTP state endpoint exposes these diagnostics and tracking error, with
 stale numeric values returned as `null`; the page displays tracking error.
@@ -157,7 +158,7 @@ The recorded leftmost point was ECD 4727, with target about 4690, both above
 the left-entry threshold 4593. At that time the reference stopped advancing;
 the old RTT packet does not include input keys or limit/enable history, so it
 cannot identify a mechanical obstruction or explain why the input stopped.
-Use `capture_small_yaw_state.py` alongside RTT for subsequent tests: its
+Use `capture_head_yaw_state.py` alongside RTT for subsequent tests: its
 read-only HTTP samples record keys, enable state, output, limits and feedback
 age. The 20 Hz HTTP record classifies sustained stops; use 100 Hz RTT angle
 data for the faster oscillation. Reports are in `monitor/yaw_vibration_analysis_20261030/`.
@@ -176,17 +177,17 @@ used to set either boundary or to validate this code update.
 `just logger --backend jlink` exposes the RTT viewer on port 8765. The standalone
 swerve snapshot now fills the existing dashboard yaw target/actual angle,
 target/actual speed and raw encoder fields at 100 Hz; the yaw online bit also
-reflects the standalone CAN2 ID4 feedback. Dashboard v8 stays 415 payload
+reflects the standalone CAN3 ID4 feedback. Dashboard v8 stays 415 payload
 bytes and 425 frame bytes. Earlier exports with placeholder zero gimbal data
-cannot reconstruct small-yaw motion performed before this mapping was added.
+cannot reconstruct head-yaw motion performed before this mapping was added.
 Read a monitor export without claiming the probe using
 `just _py scripts/diagnostics/logger_feedback_health.py monitor/<export>.txt`.
 It summarizes recent frame cadence, sequence gaps, online bitmaps and available
 yaw motion. Use
 the USB `0x82` telemetry or the verified read-only probe diagnostic to check
-small yaw independently.
+head yaw independently.
 
-Aim feedback validity uses a received eight-byte CAN frame and the existing
+Head feedback validity uses a received eight-byte CAN frame and the existing
 motor watchdog. It must not use the DJI driver's `feed_cnt` as a packet count:
 that field stores a DWT cycle timestamp. H7 DWT initialization unlocks the
 Cortex-M7 trace registers and restores cycle counting after debugger detach.
@@ -194,9 +195,9 @@ Application command deadlines and manual target integration use the RTOS tick cl
 USB suspend/resume restores the PHY clock when low-power mode is disabled.
 
 Read-only hardware inspection is available through
-`just _py scripts/diagnostics/small_yaw_status.py`. The tool verifies allocated
+`just _py scripts/diagnostics/head_yaw_status.py`. The tool verifies allocated
 flash sections against the ELF before inspecting motor pointers; unwritten
-linker padding is excluded. `check_small_yaw_live.py` reads the browser status
+linker padding is excluded. `check_head_yaw_live.py` reads the browser status
 by default. Its explicit `--jog` option makes only one 20%-speed request for
 up to 0.1 seconds (roughly 0.17 degrees of target change) and then releases
 control. This is a small command-path check, not mechanical-limit calibration
@@ -207,19 +208,19 @@ about 0.025 seconds to preserve the same small target change.
 The inherited sentry config says pitch is CAN2 ID 7 and sets both angle limits
 to zero. A separate `controls_typec` sentry config says CAN2 ID 5 with limits
 -28 to +25 degrees. Neither identifies the live motor in this robot. Pitch is
-disabled by `SENTRY_AIM_PITCH_ENABLED=0` until its ID, polarity and physical
+disabled by `SENTRY_HEAD_PITCH_ENABLED=0` until its ID, polarity and physical
 limits are verified on the robot. The browser suppresses up/down input. Keep
 the mechanism unpowered while identifying the motor and measuring its free
 travel; leave margin inside both hard stops when setting software limits.
 
-The operator confirmed the lower yaw is DaMiao on CAN1 ID 6. The speed-mode
-backend uses the existing bench-profile master ID 0 and is enabled by
-`SENTRY_LOWER_YAW_DM_ENABLED=1`. B toggles its 0.5 rad/s request; toggling it
-off commands zero speed, and a stale or disabled browser command stops the motor.
-The type `0x02` frame carries the lower-yaw request separately from chassis
-`wz`. The browser's B mode currently also requests a fixed 0.5 rad/s chassis
-spin, with W/A/S/D translation still available. Verify direction and actual
-speed with the robot supported before increasing the configured rate.
+The lower DaMiao yaw uses CAN3, motor ID 7, and feedback ID 0. While the motor
+is stopped, the firmware queries `ESC_ID` every 250 ms using the same motor
+ID as the control path.
+
+Motor ID 7 uses CAN ID `0x207` for speed commands. The GM6020 head-yaw feedback
+on CAN3 uses `0x208`. If a config change makes these IDs collide, the firmware
+blocks lower-yaw speed control and logs the conflict at startup. The type
+`0x02` frame carries the lower-yaw request separately from chassis `wz`.
 
 ## Safety behavior
 

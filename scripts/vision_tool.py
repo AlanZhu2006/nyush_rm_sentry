@@ -2,7 +2,7 @@
 """Interactive vision communication tool for SP protocol.
 
 Communicates with the STM32 MCU over UART/VCP using SP protocol. Supports:
-  - Read mode:  display MCU data (quaternion, yaw/pitch, bullet speed, etc.)
+  - Read mode:  display MCU data (quaternion, yaw/pitch, piece speed, etc.)
   - Write mode: send vision commands to MCU interactively
 
     python3 vision_tool.py
@@ -62,7 +62,7 @@ SP_HEADER_1 = ord('S')
 SP_HEADER_2 = ord('P')
 
 # GimbalToVision: 43/44 bytes (云台 -> 视觉)
-# struct: head[2] + mode(1) + (pad?) + q[4](16) + yaw(4) + yaw_vel(4) + pitch(4) + pitch_vel(4) + bullet_speed(4) + bullet_count(2) + crc16(2)
+# struct: head[2] + mode(1) + (pad?) + q[4](16) + yaw(4) + yaw_vel(4) + pitch(4) + pitch_vel(4) + piece_speed(4) + piece_count(2) + crc16(2)
 # Packed size = 43 bytes, default alignment size = 44 bytes
 GIMBAL_TO_VISION_MIN_SIZE = 43
 GIMBAL_TO_VISION_MAX_SIZE = 44
@@ -75,8 +75,8 @@ VISION_TO_GIMBAL_SIZE = 29
 VISION_TO_GIMBAL_FMT = '<2sB ffffff H'  # Little-endian
 
 # Enum labels
-GIMBAL_MODE = {0: "IDLE", 1: "AUTO_AIM", 2: "SMALL_BUFF", 3: "BIG_BUFF"}
-VISION_MODE = {0: "NO_CONTROL", 1: "CONTROL_GIMBAL", 2: "CONTROL_GIMBAL_FIRE"}
+GIMBAL_MODE = {0: "IDLE", 1: "AUTO_DIRECT", 2: "SMALL_BUFF", 3: "BIG_BUFF"}
+VISION_MODE = {0: "NO_CONTROL", 1: "CONTROL_GIMBAL", 2: "CONTROL_GIMBAL_RELEASE"}
 
 # ---------------------------------------------------------------------------
 # ANSI colors
@@ -125,7 +125,7 @@ def parse_gimbal_to_vision(data: bytes) -> dict:
         raise ValueError(f"CRC mismatch: calc={calc_crc:04X}, recv={recv_crc:04X}")
 
     # Unpack data
-    # Format: '<3B9f2H' -> [head[0], head[1], mode, q[0], q[1], q[2], q[3], yaw, yaw_vel, pitch, pitch_vel, bullet_speed, bullet_count, crc16]
+    # Format: '<3B9f2H' -> [head[0], head[1], mode, q[0], q[1], q[2], q[3], yaw, yaw_vel, pitch, pitch_vel, piece_speed, piece_count, crc16]
     fmt = GIMBAL_TO_VISION_FMT_44 if len(data) == GIMBAL_TO_VISION_MAX_SIZE else GIMBAL_TO_VISION_FMT_43
     unpacked = struct.unpack(fmt, data)
 
@@ -136,8 +136,8 @@ def parse_gimbal_to_vision(data: bytes) -> dict:
         'yaw_vel': unpacked[7],        # index 7
         'pitch': unpacked[8],          # index 8
         'pitch_vel': unpacked[9],      # index 9
-        'bullet_speed': unpacked[10],  # index 10
-        'bullet_count': unpacked[11],  # index 11
+        'piece_speed': unpacked[10],  # index 10
+        'piece_count': unpacked[11],  # index 11
         # crc16 is at index 12, not extracted
     }
 
@@ -210,8 +210,8 @@ def fmt_packet(info: dict) -> str:
     return (
         f"  {DIM}[{ts}]{RESET}\n"
         f"    mode={CYAN}{mode_str:<11}{RESET}  "
-        f"bullet={YELLOW}{info['bullet_speed']:.1f}m/s{RESET}  "
-        f"count={info['bullet_count']}\n"
+        f"piece={YELLOW}{info['piece_speed']:.1f}m/s{RESET}  "
+        f"count={info['piece_count']}\n"
         f"    yaw={GREEN}{info['yaw']:+7.3f}rad{RESET} ({ypr[0]:+7.2f}°)  "
         f"vel={GREEN}{info['yaw_vel']:+7.3f}rad/s{RESET}\n"
         f"    pitch={GREEN}{info['pitch']:+7.3f}rad{RESET} ({ypr[1]:+7.2f}°)  "
@@ -321,8 +321,8 @@ def run_write(ser: serial.Serial):
     print()
     print(f"  {YELLOW}IMPORTANT - Control modes:{RESET}")
     print(f"    {BOLD}0{RESET} = NO_CONTROL     - Manual control only")
-    print(f"    {BOLD}1{RESET} = CONTROL_GIMBAL - Vision controls gimbal (no fire)")
-    print(f"    {BOLD}2{RESET} = CONTROL_GIMBAL_FIRE - Vision controls gimbal + auto fire")
+    print(f"    {BOLD}1{RESET} = CONTROL_GIMBAL - Vision controls gimbal (no release)")
+    print(f"    {BOLD}2{RESET} = {VISION_MODE[2]} - Vision controls gimbal + auto release")
     print()
     print(f"  {DIM}Angles are in radians. Velocities and accelerations are optional.")
     print(f"  {DIM}Set mode=1 or mode=2 to enable vision control.{RESET}")

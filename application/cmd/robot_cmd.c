@@ -81,7 +81,7 @@ static Subscriber_t *chassis_feed_sub; // 底盘反馈信息订阅者
 static Chassis_Ctrl_Cmd_s
     chassis_cmd_send; // 发送给底盘应用的信息,包括控制信息和UI绘制相关
 static Chassis_Upload_Data_s
-    chassis_fetch_data; // 从底盘应用接收的反馈信息信息,底盘功率枪口热量与底盘运动状态等
+    chassis_fetch_data; // 从底盘应用接收的反馈信息信息,底盘功率热量与底盘运动状态等
 
 static RC_ctrl_t *rc_data;              // 遥控器数据,初始化时返回
 static Vision_Recv_s *vision_recv_data; // 视觉接收数据指针,初始化时返回
@@ -92,10 +92,10 @@ static Subscriber_t *gimbal_feed_sub;          // 云台反馈信息订阅者
 static Gimbal_Ctrl_Cmd_s gimbal_cmd_send;      // 传递给云台的控制信息
 static Gimbal_Upload_Data_s gimbal_fetch_data; // 从云台获取的反馈信息
 
-static Publisher_t *shoot_cmd_pub;           // 发射控制消息发布者
-static Subscriber_t *shoot_feed_sub;         // 发射反馈信息订阅者
-static Shoot_Ctrl_Cmd_s shoot_cmd_send;      // 传递给发射的控制信息
-static Shoot_Upload_Data_s shoot_fetch_data; // 从发射获取的反馈信息
+static Publisher_t *feed_cmd_pub;           // 供弹控制消息发布者
+static Subscriber_t *feed_state_sub;         // 供弹反馈信息订阅者
+static Feed_Ctrl_Cmd_s feed_cmd_send;      // 传递给供弹的控制信息
+static Feed_Upload_Data_s feed_fetch_data; // 从供弹获取的反馈信息
 
 static Robot_Status_e robot_state; // 机器人整体工作状态
 
@@ -113,17 +113,17 @@ static float vision_pitch_acc_filtered_deg_s2;
 static RobotCMDDebugState_s robot_cmd_debug_state;
 static uint8_t vtm_vision_control_enabled;
 static uint8_t vtm_keyboard_mouse_enabled;
-static uint8_t vtm_shooter_ready;
+static uint8_t vtm_feed_ready;
 static chassis_mode_e vtm_keyboard_chassis_mode;
 static chassis_mode_e vtm_last_non_rotate_chassis_mode;
-static shoot_fire_select_e vtm_fire_select;
-static lid_mode_e vtm_lid_mode;
-static Bullet_Speed_e vtm_bullet_speed;
-static uint8_t vtm_fire_request_active;
+static feed_cadence_e vtm_cadence;
+static hatch_mode_e vtm_hatch_mode;
+static Piece_Speed_e vtm_piece_speed;
+static uint8_t vtm_release_request_active;
 static uint8_t vtm_reverse_request_active;
 static uint8_t vtm_last_pause_button;
 static uint8_t vtm_last_custom_right_button;
-static uint8_t vtm_last_fire_request;
+static uint8_t vtm_last_release_request;
 static uint8_t vtm_last_key_v_count;
 static uint8_t vtm_last_key_f_count;
 static uint8_t vtm_last_key_e_count;
@@ -159,27 +159,27 @@ static uint8_t ConsumeKeyEdgeCount(uint8_t *last_count, uint8_t current_count) {
   return delta;
 }
 
-static shoot_fire_select_e NextFireSelect(shoot_fire_select_e select) {
+static feed_cadence_e NextCadence(feed_cadence_e select) {
   switch (select) {
-  case FIRE_SELECT_SINGLE:
-    return FIRE_SELECT_TRIPLE;
-  case FIRE_SELECT_TRIPLE:
-    return FIRE_SELECT_AUTO;
-  case FIRE_SELECT_AUTO:
+  case CADENCE_SINGLE:
+    return CADENCE_TRIPLE;
+  case CADENCE_TRIPLE:
+    return CADENCE_STREAM;
+  case CADENCE_STREAM:
   default:
-    return FIRE_SELECT_SINGLE;
+    return CADENCE_SINGLE;
   }
 }
 
-static Bullet_Speed_e NextBulletSpeed(Bullet_Speed_e speed) {
+static Piece_Speed_e NextPieceSpeed(Piece_Speed_e speed) {
   switch (speed) {
-  case SMALL_AMU_15:
-    return SMALL_AMU_18;
-  case SMALL_AMU_18:
-    return SMALL_AMU_30;
-  case SMALL_AMU_30:
+  case SMALL_PIECE_15:
+    return SMALL_PIECE_18;
+  case SMALL_PIECE_18:
+    return SMALL_PIECE_30;
+  case SMALL_PIECE_30:
   default:
-    return SMALL_AMU_15;
+    return SMALL_PIECE_15;
   }
 }
 
@@ -197,15 +197,15 @@ static int NextSpeedBuff(int speed_buff) {
   }
 }
 
-static shoot_fire_select_e FireSelectFromLoadMode(loader_mode_e load_mode) {
+static feed_cadence_e CadenceFromLoadMode(indexer_mode_e load_mode) {
   switch (load_mode) {
-  case LOAD_1_BULLET:
-    return FIRE_SELECT_SINGLE;
-  case LOAD_3_BULLET:
-    return FIRE_SELECT_TRIPLE;
-  case LOAD_BURSTFIRE:
+  case LOAD_1_PIECE:
+    return CADENCE_SINGLE;
+  case LOAD_3_PIECE:
+    return CADENCE_TRIPLE;
+  case LOAD_STREAM:
   default:
-    return FIRE_SELECT_AUTO;
+    return CADENCE_STREAM;
   }
 }
 
@@ -264,7 +264,7 @@ static void UpdateVideoTransmitterControlState(void) {
   key_edge_count =
       ConsumeKeyEdgeCount(&vtm_last_key_f_count, rc_data[TEMP].key_count[KEY_PRESS][Key_F]);
   while (key_edge_count--) {
-    vtm_shooter_ready ^= 1u;
+    vtm_feed_ready ^= 1u;
   }
 
 #ifdef KB_ZE_DISABLE
@@ -274,7 +274,7 @@ static void UpdateVideoTransmitterControlState(void) {
   key_edge_count =
       ConsumeKeyEdgeCount(&vtm_last_key_e_count, rc_data[TEMP].key_count[KEY_PRESS][Key_E]);
   while (key_edge_count--) {
-    vtm_fire_select = NextFireSelect(vtm_fire_select);
+    vtm_cadence = NextCadence(vtm_cadence);
   }
 #endif
 
@@ -294,7 +294,7 @@ static void UpdateVideoTransmitterControlState(void) {
   key_edge_count =
       ConsumeKeyEdgeCount(&vtm_last_key_r_count, rc_data[TEMP].key_count[KEY_PRESS][Key_R]);
   while (key_edge_count--) {
-    vtm_lid_mode = (vtm_lid_mode == LID_OPEN) ? LID_CLOSE : LID_OPEN;
+    vtm_hatch_mode = (vtm_hatch_mode == HATCH_OPEN) ? HATCH_CLOSE : HATCH_OPEN;
   }
 
 #ifdef KB_ZE_DISABLE
@@ -304,7 +304,7 @@ static void UpdateVideoTransmitterControlState(void) {
   key_edge_count =
       ConsumeKeyEdgeCount(&vtm_last_key_z_count, rc_data[TEMP].key_count[KEY_PRESS][Key_Z]);
   while (key_edge_count--) {
-    vtm_bullet_speed = NextBulletSpeed(vtm_bullet_speed);
+    vtm_piece_speed = NextPieceSpeed(vtm_piece_speed);
   }
 #endif
 
@@ -340,74 +340,74 @@ static float GetKeyboardMoveSpeedScale(void) {
   return speed_scale;
 }
 
-static float GetKeyboardAimScale(void) {
+static float GetKeyboardHeadScale(void) {
   if (rc_data[TEMP].key[KEY_PRESS].ctrl) {
     return 0.35f;
   }
   return 1.0f;
 }
 
-static void ApplyVideoTransmitterShootControl(void) {
+static void ApplyVideoTransmitterFeedControl(void) {
   uint8_t keyboard_mouse_enabled = IsKeyboardMouseControlEnabled();
-  uint8_t fire_request = keyboard_mouse_enabled
+  uint8_t release_request = keyboard_mouse_enabled
                              ? (uint8_t)(rc_data[TEMP].vtm.trigger ||
                                          rc_data[TEMP].mouse.press_l)
                              : rc_data[TEMP].vtm.trigger;
 
-  vtm_fire_request_active = fire_request;
+  vtm_release_request_active = release_request;
   vtm_reverse_request_active =
       keyboard_mouse_enabled ? rc_data[TEMP].key[KEY_PRESS].g : 0u;
 
-  shoot_cmd_send.shoot_rate = 8.0f;
-  shoot_cmd_send.bullet_speed = vtm_bullet_speed;
-  shoot_cmd_send.lid_mode = vtm_lid_mode;
+  feed_cmd_send.feed_rate = 8.0f;
+  feed_cmd_send.piece_speed = vtm_piece_speed;
+  feed_cmd_send.hatch_mode = vtm_hatch_mode;
 
   if (robot_state != ROBOT_READY) {
-    shoot_cmd_send.friction_mode = FRICTION_OFF;
-    shoot_cmd_send.load_mode = LOAD_STOP;
-    vtm_last_fire_request = fire_request;
+    feed_cmd_send.roller_mode = ROLLER_OFF;
+    feed_cmd_send.load_mode = LOAD_STOP;
+    vtm_last_release_request = release_request;
     return;
   }
 
   if (!keyboard_mouse_enabled) {
-    shoot_cmd_send.friction_mode = fire_request ? FRICTION_ON : FRICTION_OFF;
-    shoot_cmd_send.load_mode = fire_request ? LOAD_BURSTFIRE : LOAD_STOP;
-    vtm_last_fire_request = fire_request;
+    feed_cmd_send.roller_mode = release_request ? ROLLER_ON : ROLLER_OFF;
+    feed_cmd_send.load_mode = release_request ? LOAD_STREAM : LOAD_STOP;
+    vtm_last_release_request = release_request;
     return;
   }
 
   if (vtm_reverse_request_active) {
-    shoot_cmd_send.friction_mode = FRICTION_OFF;
-    shoot_cmd_send.load_mode = LOAD_REVERSE;
-    vtm_last_fire_request = fire_request;
+    feed_cmd_send.roller_mode = ROLLER_OFF;
+    feed_cmd_send.load_mode = LOAD_REVERSE;
+    vtm_last_release_request = release_request;
     return;
   }
 
-  shoot_cmd_send.friction_mode =
-      vtm_shooter_ready ? FRICTION_ON : FRICTION_OFF;
+  feed_cmd_send.roller_mode =
+      vtm_feed_ready ? ROLLER_ON : ROLLER_OFF;
 
-  if (!vtm_shooter_ready) {
-    shoot_cmd_send.load_mode = LOAD_STOP;
-    vtm_last_fire_request = fire_request;
+  if (!vtm_feed_ready) {
+    feed_cmd_send.load_mode = LOAD_STOP;
+    vtm_last_release_request = release_request;
     return;
   }
 
-  switch (vtm_fire_select) {
-  case FIRE_SELECT_SINGLE:
-    shoot_cmd_send.load_mode =
-        (fire_request && !vtm_last_fire_request) ? LOAD_1_BULLET : LOAD_STOP;
+  switch (vtm_cadence) {
+  case CADENCE_SINGLE:
+    feed_cmd_send.load_mode =
+        (release_request && !vtm_last_release_request) ? LOAD_1_PIECE : LOAD_STOP;
     break;
-  case FIRE_SELECT_TRIPLE:
-    shoot_cmd_send.load_mode =
-        (fire_request && !vtm_last_fire_request) ? LOAD_3_BULLET : LOAD_STOP;
+  case CADENCE_TRIPLE:
+    feed_cmd_send.load_mode =
+        (release_request && !vtm_last_release_request) ? LOAD_3_PIECE : LOAD_STOP;
     break;
-  case FIRE_SELECT_AUTO:
+  case CADENCE_STREAM:
   default:
-    shoot_cmd_send.load_mode = fire_request ? LOAD_BURSTFIRE : LOAD_STOP;
+    feed_cmd_send.load_mode = release_request ? LOAD_STREAM : LOAD_STOP;
     break;
   }
 
-  vtm_last_fire_request = fire_request;
+  vtm_last_release_request = release_request;
 }
 
 static void UpdateRobotCMDDebugState(uint8_t vision_enabled,
@@ -416,19 +416,19 @@ static void UpdateRobotCMDDebugState(uint8_t vision_enabled,
   robot_cmd_debug_state.keyboard_mouse_enabled = keyboard_mouse_enabled;
   robot_cmd_debug_state.emergency_latched =
       (uint8_t)(robot_state == ROBOT_STOP);
-  robot_cmd_debug_state.shooter_ready =
-      (uint8_t)(shoot_cmd_send.friction_mode == FRICTION_ON);
-  robot_cmd_debug_state.fire_request_active =
+  robot_cmd_debug_state.feed_ready =
+      (uint8_t)(feed_cmd_send.roller_mode == ROLLER_ON);
+  robot_cmd_debug_state.release_request_active =
       IsVideoTransmitterRemote()
-          ? vtm_fire_request_active
-          : (uint8_t)(shoot_cmd_send.load_mode != LOAD_STOP);
+          ? vtm_release_request_active
+          : (uint8_t)(feed_cmd_send.load_mode != LOAD_STOP);
   robot_cmd_debug_state.reverse_request_active =
       IsVideoTransmitterRemote()
           ? vtm_reverse_request_active
-          : (uint8_t)(shoot_cmd_send.load_mode == LOAD_REVERSE);
-  robot_cmd_debug_state.fire_select =
-      IsVideoTransmitterRemote() ? vtm_fire_select
-                                 : FireSelectFromLoadMode(shoot_cmd_send.load_mode);
+          : (uint8_t)(feed_cmd_send.load_mode == LOAD_REVERSE);
+  robot_cmd_debug_state.cadence =
+      IsVideoTransmitterRemote() ? vtm_cadence
+                                 : CadenceFromLoadMode(feed_cmd_send.load_mode);
 }
 
 static inline void LimitPitchAngle(void) {
@@ -772,7 +772,7 @@ static inline void ApplyVisionCmdSlew(float dt_s) {
   vision_pitch_cmd_filtered += pitch_delta;
 }
 
-static inline void ApplyVisionNoFireHold(void) {
+static inline void ApplyVisionNoReleaseHold(void) {
   gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
 
   float hold_yaw = gimbal_fetch_data.yaw_actual_angle;
@@ -780,11 +780,11 @@ static inline void ApplyVisionNoFireHold(void) {
 
   // 丢失目标时：键鼠模式优先允许鼠标接管，否则回退到摇杆微调。
   if (IsVideoTransmitterRemote() && IsKeyboardMouseControlEnabled()) {
-    float aim_scale = GetKeyboardAimScale();
+    float head_scale = GetKeyboardHeadScale();
     gimbal_cmd_send.yaw =
-        hold_yaw + MouseYawDeltaDeg((float)rc_data[TEMP].mouse.x) * aim_scale;
+        hold_yaw + MouseYawDeltaDeg((float)rc_data[TEMP].mouse.x) * head_scale;
     gimbal_cmd_send.pitch =
-        hold_pitch + MousePitchDeltaDeg((float)rc_data[TEMP].mouse.y) * aim_scale;
+        hold_pitch + MousePitchDeltaDeg((float)rc_data[TEMP].mouse.y) * head_scale;
   } else if (rc_data[TEMP].rc.rocker_l_ > VISION_RC_DEADBAND ||
              rc_data[TEMP].rc.rocker_l_ < -VISION_RC_DEADBAND ||
              rc_data[TEMP].rc.rocker_l1 > VISION_RC_DEADBAND ||
@@ -801,8 +801,8 @@ static inline void ApplyVisionNoFireHold(void) {
   // 同步视觉指令滤波器，防止重新进入视觉控制时首帧跳变
   ResetVisionCmdFilter(gimbal_cmd_send.yaw, gimbal_cmd_send.pitch);
 
-  // 丢目标时不持续拨弹
-  shoot_cmd_send.load_mode = LOAD_STOP;
+  // 丢目标时不持续供弹
+  feed_cmd_send.load_mode = LOAD_STOP;
 }
 
 void RobotCMDInit() {
@@ -858,17 +858,17 @@ void RobotCMDInit() {
   }
   vtm_vision_control_enabled = 0u;
   vtm_keyboard_mouse_enabled = 1u;
-  vtm_shooter_ready = 0u;
+  vtm_feed_ready = 0u;
   vtm_keyboard_chassis_mode = DefaultManualChassisMode();
   vtm_last_non_rotate_chassis_mode = DefaultManualChassisMode();
-  vtm_fire_select = VTM_DEFAULT_FIRE_SELECT;
-  vtm_lid_mode = LID_CLOSE;
-  vtm_bullet_speed = SMALL_AMU_15;
-  vtm_fire_request_active = 0u;
+  vtm_cadence = VTM_DEFAULT_CADENCE;
+  vtm_hatch_mode = HATCH_CLOSE;
+  vtm_piece_speed = SMALL_PIECE_15;
+  vtm_release_request_active = 0u;
   vtm_reverse_request_active = 0u;
   vtm_last_pause_button = 0u;
   vtm_last_custom_right_button = 0u;
-  vtm_last_fire_request = 0u;
+  vtm_last_release_request = 0u;
   vtm_last_key_v_count = 0u;
   vtm_last_key_f_count = 0u;
   vtm_last_key_e_count = 0u;
@@ -883,8 +883,8 @@ void RobotCMDInit() {
 
   gimbal_cmd_pub = PubRegister("gimbal_cmd", sizeof(Gimbal_Ctrl_Cmd_s));
   gimbal_feed_sub = SubRegister("gimbal_feed", sizeof(Gimbal_Upload_Data_s));
-  shoot_cmd_pub = PubRegister("shoot_cmd", sizeof(Shoot_Ctrl_Cmd_s));
-  shoot_feed_sub = SubRegister("shoot_feed", sizeof(Shoot_Upload_Data_s));
+  feed_cmd_pub = PubRegister("feed_cmd", sizeof(Feed_Ctrl_Cmd_s));
+  feed_state_sub = SubRegister("feed_state", sizeof(Feed_Upload_Data_s));
 
 #ifdef ONE_BOARD // 双板兼容
   chassis_cmd_pub = PubRegister("chassis_cmd", sizeof(Chassis_Ctrl_Cmd_s));
@@ -1001,24 +1001,24 @@ static void DBUSRemoteControlSet() {
       CHASSIS_RC_MOVE_RATIO_Y * (float)CHASSIS_RC_VY_INPUT_SIGN *
       RcChassisLateralInput();
 
-  // 发射参数
-  if (switch_is_up(rc_data[TEMP].rc.switch_right)) // 右侧开关状态[上],弹舱打开
-    ; // 弹舱舵机控制,待添加servo_motor模块,开启
+  // 供弹参数
+  if (switch_is_up(rc_data[TEMP].rc.switch_right)) // 右侧开关状态[上],舱盖打开
+    ; // 舱盖舵机控制,待添加servo_motor模块,开启
   else
-    ; // 弹舱舵机控制,待添加servo_motor模块,关闭
+    ; // 舱盖舵机控制,待添加servo_motor模块,关闭
 
-  // 摩擦轮控制,拨轮向上打为负,向下为正
-  if (rc_data[TEMP].rc.dial < -100) // 向上超过100,打开摩擦轮
-    shoot_cmd_send.friction_mode = FRICTION_ON;
+  // 滚轮控制,拨轮向上打为负,向下为正
+  if (rc_data[TEMP].rc.dial < -100) // 向上超过100,打开滚轮
+    feed_cmd_send.roller_mode = ROLLER_ON;
   else
-    shoot_cmd_send.friction_mode = FRICTION_OFF;
-  // 拨弹控制,遥控器固定为一种拨弹模式,可自行选择
+    feed_cmd_send.roller_mode = ROLLER_OFF;
+  // 供弹控制,遥控器固定为一种供弹模式,可自行选择
   if (rc_data[TEMP].rc.dial < -500)
-    shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
+    feed_cmd_send.load_mode = LOAD_STREAM;
   else
-    shoot_cmd_send.load_mode = LOAD_STOP;
-  // 射频控制,固定每秒1发,后续可以根据左侧拨轮的值大小切换射频,
-  shoot_cmd_send.shoot_rate = 8;
+    feed_cmd_send.load_mode = LOAD_STOP;
+  // 供弹速率控制,固定每秒1发,后续可以根据左侧拨轮的值大小切换供弹速率,
+  feed_cmd_send.feed_rate = 8;
 }
 
 static void VideoTransmitterRemoteControlSet() {
@@ -1066,7 +1066,7 @@ static void VideoTransmitterRemoteControlSet() {
  */
 static void MouseKeySet() {
   float keyboard_move_speed_scale = GetKeyboardMoveSpeedScale();
-  float keyboard_aim_scale = GetKeyboardAimScale();
+  float keyboard_head_scale = GetKeyboardHeadScale();
   float keyboard_base_vx =
       CHASSIS_RC_MOVE_RATIO_X * (float)(RC_CH_VALUE_MAX - RC_CH_VALUE_OFFSET);
   float keyboard_base_vy =
@@ -1090,9 +1090,9 @@ static void MouseKeySet() {
 
   if (CanUpdateGimbalTargets() && !IsVisionControlEnabled()) {
     gimbal_cmd_send.yaw +=
-        MouseYawDeltaDeg((float)rc_data[TEMP].mouse.x) * keyboard_aim_scale;
+        MouseYawDeltaDeg((float)rc_data[TEMP].mouse.x) * keyboard_head_scale;
     gimbal_cmd_send.pitch +=
-        MousePitchDeltaDeg((float)rc_data[TEMP].mouse.y) * keyboard_aim_scale;
+        MousePitchDeltaDeg((float)rc_data[TEMP].mouse.y) * keyboard_head_scale;
     LimitPitchAngle();
     LimitYawAngle();
   }
@@ -1101,52 +1101,52 @@ static void MouseKeySet() {
     return;
   }
   #ifdef KB_ZE_DISABLE
-      // Z/E 逻辑禁用，兜底由 ShootTask/默认值提供
+      // Z/E 逻辑禁用，兜底由 FeedTask/默认值提供
   #else
-    switch (rc_data[TEMP].key_count[KEY_PRESS][Key_Z] % 3) // Z键设置弹速
+    switch (rc_data[TEMP].key_count[KEY_PRESS][Key_Z] % 3) // Z键设置枚速
     {
     case 0:
-      shoot_cmd_send.bullet_speed = 15;
+      feed_cmd_send.piece_speed = 15;
       break;
     case 1:
-      shoot_cmd_send.bullet_speed = 18;
+      feed_cmd_send.piece_speed = 18;
       break;
     default:
-      shoot_cmd_send.bullet_speed = 30;
+      feed_cmd_send.piece_speed = 30;
       break;
     }
-    switch (rc_data[TEMP].key_count[KEY_PRESS][Key_E] % 4) // E键设置发射模式
+    switch (rc_data[TEMP].key_count[KEY_PRESS][Key_E] % 4) // E键设置供弹模式
     {
     case 0:
-      shoot_cmd_send.load_mode = LOAD_STOP;
+      feed_cmd_send.load_mode = LOAD_STOP;
       break;
     case 1:
-      shoot_cmd_send.load_mode = LOAD_1_BULLET;
+      feed_cmd_send.load_mode = LOAD_1_PIECE;
       break;
     case 2:
-      shoot_cmd_send.load_mode = LOAD_3_BULLET;
+      feed_cmd_send.load_mode = LOAD_3_PIECE;
       break;
     default:
-      shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
+      feed_cmd_send.load_mode = LOAD_STREAM;
       break;
     }
   #endif
-  switch (rc_data[TEMP].key_count[KEY_PRESS][Key_R] % 2) // R键开关弹舱
+  switch (rc_data[TEMP].key_count[KEY_PRESS][Key_R] % 2) // R键开关舱盖
   {
   case 0:
-    shoot_cmd_send.lid_mode = LID_OPEN;
+    feed_cmd_send.hatch_mode = HATCH_OPEN;
     break;
   default:
-    shoot_cmd_send.lid_mode = LID_CLOSE;
+    feed_cmd_send.hatch_mode = HATCH_CLOSE;
     break;
   }
-  switch (rc_data[TEMP].key_count[KEY_PRESS][Key_F] % 2) // F键开关摩擦轮
+  switch (rc_data[TEMP].key_count[KEY_PRESS][Key_F] % 2) // F键开关滚轮
   {
   case 0:
-    shoot_cmd_send.friction_mode = FRICTION_OFF;
+    feed_cmd_send.roller_mode = ROLLER_OFF;
     break;
   default:
-    shoot_cmd_send.friction_mode = FRICTION_ON;
+    feed_cmd_send.roller_mode = ROLLER_ON;
     break;
   }
   switch (rc_data[TEMP].key_count[KEY_PRESS][Key_C] % 4) // C键设置底盘速度
@@ -1206,9 +1206,9 @@ static void EmergencyHandler() {
     robot_state = ROBOT_STOP;
     gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
     chassis_cmd_send.chassis_mode = CHASSIS_ZERO_FORCE;
-    shoot_cmd_send.shoot_mode = SHOOT_OFF;
-    shoot_cmd_send.friction_mode = FRICTION_OFF;
-    shoot_cmd_send.load_mode = LOAD_STOP;
+    feed_cmd_send.feed_mode = FEED_OFF;
+    feed_cmd_send.roller_mode = ROLLER_OFF;
+    feed_cmd_send.load_mode = LOAD_STOP;
     // 急停期间始终把角度目标同步到当前姿态，避免恢复时追旧目标而疯转。
     SyncGimbalCmdToCurrentPose();
   }
@@ -1222,7 +1222,7 @@ static void EmergencyHandler() {
   }
 
   if (robot_state == ROBOT_READY) {
-    shoot_cmd_send.shoot_mode = SHOOT_ON;
+    feed_cmd_send.feed_mode = FEED_ON;
   }
 }
 
@@ -1270,22 +1270,22 @@ static void ClearAllCommandsOnce(void) {
   gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
   SyncGimbalCmdToCurrentPose();
 
-  shoot_cmd_send.shoot_mode = SHOOT_OFF;
-  shoot_cmd_send.load_mode = LOAD_STOP;
-  shoot_cmd_send.friction_mode = FRICTION_OFF;
-  shoot_cmd_send.shoot_rate = 0.0f;
+  feed_cmd_send.feed_mode = FEED_OFF;
+  feed_cmd_send.load_mode = LOAD_STOP;
+  feed_cmd_send.roller_mode = ROLLER_OFF;
+  feed_cmd_send.feed_rate = 0.0f;
 }
 
 /* 机器人核心控制任务,200Hz频率运行(必须高于视觉发送频率) */
 void RobotCMDTask() {
   static uint32_t vision_send_tick = 0;
-  static Fire_Mode_e vision_last_fire_mode = NO_FIRE;
+  static Release_Mode_e vision_last_release_mode = NO_RELEASE;
   static uint8_t first_run = 1;
   uint8_t vision_enabled;
   uint8_t keyboard_mouse_enabled;
   uint8_t vision_tracking_mode = 0u;
   uint8_t gimbal_msg_updated;
-  uint8_t allow_vision_auto_fire =
+  uint8_t allow_vision_auto_release =
       (uint8_t)(!IsVideoTransmitterRemote());
   // BMI088Acquire(bmi088_test,&bmi088_data) ;
   // 从其他应用获取回传数据
@@ -1295,7 +1295,7 @@ void RobotCMDTask() {
 #ifdef GIMBAL_BOARD
   chassis_fetch_data = *(Chassis_Upload_Data_s *)CANCommGet(cmd_can_comm);
 #endif // GIMBAL_BOARD
-  SubGetMessage(shoot_feed_sub, &shoot_fetch_data);
+  SubGetMessage(feed_state_sub, &feed_fetch_data);
   gimbal_msg_updated = SubGetMessage(gimbal_feed_sub, &gimbal_fetch_data);
 
   // 第一次收到云台反馈时，用当前姿态初始化 gimbal_cmd_send，避免启动时追 0 度。
@@ -1334,10 +1334,10 @@ void RobotCMDTask() {
   if (robot_state != ROBOT_STOP && vision_enabled && CanUpdateGimbalTargets()) {
     if (vision_recv_data->new_data) {
       vision_recv_data->new_data = 0; // 清除新数据标志
-      vision_last_fire_mode = vision_recv_data->fire_mode;
+      vision_last_release_mode = vision_recv_data->release_mode;
 
-      switch (vision_recv_data->fire_mode) {
-      case AUTO_AIM: // mode=1 仅控制云台
+      switch (vision_recv_data->release_mode) {
+      case AUTO_DIRECT: // mode=1 仅控制云台
       {
         float vision_yaw_deg = FiniteOrZero(vision_recv_data->yaw);
         float vision_yaw_vel_deg_s = vision_recv_data->yaw_vel_rad_s * RAD_2_DEGREE;
@@ -1347,12 +1347,12 @@ void RobotCMDTask() {
         float target_yaw = UnwrapVisionYawToGimbalTotal(
             vision_yaw_deg, gimbal_fetch_data.yaw_actual_angle);
 #if VISION_YAW_DEBUG_LOG
-        LOGINFO("[VISION] mode=AIM raw_yaw=%.2f gimbal_yaw=%.2f target_yaw=%.2f",
+        LOGINFO("[VISION] mode=DIRECT raw_yaw=%.2f gimbal_yaw=%.2f target_yaw=%.2f",
                 vision_recv_data->yaw, vision_yaw_deg, target_yaw);
 #endif
         float target_pitch = FiniteOrZero(vision_recv_data->pitch);
 #if VISION_PITCH_DEBUG_LOG
-        LOGINFO("[VISION] mode=AIM raw_pitch=%.2f gimbal_pitch=%.2f target_pitch=%.2f",
+        LOGINFO("[VISION] mode=DIRECT raw_pitch=%.2f gimbal_pitch=%.2f target_pitch=%.2f",
                 vision_recv_data->pitch,
                 vision_recv_data->pitch, target_pitch);
 #endif
@@ -1363,7 +1363,7 @@ void RobotCMDTask() {
         break;
       }
 
-      case AUTO_FIRE: // mode=2 控制云台+开火
+      case AUTO_RELEASE: // mode=2 控制云台+放行
       {
         float vision_yaw_deg = FiniteOrZero(vision_recv_data->yaw);
         float vision_yaw_vel_deg_s = vision_recv_data->yaw_vel_rad_s * RAD_2_DEGREE;
@@ -1373,12 +1373,12 @@ void RobotCMDTask() {
         float target_yaw = UnwrapVisionYawToGimbalTotal(
             vision_yaw_deg, gimbal_fetch_data.yaw_actual_angle);
 #if VISION_YAW_DEBUG_LOG
-        LOGINFO("[VISION] mode=FIRE raw_yaw=%.2f gimbal_yaw=%.2f target_yaw=%.2f",
+        LOGINFO("[VISION] mode=CADENCE raw_yaw=%.2f gimbal_yaw=%.2f target_yaw=%.2f",
                 vision_recv_data->yaw, vision_yaw_deg, target_yaw);
 #endif
         float target_pitch = FiniteOrZero(vision_recv_data->pitch);
 #if VISION_PITCH_DEBUG_LOG
-        LOGINFO("[VISION] mode=FIRE raw_pitch=%.2f gimbal_pitch=%.2f target_pitch=%.2f",
+        LOGINFO("[VISION] mode=CADENCE raw_pitch=%.2f gimbal_pitch=%.2f target_pitch=%.2f",
                 vision_recv_data->pitch,
                 vision_recv_data->pitch, target_pitch);
 #endif
@@ -1389,17 +1389,17 @@ void RobotCMDTask() {
         break;
       }
 
-      case NO_FIRE:
+      case NO_RELEASE:
       default:
-        ApplyVisionNoFireHold();
+        ApplyVisionNoReleaseHold();
         break;
       }
     } else {
-      if (vision_last_fire_mode == AUTO_AIM || vision_last_fire_mode == AUTO_FIRE) {
+      if (vision_last_release_mode == AUTO_DIRECT || vision_last_release_mode == AUTO_RELEASE) {
         vision_tracking_mode = 1u;
   } else {
-    // 上一次是 NO_FIRE 或从未收到数据：保持当前姿态
-    ApplyVisionNoFireHold();
+    // 上一次是 NO_RELEASE 或从未收到数据：保持当前姿态
+    ApplyVisionNoReleaseHold();
   }
 }
 
@@ -1411,15 +1411,15 @@ void RobotCMDTask() {
       LimitPitchAngle();
       LimitYawAngle();
 
-      if (vision_last_fire_mode == AUTO_FIRE) {
-        if (allow_vision_auto_fire) {
-          shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
-          shoot_cmd_send.friction_mode = FRICTION_ON;
+      if (vision_last_release_mode == AUTO_RELEASE) {
+        if (allow_vision_auto_release) {
+          feed_cmd_send.load_mode = LOAD_STREAM;
+          feed_cmd_send.roller_mode = ROLLER_ON;
         } else {
-          shoot_cmd_send.load_mode = LOAD_STOP;
+          feed_cmd_send.load_mode = LOAD_STOP;
         }
       } else {
-        shoot_cmd_send.load_mode = LOAD_STOP;
+        feed_cmd_send.load_mode = LOAD_STOP;
       }
     }
   } else {
@@ -1428,11 +1428,11 @@ void RobotCMDTask() {
     vision_pitch_vel_filtered_deg_s = 0.0f;
     vision_yaw_acc_filtered_deg_s2 = 0.0f;
     vision_pitch_acc_filtered_deg_s2 = 0.0f;
-    vision_last_fire_mode = NO_FIRE;
+    vision_last_release_mode = NO_RELEASE;
   }
 
   if (IsVideoTransmitterRemote()) {
-    ApplyVideoTransmitterShootControl();
+    ApplyVideoTransmitterFeedControl();
   }
   HandleManualBodyLockModeTransition();
 
@@ -1445,8 +1445,8 @@ void RobotCMDTask() {
   UpdateRobotCMDDebugState(vision_enabled, keyboard_mouse_enabled);
 
   // 设置视觉发送数据,还需增加加速度和角速度数据
-  VisionSetFlag(chassis_fetch_data.enemy_color, VISION_MODE_AIM,
-                chassis_fetch_data.bullet_speed);
+  VisionSetFlag(chassis_fetch_data.enemy_color, VISION_MODE_DIRECT,
+                chassis_fetch_data.piece_speed);
   VisionSetAltitude(
       gimbal_fetch_data.yaw_actual_angle,
       gimbal_fetch_data.pitch_actual_angle,
@@ -1465,7 +1465,7 @@ void RobotCMDTask() {
 #ifdef GIMBAL_BOARD
   CANCommSend(cmd_can_comm, (void *)&chassis_cmd_send);
 #endif // GIMBAL_BOARD
-  PubPushMessage(shoot_cmd_pub, (void *)&shoot_cmd_send);
+  PubPushMessage(feed_cmd_pub, (void *)&feed_cmd_send);
   PubPushMessage(gimbal_cmd_pub, (void *)&gimbal_cmd_send);
 }
 
