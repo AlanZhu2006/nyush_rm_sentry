@@ -213,14 +213,22 @@ limits are verified on the robot. The browser suppresses up/down input. Keep
 the mechanism unpowered while identifying the motor and measuring its free
 travel; leave margin inside both hard stops when setting software limits.
 
-The lower DaMiao yaw uses CAN3, motor ID 7, and feedback ID 0. While the motor
-is stopped, the firmware queries `ESC_ID` every 250 ms using the same motor
-ID as the control path.
+The DaMiao on CAN3 (motor ID 7, feedback ID 0) is the **pitch**, not a lower
+yaw. The old lower-yaw path ran it in speed mode at 0.5 rad/s whenever the
+type `0x02` frame carried the spin flag (`0x02`, the browser's B mode), which
+drives the pitch past its hard stops. `SENTRY_LOWER_YAW_DM_ENABLED` is 0, so
+the firmware does not register, poll or command that motor and ignores the
+spin flag. The telemetry lower-yaw online/enabled bits stay clear.
 
-Motor ID 7 uses CAN ID `0x207` for speed commands. The GM6020 head-yaw feedback
-on CAN3 uses `0x208`. If a config change makes these IDs collide, the firmware
-blocks lower-yaw speed control and logs the conflict at startup. The type
-`0x02` frame carries the lower-yaw request separately from chassis `wz`.
+Pitch calibration uses `scripts/diagnostics/axis_limit_probe.py watch --bus 3
+--dm 7`. It keeps the motor disabled and reads its position from the reply
+to a DISABLE frame. On 2026-12-06 the hand-pushed hard stops read
+-0.939 rad (upper, `SENTRY_PITCH_DM_UPPER_STOP_RAD`) and -0.221 rad (lower,
+`SENTRY_PITCH_DM_LOWER_STOP_RAD`): upward is decreasing position, and the
+span is 0.718 rad (41.1 deg). Software limits must sit a margin inside both.
+The motor had been spun about 3.4 turns just before, and a DaMiao's multi-turn
+count can reset at power-up, so re-read both stops after a power cycle
+before driving the pitch.
 
 ## Safety behavior
 

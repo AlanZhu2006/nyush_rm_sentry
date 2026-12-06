@@ -39,7 +39,11 @@
 #define SENTRY_LOWER_YAW_MOTOR_ID 7u
 #define SENTRY_LOWER_YAW_CAN_BUS hfdcan3
 #define SENTRY_LOWER_YAW_MASTER_ID 0u
-#define SENTRY_LOWER_YAW_DM_ENABLED 1
+/* The DaMiao on CAN3 (ESC_ID 7, MST 0) is the PITCH, not a lower yaw (operator,
+ * 2026-12-06). The lower-yaw spin path ran it in speed mode at 0.5 rad/s on the
+ * USB head frame's spin flag, which drives the pitch past its stops. Keep it off
+ * until the motor is configured as the pitch with travel limits. */
+#define SENTRY_LOWER_YAW_DM_ENABLED 0
 #define SENTRY_LOWER_YAW_SPIN_RAD_S 0.5f
 #define SENTRY_LOWER_YAW_MOTOR_REVERSE MOTOR_DIRECTION_NORMAL
 // Pitch wiring and travel have not been verified on this robot.
@@ -207,7 +211,8 @@
  *         RB drive M3508 id3
  *   CAN3: head yaw GM6020 id4 */
 
-/* Damiao gimbal pitch switch, kept for the day the gimbal task is enabled. */
+/* Damiao gimbal pitch switch for gimbal.c (not used by the nav2 firmware).
+ * The real pitch is CAN3 ID 7: see SENTRY_PITCH_DM_* below. */
 #undef  GIMBAL_PITCH_MOTOR_ID
 #define GIMBAL_PITCH_MOTOR_ID 8
 #undef  GIMBAL_PITCH_MOTOR_BACKEND
@@ -217,6 +222,19 @@
 #define GIMBAL_PITCH_MOTOR_MASTER_ID 0u
 
 #define SENTRY_DM_BUS_PROBE 0
+
+/* ---- Pitch: DaMiao on CAN3 (not driven yet) ----
+ * Measured with scripts/diagnostics/axis_limit_probe.py watch --bus 3 --dm 7
+ * (motor kept disabled). Positions are the DaMiao output-shaft position in rad.
+ * The motor had just been spun ~3.4 turns, and a DaMiao's multi-turn count
+ * can reset at power-up: re-check this value before relying on it. */
+#define SENTRY_PITCH_DM_CAN_BUS hfdcan3
+#define SENTRY_PITCH_DM_MOTOR_ID 7u
+#define SENTRY_PITCH_DM_MASTER_ID 0u
+#define SENTRY_PITCH_DM_UPPER_STOP_RAD (-0.939f) /* hand-pushed upper hard stop, 2026-12-06 */
+#define SENTRY_PITCH_DM_LOWER_STOP_RAD (-0.221f) /* hand-pushed lower hard stop, 2026-12-06 */
+/* Upward is decreasing position. Span 0.718 rad = 41.1 deg between the hard
+ * stops; software limits must sit a margin inside both. */
 
 /* ---- Feed mechanism: indexer (拨盘, M2006) + two rollers (供弹口, M3508) ----
  * Driven by application/sentry/sentry_feed.c. There is no USB command yet; test
