@@ -594,7 +594,9 @@ void DMMotorControlInit()
         return;
     for (size_t i = 0; i < idx; i++)
     {
-        osThreadDef(dmtask, DMMotorTask, osPriorityNormal, 0, 128);
+        /* 512 words: CANTransmit may run FDCAN bus-off recovery (HAL_FDCAN_Init) and
+           RTT printf in this task. 128 words overflowed when CAN3 went bus-off. */
+        osThreadDef(dmtask, DMMotorTask, osPriorityNormal, 0, 512);
         dm_task_handle[i] = osThreadCreate(osThread(dmtask), dm_motor_instance[i]);
     }
 }
