@@ -54,6 +54,7 @@ function appendSample(samples: Reading<WheelValues>[], sample: Reading<WheelValu
 
 export function createTelemetryView(root: HTMLElement): {
   ingest: (topic: string, message: unknown, time?: number) => void;
+  reset: () => void;
   setActive: (mode: Workspace) => void;
   destroy: () => void;
 } {
@@ -308,6 +309,15 @@ export function createTelemetryView(root: HTMLElement): {
 
   return {
     ingest,
+    reset() {
+      actualSamples.length = 0;
+      targetSamples.length = 0;
+      voltage = undefined;
+      power = undefined;
+      lastActual = undefined;
+      refreshReadouts();
+      scheduleDraw(true);
+    },
     setActive(mode) {
       if (active !== mode) {
         active = mode;

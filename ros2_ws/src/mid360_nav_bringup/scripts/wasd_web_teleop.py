@@ -27,10 +27,13 @@ from std_msgs.msg import Bool, Float64MultiArray
 IN_PLACE_SPIN_KEYS = frozenset({"q", "e"})
 CHASSIS_KEYS = frozenset({"w", "a", "s", "d"}) | IN_PLACE_SPIN_KEYS
 HEAD_YAW_KEYS = frozenset({"j", "l"})
-ALLOWED_KEYS = CHASSIS_KEYS | HEAD_YAW_KEYS
+# i = head up, k = head down. The MCU clamps the pitch inside its calibrated stops.
+HEAD_PITCH_KEYS = frozenset({"i", "k"})
+ALLOWED_KEYS = CHASSIS_KEYS | HEAD_YAW_KEYS | HEAD_PITCH_KEYS
 MAX_REQUEST_BODY = 4096
 ZERO_BURST_FRAMES = 4
 HEAD_YAW_RATE_RAD_S = 0.60
+HEAD_PITCH_RATE_RAD_S = 0.20  # the USB bridge clamps pitch to +/-0.20 rad/s
 CONTROLLER_STATUS_TIMEOUT_S = 0.25
 # Nominal chassis spin rate before applying the manual yaw limit.
 BEYBLADE_SPIN_RATE_RAD_S = 0.50
@@ -126,7 +129,7 @@ class SharedControlState:
             )
             enabled_keys = (CHASSIS_KEYS if armed else frozenset()) | (
                 HEAD_YAW_KEYS if self._head_yaw_armed else frozenset()
-            )
+            ) | (HEAD_PITCH_KEYS if armed or self._head_yaw_armed else frozenset())
             self._keys = requested_keys & enabled_keys
             self._filter_yaw_limits_locked(now)
             self._speed_scale = requested_scale
@@ -460,6 +463,7 @@ class BrowserTeleop(Node):
             gimbal = Vector3()
             if head_yaw_armed:
                 gimbal.x = float(("j" in keys) - ("l" in keys)) * HEAD_YAW_RATE_RAD_S * scale
+            gimbal.y = float(("i" in keys) - ("k" in keys)) * HEAD_PITCH_RATE_RAD_S
             gimbal.z = 1.0 if beyblading else 0.0
             self._gimbal_publisher.publish(gimbal)
             self._was_gimbal_armed = True

@@ -1,6 +1,24 @@
-type Mode = "navigation" | "mapping";
+import { cloudTopics, fusedTopic, identity, LiveTransforms, mountCloudRenderer, primaryRawTopic,
+  readCloud, rotate, secondaryRawTopic, transformTopics } from "./liveCloud";
+import type { CloudFrame, CloudSource, Transform } from "./liveCloud";
+import { createMappingPreview, readLaserScan } from "./mappingPreview";
+import type { LaserScan } from "./mappingPreview";
+
+export { cloudTopics as liveCloudTopics, transformTopics as liveTransformTopics };
+export const navigationGridTopic = "/map";
+export const mappingScanTopic = "/scan";
+
 type Point = { x: number; y: number };
 type Goal = Point & { yaw: number };
+export type LiveMapPose = Goal & { frameId: string };
+export type LiveCloudLayer = "both" | "compare" | CloudSource;
+type LiveViewMode = "cloud" | "grid";
+export type MapDisplayPreferences = {
+  cloudLayer?: LiveCloudLayer;
+  colorMode?: ColorMode;
+  otherView?: LiveViewMode;
+  scanOverlay?: boolean;
+};
 type Grid = {
   width: number;
   height: number;
@@ -10,16 +28,30 @@ type Grid = {
   cells: Int8Array;
 };
 type Path = { frame: string; points: Point[] };
+type LiveMode = "idle" | "map" | "nav";
+type ScanSample = { scan: LaserScan; at: number };
+type AlignedScan = { frame: string; points: Point[]; stamp: number; at: number };
 type MapOptions = {
   demoOnly?: boolean;
-  onOpenNativeScene: (mode: Mode) => void;
+  displayPreferences?: MapDisplayPreferences;
+  onDisplayPreferencesChange?: (preferences: MapDisplayPreferences) => void;
   onDemoGoal: (goal: Goal | undefined) => void;
+  onStageLiveGoal?: (goal: LiveMapPose) => boolean | void;
+  onSetInitialPose?: (pose: LiveMapPose) => boolean | void;
+  onSourceChange?: (simulated: boolean) => void;
+  onLiveLayerChange?: (layer: LiveCloudLayer) => void;
+  onLiveViewChange?: () => void;
 };
 
 const style = `
-  :host{display:block;min-width:0;height:100%;color:#142e37;font:inherit}
+  :host{display:block;min-width:0;height:100%;color:#142e37;font:inherit;container-type:inline-size}
   *{box-sizing:border-box}
   [hidden]{display:none!important}
+  .map-deck{display:grid;grid-template-columns:minmax(0,1fr);gap:10px;height:100%}
+  .map-deck[data-split]{grid-template-columns:minmax(0,1.15fr) minmax(0,1fr)}
+  @container (max-width:680px){
+    .map-deck[data-split]{grid-template-columns:minmax(0,1fr);height:auto}
+  }
   .map-stage{display:grid;grid-template-rows:auto minmax(270px,1fr) auto;gap:0;min-height:366px;height:100%;overflow:hidden;background:#fff;border:1px solid #dbe5e6;border-radius:13px}
   .map-head,.map-footer{display:flex;align-items:center;gap:8px 16px;justify-content:space-between;flex-wrap:wrap;padding:10px 13px}
   .map-title{display:flex;align-items:baseline;gap:7px 12px;flex-wrap:wrap}
@@ -28,6 +60,7 @@ const style = `
   .map-buttons,.replay-controls,.map-group,.cloud-settings{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
   .map-buttons{gap:8px}
   .map-group+.map-group,.cloud-settings{padding-left:8px;border-left:1px solid #e0e8e8}
+  .raw-head .cloud-settings{padding-left:0;border-left:0}
   .cloud-settings select{min-height:26px;border:1px solid #d8e3e4;border-radius:6px;background:white;color:#183740;padding:3px 5px;font:inherit;font-size:12px}
   button{border:1px solid #d8e3e4;background:white;color:#183740;padding:6px 9px;border-radius:6px;font:inherit;font-size:12px;line-height:1.1;white-space:nowrap;cursor:pointer}
   button:hover:not(:disabled){border-color:#84aaa8;background:#edf8f5}
@@ -35,7 +68,9 @@ const style = `
   button:disabled{color:#607980;cursor:default}
   button:focus-visible,input:focus-visible,canvas:focus-visible{outline:2px solid #30ac89;outline-offset:2px}
   .map-view{position:relative;isolation:isolate;background:#11242a;min-height:270px}
+  .cloud-layer{position:absolute;inset:0;pointer-events:none}
   canvas{display:block;position:absolute;inset:0;width:100%;height:100%;outline:none;touch-action:pan-y}
+  canvas.live-points{pointer-events:none}
   canvas[data-picking="true"]{cursor:crosshair;touch-action:none}
   canvas[data-orbit="true"]{cursor:grab;touch-action:none}
   canvas[data-dragging="true"]{cursor:grabbing}
@@ -45,6 +80,18 @@ const style = `
   .map-overlay,.map-empty{position:absolute;z-index:1;pointer-events:none}
   .map-overlay{top:12px;left:12px;display:flex;gap:7px;align-items:center;flex-wrap:wrap}
   .map-tag{color:#dceeed;background:#183139e8;border:1px solid #38565c;border-radius:5px;font-size:11px;padding:5px 7px}
+  .sensor-badges{display:flex;flex-wrap:wrap;gap:6px}
+  .map-tag[data-status="ready"]{border-color:#4b8079}
+  .map-tag[data-status="stale"]{color:#f2c18d}
+  .map-tag[data-ui="robot-pose"][data-status="ready"]{color:#ffe4a7}
+  .cloud-comparison{position:absolute;inset:0;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));z-index:1;pointer-events:none}
+  .compare-tile{position:relative;min-width:0;padding:11px 9px}
+  .compare-label{display:grid;gap:3px;width:max-content;max-width:100%;padding:6px 8px;border-radius:6px;border:1px solid #38565c;background:#183139e8;color:#dceeed;font-size:11px;font-variant-numeric:tabular-nums}
+  .compare-label strong,.compare-frame,.compare-status{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .compare-frame{color:#a9c7c9}
+  .compare-tile[data-status="stale"] .compare-status{color:#f2c18d}
+  .compare-empty{position:absolute;top:50%;left:50%;width:calc(100% - 16px);transform:translate(-50%,-50%);text-align:center;color:#a9c7c9;font-size:12px}
+  .compare-tile[data-status="ready"] .compare-empty{display:none}
   .map-empty{inset:0;display:grid;place-content:center;text-align:center;padding:26px;color:#dfedea;background:radial-gradient(ellipse at center,#11242aeb 12%,transparent 67%)}
   .map-empty strong{font-size:16px;font-weight:650}
   .map-empty small{color:#b2c9cb;font-size:12px;line-height:1.6;margin-top:5px;max-width:270px}
@@ -62,6 +109,9 @@ const asRecord = (value: unknown): Record<string, unknown> | undefined =>
   value !== null && typeof value === "object" ? value as Record<string, unknown> : undefined;
 const frameName = (value: unknown): string => typeof value === "string" ? value.replace(/^\/+/, "") : "";
 const clamp = (value: number, low: number, high: number): number => Math.min(high, Math.max(low, value));
+const scanStaleMs = 1200;
+const robotPoseStaleMs = 1200;
+const maxPendingScans = 6;
 
 function point(value: unknown): Point | undefined {
   const p = asRecord(value);
@@ -466,6 +516,52 @@ function drawMarker(
   context.restore();
 }
 
+function drawPoseArrow(context: CanvasRenderingContext2D, anchor: Point, heading: number, color: string, length: number): void {
+  context.save();
+  context.translate(anchor.x, anchor.y);
+  context.rotate(-heading);
+  const tip = Math.max(27, length);
+  const shoulder = tip - clamp(tip * 0.24, 9, 16);
+  context.fillStyle = color;
+  context.strokeStyle = "#11242a";
+  context.lineWidth = 2.5;
+  context.lineJoin = "round";
+  context.beginPath();
+  context.moveTo(0, -3);
+  context.lineTo(shoulder, -3);
+  context.lineTo(shoulder, -8);
+  context.lineTo(tip, 0);
+  context.lineTo(shoulder, 8);
+  context.lineTo(shoulder, 3);
+  context.lineTo(0, 3);
+  context.closePath();
+  context.stroke();
+  context.fill();
+  context.beginPath();
+  context.arc(0, 0, 5, 0, Math.PI * 2);
+  context.stroke();
+  context.fill();
+  context.restore();
+}
+
+function scanPoints(scan: LaserScan, pose: Transform): Point[] {
+  const [tx, ty] = pose.translation;
+  const [xx, xy] = rotate(pose.rotation, [1, 0, 0]);
+  const [yx, yy] = rotate(pose.rotation, [0, 1, 0]);
+  const points: Point[] = [];
+  for (let bin = 0; bin < scan.ranges.length; bin++) {
+    const range = scan.ranges[bin];
+    if (!number(range) || range < scan.rangeMin || range >= scan.rangeMax) continue;
+    const angle = scan.angleMin + bin * scan.angleIncrement;
+    const x = range * Math.cos(angle);
+    const y = range * Math.sin(angle);
+    const worldX = tx + x * xx + y * yx;
+    const worldY = ty + x * xy + y * yy;
+    if (number(worldX) && number(worldY)) points.push({ x: worldX, y: worldY });
+  }
+  return points;
+}
+
 function drawBackground(context: CanvasRenderingContext2D, width: number, height: number): void {
   context.fillStyle = "#11242a";
   context.fillRect(0, 0, width, height);
@@ -485,26 +581,19 @@ function drawBackground(context: CanvasRenderingContext2D, width: number, height
 
 type Camera = { angle: number; zoom: number };
 
-const liveRadarTopics = ["/lidar/points_fused", "/lidar/points_primary", "/lidar/points_secondary", "/scan"];
-
-type RadarSample = { at: number; frame: string; count?: number };
-
-function readRadarSample(topic: string, message: unknown, at: number): RadarSample {
-  const raw = asRecord(message);
-  const frame = frameName(asRecord(raw?.header)?.frame_id);
-  if (topic === "/scan") {
-    const ranges = raw?.ranges;
-    const length = Array.isArray(ranges) || (ArrayBuffer.isView(ranges) && "length" in ranges)
-      ? (ranges as ArrayLike<unknown>).length : undefined;
-    return { at, frame, count: length };
-  }
-  const width = raw?.width;
-  const height = raw?.height;
-  const count = number(width) && number(height) && width >= 0 && height > 0 &&
-    Number.isSafeInteger(width) && Number.isSafeInteger(height) && Number.isSafeInteger(width * height)
-    ? width * height : undefined;
-  return { at, frame, count };
-}
+const staleCloudMs = 3000;
+const cloudHistorySize = 4;
+const cloudPairSkew = 0.06;
+const sourceLabels: Record<CloudSource, string> = { primary: "Primary", secondary: "Secondary", fused: "Fused" };
+const cloudSources = ["primary", "secondary", "fused"] as const;
+const sourceTopics = {
+  primary: [primaryRawTopic, "/lidar/points_primary"],
+  secondary: [secondaryRawTopic, "/lidar/points_secondary"],
+  fused: [fusedTopic],
+};
+const colorIndices: Record<ColorMode, number> = { height: 0, intensity: 1, range: 2 };
+type LivePoseTool = "goal" | "initial";
+type CloudView = { frame: CloudFrame; transform: Transform; levelFrame?: string; alignedFrame?: string };
 
 const defaultCamera: Camera = { angle: Math.PI / 4, zoom: 1 };
 const palettes: Record<ColorMode, readonly number[]> = {
@@ -644,9 +733,17 @@ function drawVoxels(
 
 export function createMapWorkspace(host: HTMLElement, options: MapOptions): {
   ingest: (topic: string, message: unknown) => void;
+  resetLive: () => void;
+  setAvailableCloudTopics: (topics: readonly string[]) => void;
+  setLiveGridSource: (mode: LiveMode, available: boolean, newSession: boolean) => void;
+  setLiDARStarting: (starting: boolean) => void;
+  setRobotPoseReady: (ready: boolean) => void;
+  setLivePoseEnabled: (enabled: boolean) => void;
+  clearLiveGoal: () => void;
   setActive: (active: boolean) => void;
   destroy: () => void;
   isDemo: () => boolean;
+  isLiveCloudView: () => boolean;
   previewGoal: () => number | undefined;
   replayStats: () => ReplayStats | undefined;
 } {
@@ -655,10 +752,11 @@ export function createMapWorkspace(host: HTMLElement, options: MapOptions): {
   const mount = host.shadowRoot ?? host.attachShadow({ mode: "open" });
   mount.innerHTML = `
     <style>${style}</style>
+    <div class="map-deck" data-ui="map-deck">
     <section class="map-stage" aria-label="LiDAR and map">
       <header class="map-head">
-        <div class="map-title"><strong>LiDAR &amp; map</strong><small data-ui="summary"></small></div>
-        <div class="map-buttons">
+        <div class="map-title"><strong data-ui="map-title">LiDAR &amp; map</strong><small data-ui="summary"></small></div>
+        <div class="map-buttons" data-ui="map-buttons">
           <div class="map-group" role="group" aria-label="Data source">
             <button type="button" data-ui="live" aria-pressed="true">Live</button>
             <button type="button" data-ui="demo" aria-pressed="false">Replay</button>
@@ -670,6 +768,13 @@ export function createMapWorkspace(host: HTMLElement, options: MapOptions): {
           </div>
           <div class="cloud-settings" data-ui="cloud-controls" role="group" aria-label="Point cloud display" hidden>
             <button type="button" data-ui="accumulate" aria-pressed="true">Accumulate</button>
+            <select data-ui="cloud-source" aria-label="LiDAR source">
+              <option value="both">Both LiDARs</option>
+              <option value="primary">Primary LiDAR</option>
+              <option value="secondary">Secondary LiDAR</option>
+              <option value="fused">Fused LiDAR</option>
+              <option value="compare">Compare three streams</option>
+            </select>
             <select data-ui="color-mode" aria-label="Point color">
               <option value="height">Height</option>
               <option value="intensity">Intensity</option>
@@ -680,21 +785,42 @@ export function createMapWorkspace(host: HTMLElement, options: MapOptions): {
           <div class="map-group" data-ui="goal-tools" role="group" aria-label="Goal tools" hidden>
             <button type="button" data-ui="scan-overlay" aria-pressed="false" hidden>Scan overlay</button>
             <button type="button" data-ui="pick" aria-pressed="false">Place goal</button>
+            <button type="button" data-ui="initial-pose" aria-pressed="false">Set initial pose</button>
             <button type="button" data-ui="clear-goal" hidden>Clear</button>
           </div>
-          <button type="button" data-ui="native">Foxglove 3D</button>
-          <button type="button" data-ui="native-goal">2D Pose goal</button>
         </div>
       </header>
-      <div class="map-view">
-        <canvas tabindex="0" aria-label="Map view. Drag to orbit in a 3D view. Use arrows and Enter to place a replay goal in occupancy mode."></canvas>
-        <div class="map-overlay"><span class="map-tag" data-ui="scene"></span><span class="map-tag" data-ui="radar"></span></div>
+      <div class="map-view" data-ui="map-view">
+        <canvas tabindex="0" aria-label="Map view. Drag to orbit in a 3D view. Set a pose by clicking and dragging on the occupancy grid."></canvas>
+        <div class="map-overlay">
+          <span class="map-tag" data-ui="grid-scene"></span><span class="map-tag" data-ui="radar"></span>
+          <span class="map-tag" data-ui="navigation-scan" hidden></span>
+          <span class="map-tag" data-ui="robot-pose" hidden></span>
+        </div>
+        <div class="cloud-layer" data-ui="cloud-layer">
+          <canvas class="live-points" data-ui="live-points" aria-hidden="true" hidden></canvas>
+          <div class="map-overlay">
+            <span class="map-tag" data-ui="scene"></span>
+          <div class="sensor-badges" data-ui="sensor-badges" aria-label="LiDAR streams">
+            <span class="map-tag" data-ui="sensor-primary"></span>
+            <span class="map-tag" data-ui="sensor-secondary"></span>
+            <span class="map-tag" data-ui="sensor-fused"></span>
+          </div>
+          </div>
+        <div class="cloud-comparison" data-ui="cloud-comparison" role="group" aria-label="Three LiDAR streams" hidden>
+          ${cloudSources.map((source) => `
+            <div class="compare-tile" data-ui="compare-${source}" aria-label="${sourceLabels[source]} LiDAR">
+              <div class="compare-label"><strong>${sourceLabels[source]} LiDAR</strong><span class="compare-frame"></span><span class="compare-status"></span></div>
+              <span class="compare-empty" aria-hidden="true"></span>
+            </div>`).join("")}
+        </div>
         <div class="cloud-legend" data-ui="legend" hidden>
           <strong data-ui="legend-name"></strong><div class="cloud-scale"></div>
           <div class="cloud-range"><span data-ui="legend-min"></span><span data-ui="legend-max"></span></div>
         </div>
+        </div>
         <div class="map-empty" data-ui="empty" hidden>
-          <strong>Waiting for a map</strong><small>The occupancy grid appears when /map publishes. Use Foxglove 3D to view live points in the correct TF frame.</small>
+          <strong data-ui="empty-title"></strong><small data-ui="empty-detail"></small>
         </div>
       </div>
       <footer class="map-footer">
@@ -707,10 +833,42 @@ export function createMapWorkspace(host: HTMLElement, options: MapOptions): {
         <span class="map-note" data-ui="note"></span>
       </footer>
     </section>
+    <section class="map-stage" data-ui="raw-stage" aria-label="Raw LiDAR" hidden>
+      <header class="map-head raw-head">
+        <div class="map-title"><strong>Raw LiDAR</strong><small data-ui="raw-summary"></small></div>
+        <div class="map-buttons" data-ui="raw-buttons"></div>
+      </header>
+      <div class="map-view" data-ui="raw-view">
+        <canvas data-ui="raw-canvas" tabindex="0" data-orbit="true" aria-label="Raw LiDAR. Drag to rotate or scroll to zoom."></canvas>
+        <div class="map-empty" data-ui="raw-empty" hidden>
+          <strong data-ui="raw-empty-title"></strong><small data-ui="raw-empty-detail"></small>
+        </div>
+      </div>
+      <footer class="map-footer"><span class="map-note" data-ui="raw-note"></span></footer>
+    </section>
+    </div>
   `;
   const get = <T extends HTMLElement>(name: string): T => mount.querySelector<T>('[data-ui="' + name + '"]')!;
   const canvas = mount.querySelector("canvas")!;
   const ctx = canvas.getContext("2d");
+  const rawCanvas = get<HTMLCanvasElement>("raw-canvas");
+  const rawContext = rawCanvas.getContext("2d");
+  const mapDeck = get("map-deck");
+  const mapTitle = get("map-title");
+  const mapView = get("map-view");
+  const mapButtons = get("map-buttons");
+  const rawStage = get("raw-stage");
+  const rawView = get("raw-view");
+  const rawButtons = get("raw-buttons");
+  const rawSummary = get("raw-summary");
+  const rawEmpty = get("raw-empty");
+  const rawEmptyTitle = get("raw-empty-title");
+  const rawEmptyDetail = get("raw-empty-detail");
+  const rawNote = get("raw-note");
+  const cloudDisplay = get("cloud-layer");
+  const cloudCanvas = get<HTMLCanvasElement>("live-points");
+  let cloudRenderer: ReturnType<typeof mountCloudRenderer>;
+  let cloudRendererChecked = false;
   const seek = mount.querySelector("input")!;
   const rawSurfaceCanvas = document.createElement("canvas");
   const rawSurfaceContext = rawSurfaceCanvas.getContext("2d");
@@ -722,6 +880,7 @@ export function createMapWorkspace(host: HTMLElement, options: MapOptions): {
   const accumulateButton = get<HTMLButtonElement>("accumulate");
   const overlayButton = get<HTMLButtonElement>("scan-overlay");
   const color = get<HTMLSelectElement>("color-mode");
+  const cloudSource = get<HTMLSelectElement>("cloud-source");
   const fit = get<HTMLButtonElement>("fit");
   const goalTools = get("goal-tools");
   const legend = get("legend");
@@ -734,26 +893,44 @@ export function createMapWorkspace(host: HTMLElement, options: MapOptions): {
   const gridButton = get<HTMLButtonElement>("grid");
   const voxelsButton = get<HTMLButtonElement>("voxels");
   const pick = get<HTMLButtonElement>("pick");
+  const initialPose = get<HTMLButtonElement>("initial-pose");
   const clearGoal = get<HTMLButtonElement>("clear-goal");
   const finish = get<HTMLButtonElement>("finish");
-  const native = get<HTMLButtonElement>("native");
-  const nativeGoal = get<HTMLButtonElement>("native-goal");
   const play = get<HTMLButtonElement>("play");
   const transport = get("transport");
   const progress = get("progress");
   const empty = get("empty");
+  const emptyTitle = get("empty-title");
+  const emptyDetail = get("empty-detail");
   const scene = get("scene");
+  const gridScene = get("grid-scene");
   const radar = get("radar");
+  const scanBadge = get("navigation-scan");
+  const robotPoseBadge = get("robot-pose");
+  const sensorBadges = get("sensor-badges");
+  const sensorItems: Record<CloudSource, HTMLElement> = {
+    primary: get("sensor-primary"), secondary: get("sensor-secondary"), fused: get("sensor-fused"),
+  };
+  const comparisonPane = get("cloud-comparison");
+  const compareItems = cloudSources.map((source) => {
+    const tile = get(`compare-${source}`);
+    return { source, tile, frame: tile.querySelector<HTMLElement>(".compare-frame")!,
+      status: tile.querySelector<HTMLElement>(".compare-status")!, empty: tile.querySelector<HTMLElement>(".compare-empty")! };
+  });
   const note = get("note");
+  const displayPreferences = { ...options.displayPreferences };
   let demoMode = Boolean(options.demoOnly);
   let replay: Replay | undefined;
   let frameNumber = options.demoOnly ? demoCount - 1 : 0;
   let active = true;
   let running = false;
-  let viewMode: ViewMode = "cloud";
-  let colorMode: ColorMode = "height";
+  let liveViewMode: LiveViewMode = displayPreferences.otherView ?? "cloud";
+  let nonNavigationView = liveViewMode;
+  let viewMode: ViewMode = demoMode ? "cloud" : liveViewMode;
+  let colorMode: ColorMode = displayPreferences.colorMode ?? "height";
   let accumulate = true;
   let overlayScan = false;
+  let liveOverlayScan = displayPreferences.scanOverlay ?? true;
   let camera = { ...defaultCamera };
   let orbit: { id: number; startX: number; angle: number } | undefined;
   let picking = false;
@@ -762,9 +939,32 @@ export function createMapWorkspace(host: HTMLElement, options: MapOptions): {
   let draft: Goal | undefined;
   let pointer: { id: number; origin: Point; goal: Goal } | undefined;
   let warning: string | undefined;
+  let liveTool: LivePoseTool | undefined;
+  let livePointer: { id: number; pose: LiveMapPose; length: number } | undefined;
+  let liveDraft: LiveMapPose | undefined;
+  const livePoses: Partial<Record<LivePoseTool, LiveMapPose>> = {};
+  let liveMode: LiveMode = "idle";
+  let liveGridAvailable = false;
+  let mappingCloudFrame = false;
+  let livePoseEnabled = false;
   let liveGrid: Grid | undefined;
+  let robotPoseReady = false;
+  let lastRobotPoseStamp = -Infinity;
+  let robotPose: (Goal & { at: number }) | undefined;
+  const mappingPreview = createMappingPreview();
+  const pendingScans: ScanSample[] = [];
+  let alignedScan: AlignedScan | undefined;
+  let lastScanAt = -Infinity;
   const livePaths = new Map<string, Path>();
-  const lastSamples = new Map<string, RadarSample>();
+  const clouds = new Map<string, CloudFrame[]>();
+  const transforms = new LiveTransforms();
+  let cloudLayer: LiveCloudLayer = displayPreferences.cloudLayer ?? "both";
+  let cloudLayerInitialized = displayPreferences.cloudLayer !== undefined;
+  let lidarStarting = false;
+  let advertisedClouds: Set<string> | undefined;
+  let currentClouds: CloudView[] = [];
+  let comparisonFrame: string | undefined;
+  let lastCloudPresence = "";
   let mapRasterSource: Grid | undefined;
   let raster: HTMLCanvasElement | undefined;
   let transform: View | undefined;
@@ -801,62 +1001,355 @@ export function createMapWorkspace(host: HTMLElement, options: MapOptions): {
   function updateLegend(): void {
     const [name, low, high] = legendLabels[colorMode];
     legendName.textContent = name;
-    legendMin.textContent = low;
-    legendMax.textContent = high;
+    legendMin.textContent = !demoMode && colorMode === "height" ? "−1 m" : low;
+    legendMax.textContent = !demoMode && colorMode === "height" ? "3 m"
+      : !demoMode && colorMode === "range" ? "24 m" : high;
     const colors = palettes[colorMode].map((rgb) => "#" + rgb.toString(16).padStart(6, "0"));
-    legend.style.setProperty("--cloud-colors", "linear-gradient(90deg," + colors.join(",") + ")");
+    legend.style.setProperty("--cloud-colors", demoMode ? "linear-gradient(90deg," + colors.join(",") + ")"
+      : "linear-gradient(90deg,#5999d9,#40d6b3,#ffd487)");
   }
   const isDone = () => frameNumber === endFrame;
   const press = (button: HTMLButtonElement, next: boolean) => button.setAttribute("aria-pressed", String(next));
+  const navigationSplit = () => !demoMode && liveMode === "nav";
+  const isLiveCloudView = () => !demoMode && (viewMode === "cloud" || navigationSplit());
+
+  function updateNavigationLayout(split: boolean): void {
+    if (split === !rawStage.hidden) return;
+    rawStage.hidden = !split;
+    mapDeck.toggleAttribute("data-split", split);
+    mapTitle.textContent = split ? "Navigation map" : "LiDAR & map";
+    if (split) {
+      rawView.insertBefore(cloudDisplay, rawEmpty);
+      rawButtons.append(cloudControls);
+    } else {
+      mapView.insertBefore(cloudDisplay, empty);
+      mapButtons.insertBefore(cloudControls, goalTools);
+    }
+  }
+
+  function selectCloudLayer(next: LiveCloudLayer): void {
+    if (cloudLayer !== next) {
+      cloudLayer = next;
+      options.onLiveLayerChange?.(next);
+    }
+    cloudSource.value = next;
+  }
+
+  function frameFor(source: CloudSource, now: number): CloudFrame | undefined {
+    let latest: CloudFrame | undefined;
+    for (const topic of sourceTopics[source]) {
+      if (advertisedClouds && !advertisedClouds.has(topic)) continue;
+      const frame = clouds.get(topic)?.at(-1);
+      if (!frame) continue;
+      if (now - frame.at < staleCloudMs) return frame;
+      if (!latest || latest.at < frame.at) latest = frame;
+    }
+    return latest;
+  }
+
+  function cloudReferenceFrame(): string {
+    // The dedicated navigation cloud view is always robot-relative, including before localization.
+    return mappingCloudFrame ? "camera_init" : "base_link";
+  }
+
+  function alignedCloudHistory(sample: CloudFrame, now: number): CloudView[] {
+    const reference = cloudReferenceFrame();
+    const levelFrame = reference !== "base_link" || navigationSplit() ? reference : undefined;
+    const frames = clouds.get(sample.topic) ?? [];
+    const views: CloudView[] = [];
+    for (let index = frames.length - 1; index >= 0; index--) {
+      const frame = frames[index]!;
+      if (now - frame.at >= staleCloudMs) break;
+      const transform = transforms.lookup(frame.frame, reference, frame.stamp);
+      if (transform) {
+        views.push({ frame, transform, alignedFrame: reference, levelFrame });
+      } else if (reference === "base_link") {
+        views.push({ frame, transform: identity });
+      }
+    }
+    const previous = currentClouds.find(({ frame, alignedFrame }) =>
+      frame.topic === sample.topic && alignedFrame === reference && now - frame.at < staleCloudMs);
+    if (previous && !views.some(({ frame }) => frame === previous.frame)) views.push(previous);
+    return views;
+  }
+
+  function shareLevelFrame(views: readonly CloudView[]): boolean {
+    if (views.length !== 2) return false;
+    const [first, second] = views as [CloudView, CloudView];
+    return first.levelFrame !== undefined && first.levelFrame === second.levelFrame &&
+      first.frame.stamp !== undefined && second.frame.stamp !== undefined &&
+      Math.abs(first.frame.stamp - second.frame.stamp) <= cloudPairSkew;
+  }
+
+  function matchedClouds(histories: readonly CloudView[][]): CloudView[] | undefined {
+    if (histories.length < 2) return undefined;
+    const reference = cloudReferenceFrame();
+    // A synchronized group fits in a single interval starting at one member's timestamp.
+    const starts = histories.flatMap((history) => history.map((view) => view.frame.stamp))
+      .filter((stamp): stamp is number => stamp !== undefined).sort((a, b) => b - a);
+    for (const start of starts) {
+      const match = histories.map((history) => history.find(({ frame, alignedFrame }) =>
+        alignedFrame === reference && frame.stamp !== undefined &&
+        frame.stamp >= start && frame.stamp - start <= cloudPairSkew));
+      if (match.every((view): view is CloudView => view !== undefined)) return match;
+    }
+    return undefined;
+  }
+
+  function comparisonActive(): boolean {
+    return active && isLiveCloudView() && cloudLayer === "compare";
+  }
+
+  function updateComparisonLabels(now: number): void {
+    const reference = cloudReferenceFrame();
+    for (const item of compareItems) {
+      const fresh = currentClouds.find((view) => view.frame.source === item.source);
+      const sample = fresh?.frame ?? frameFor(item.source, now);
+      const advertised = sourceTopics[item.source].some((topic) => advertisedClouds?.has(topic));
+      const waitingForTransform = !fresh && reference !== "base_link" && sample && now - sample.at < staleCloudMs;
+      const state = fresh ? fresh.frame.count ? "ready" : "empty"
+        : sample && !lidarStarting && !waitingForTransform ? "stale" : "idle";
+      const frame = fresh?.alignedFrame ?? (reference !== "base_link" ? reference : sample?.frame ?? "No coordinate frame");
+      const age = sample ? `${Math.max(0, (now - sample.at) / 1000).toFixed(1)} s` : undefined;
+      const status = sample ? `${sample.kind} · ${count.format(sample.count)} pts · ${age}` :
+        lidarStarting ? "Starting LiDAR" : advertised || !advertisedClouds ? "Waiting for frames" : "Topic unavailable";
+      if (item.tile.dataset.status !== state) item.tile.dataset.status = state;
+      if (item.frame.textContent !== frame) item.frame.textContent = frame;
+      if (item.status.textContent !== status) item.status.textContent = status;
+      const unavailable = state === "empty" ? "No points in latest frame"
+        : lidarStarting ? "Starting LiDAR" : waitingForTransform ? `Waiting for ${reference} TF`
+        : sample ? "Stream stale" : status;
+      if (state !== "ready" && item.empty.textContent !== unavailable) item.empty.textContent = unavailable;
+      item.tile.title = sample ? `${sample.topic} · source frame ${sample.headerFrame || "unspecified"}` : "";
+    }
+  }
+
   function renderLiveRadar(): void {
     const now = window.performance.now();
-    const topic = liveRadarTopics.find((name) => {
-      const entry = lastSamples.get(name);
-      return entry !== undefined && now - entry.at < 3000;
+    const compare = comparisonActive();
+    const split = navigationSplit();
+    const cloudView = isLiveCloudView();
+    const gridView = viewMode === "grid";
+    const histories: CloudView[][] = [];
+    let waitingForTransform = false;
+    for (const source of cloudSources) {
+      const badge = sensorItems[source];
+      const frame = frameFor(source, now);
+      const advertised = sourceTopics[source].some((topic) => advertisedClouds?.has(topic));
+      const selected = cloudView &&
+        (compare || cloudLayer === source || (cloudLayer === "both" && source !== "fused"));
+      const isFresh = frame !== undefined && now - frame.at < staleCloudMs;
+      if (selected && isFresh) {
+        const history = alignedCloudHistory(frame, now);
+        if (history.length) histories.push(history);
+        else waitingForTransform = true;
+      }
+      const status = isFresh ? "ready" : frame && !lidarStarting ? "stale" : "idle";
+      const label = frame ? `${frame.kind === "slice" ? "slice" : frame.kind} · ${count.format(frame.count)} pts` +
+        ` · ${frame.frame || "unknown frame"} · ${Math.max(0, (now - frame.at) / 1000).toFixed(1)} s`
+        : advertised ? (selected ? "waiting" : "available") : advertisedClouds ? "not advertised" : "awaiting source";
+      const text = sourceLabels[source] + " · " + label;
+      if (badge.textContent !== text) badge.textContent = text;
+      if (badge.dataset.status !== status) badge.dataset.status = status;
+      badge.title = frame ? `${frame.topic} · header ${frame.headerFrame || "unspecified"}` : "";
+    }
+    const matched = matchedClouds(histories);
+    currentClouds = matched ?? histories.map((history) => history[0]!);
+    comparisonFrame = compare && currentClouds.length > 0 &&
+      currentClouds.every(({ alignedFrame }) => alignedFrame === cloudReferenceFrame()) ? cloudReferenceFrame() : undefined;
+    if (compare) {
+      updateComparisonLabels(now);
+    }
+    const combined = !compare && shareLevelFrame(currentClouds);
+    const shown = currentClouds[0];
+    const viewFrame = shown?.alignedFrame;
+    const cloudSummary = compare ? `${currentClouds.length} of 3 streams live`
+      : shown ? `${count.format(currentClouds.reduce((sum, item) => sum + item.frame.count, 0))} points` : "";
+    summary.textContent = gridView ? liveGrid?.frame ?? "" : cloudSummary;
+    rawSummary.textContent = split ? cloudSummary : "";
+    scene.textContent = combined ? `Both LiDARs · ${viewFrame} frame`
+      : currentClouds.length === 2 ? "Separate sensor views"
+      : shown ? `${sourceLabels[shown.frame.source]} · ${viewFrame ?? (shown.frame.frame || "sensor coordinates")}`
+      : "Live LiDAR";
+    const presence = `${cloudLayer}:${currentClouds.map(({ frame, alignedFrame }) =>
+      `${frame.topic}:${alignedFrame ?? "sensor"}`).join(",")}`;
+    if (presence !== lastCloudPresence) {
+      lastCloudPresence = presence;
+      schedule();
+    }
+    comparisonPane.hidden = !compare;
+    scene.hidden = !cloudView || compare;
+    gridScene.hidden = !gridView || split;
+    gridScene.textContent = liveMode === "map" ? "Mapping preview" : "Occupancy";
+    sensorBadges.hidden = compare || !cloudView;
+    robotPoseBadge.hidden = !gridView || liveMode !== "nav";
+    if (robotPose && now - robotPose.at > robotPoseStaleMs) {
+      robotPose = undefined;
+      if (!robotPoseBadge.hidden) schedule();
+    }
+    if (!robotPoseBadge.hidden) {
+      const stale = robotPoseReady && !robotPose && Number.isFinite(lastRobotPoseStamp);
+      const label = robotPose ? "Robot pose" : stale ? "Robot pose · stale" : "Robot pose · waiting";
+      robotPoseBadge.dataset.status = robotPose ? "ready" : stale ? "stale" : "idle";
+      if (robotPoseBadge.textContent !== label) robotPoseBadge.textContent = label;
+    }
+    scanBadge.hidden = !gridView || liveMode !== "nav" || !liveOverlayScan;
+    if (alignedScan && now - alignedScan.at > scanStaleMs) {
+      alignedScan = undefined;
+      if (!scanBadge.hidden) schedule();
+    }
+    if (!scanBadge.hidden) {
+      const matched = alignedScan?.frame === liveGrid?.frame ? alignedScan : undefined;
+      const stale = Number.isFinite(lastScanAt) && now - lastScanAt > scanStaleMs;
+      const text = !liveGrid ? "Scan · waiting for map"
+        : advertisedClouds && !advertisedClouds.has(mappingScanTopic) ? "Scan · no topic"
+        : matched ? `Scan · ${count.format(matched.points.length)} ${matched.points.length === 1 ? "return" : "returns"}`
+        : stale ? "Scan · stale" : pendingScans.length ? "Scan · waiting for TF" : "Scan · waiting for frames";
+      scanBadge.dataset.status = matched ? "ready" : stale ? "stale" : "idle";
+      if (scanBadge.textContent !== text) scanBadge.textContent = text;
+    }
+    const cloudHasDisplay = (compare || currentClouds.length > 0) && (!cloudRendererChecked || Boolean(cloudRenderer));
+    empty.hidden = gridView ? liveGrid !== undefined : cloudHasDisplay;
+    rawEmpty.hidden = !split || cloudHasDisplay;
+    cloudCanvas.hidden = !cloudView || !currentClouds.length || !cloudRenderer;
+    const cloudEmptyTitle = cloudRendererChecked && !cloudRenderer ? "WebGL unavailable"
+      : lidarStarting ? "Starting LiDAR" : waitingForTransform ? `Waiting for ${cloudReferenceFrame()} TF` : "Waiting for point clouds";
+    const cloudEmptyDetail = cloudRendererChecked && !cloudRenderer ? "Enable hardware acceleration to display dense returns."
+      : waitingForTransform ? "Waiting for the transform at the scan timestamp."
+      : "Clouds appear here when the selected stream is publishing.";
+    emptyTitle.textContent = gridView ? liveMode === "map" ? "Waiting for mapping preview" : "Waiting for a navigation map"
+      : cloudEmptyTitle;
+    emptyDetail.textContent = gridView ? liveMode === "map"
+      ? liveGridAvailable ? "Waiting for a LiDAR scan and its matching transform." : "Use Raw cloud to see live points while the preview is unavailable."
+      : "Navigation loads its occupancy grid from the saved map."
+      : cloudEmptyDetail;
+    if (split) {
+      rawEmptyTitle.textContent = cloudEmptyTitle;
+      rawEmptyDetail.textContent = cloudEmptyDetail;
+    }
+    const cloudNote = compare ? comparisonFrame ? `Shared ${comparisonFrame} frame and scale.${
+        !matched && currentClouds.length > 1 ? " Scans are from different times." : ""} Rotate or zoom any pane to adjust all three.`
+        : "Independent coordinate frames. Rotate or zoom any pane to adjust all three."
+      : split && (!shown || viewFrame) ? "Chassis frame · Drag to rotate or scroll to zoom."
+      : combined ? "Latest returns in a shared level frame."
+        : currentClouds.length === 2 ? "Clouds are shown independently until a shared, time-aligned level frame is available."
+        : shown && !shown.levelFrame ? `${viewFrame ? "Chassis" : "Sensor"} coordinates. A valid level transform has not arrived.`
+        : "Latest returns. Drag to rotate or scroll to zoom.";
+    rawNote.textContent = split ? cloudNote : "";
+    note.textContent = warning ?? (liveTool
+      ? liveTool === "initial" ? "Drag on free space to place the initial pose and set its heading." : "Drag on free space to stage a goal and set its heading."
+      : !gridView ? cloudNote
+      : liveMode === "map" ? "Live preview since opening the panel. Goal tools are available in navigation."
+      : livePoses.goal ? `Last staged goal · ${livePoses.goal.x.toFixed(2)}, ${livePoses.goal.y.toFixed(2)} m`
+      : liveGrid?.frame === "map" ? "Place a goal or set the initial pose on the map."
+      : "A map-frame occupancy grid is needed to place a pose.");
+    note.dataset.state = warning ? "warning" : "";
+  }
+
+  function paintLiveCloud(context: CanvasRenderingContext2D, width: number, height: number, ratio: number): void {
+    const compare = comparisonActive();
+    const split = compare || (currentClouds.length === 2 && !shareLevelFrame(currentClouds));
+    const tileCount = compare ? 3 : split ? 2 : 1;
+    const span = width / tileCount;
+    if (split) {
+      context.fillStyle = "#34535a";
+      for (let index = 1; index < tileCount; ++index) context.fillRect(index * span, 0, 1, height);
+    }
+    if (!currentClouds.length) return;
+    if (!cloudRendererChecked) {
+      cloudRenderer = mountCloudRenderer(cloudCanvas);
+      cloudRendererChecked = true;
+      if (!cloudRenderer) {
+        renderLiveRadar();
+        return;
+      }
+    }
+    if (!cloudRenderer) return;
+    cloudCanvas.hidden = false;
+    const anchor = currentClouds[0]!;
+    const chassisOrigin = anchor.alignedFrame &&
+      transforms.lookup("base_link", anchor.alignedFrame, anchor.frame.stamp);
+    const sharedOrigin = chassisOrigin ? chassisOrigin.translation : anchor.transform.translation;
+    const view = projection(span, height, camera);
+    const draws = currentClouds.map(({ frame, alignedFrame, transform: at }, order) => {
+      const index = compare ? cloudSources.indexOf(frame.source) : order;
+      const offset = split ? index * span : 0;
+      const [originX, originY] = !split || comparisonFrame ? sharedOrigin : at.translation;
+      if (split || order === 0) {
+        context.save();
+        context.beginPath();
+        context.rect(offset, 0, span, height);
+        context.clip();
+        context.translate(offset, 0);
+        drawCloudGround(context, view.point);
+        if (split && !compare) {
+          context.fillStyle = "#dceeed";
+          context.font = "11px system-ui";
+          context.fillText(`${sourceLabels[frame.source]} · ${alignedFrame ?? (frame.frame || "sensor coordinates")}`, 12, height - 14);
+        }
+        context.restore();
+      }
+      return { frame, at, config: { ...view, width, height,
+        centerX: view.centerX + offset, origin: [originX, originY, 0] as const,
+        colorMode: colorIndices[colorMode], clip: split ? [offset, span] as const : undefined } };
     });
-    const entry = topic ? lastSamples.get(topic) : undefined;
-    const scan = topic === "/scan";
-    const measured = entry?.count === undefined ? "" : " · " + count.format(entry.count) + (scan ? " bins" : " points");
-    const label = topic ? (scan ? "Laser scan live" : "Point cloud live") + measured
-      : lastSamples.size ? "LiDAR stream stale" : "Waiting for LiDAR";
-    if (radar.textContent !== label) radar.textContent = label;
-    radar.title = topic ? topic + (entry?.frame ? " · " + entry.frame : "") : "";
-    const nativeLabel = !liveGrid && topic ? "View LiDAR in 3D" : "Foxglove 3D";
-    if (native.textContent !== nativeLabel) native.textContent = nativeLabel;
+    cloudRenderer.render(draws, width, height, ratio);
   }
 
   function renderText(): void {
     const displayCloud = demoMode && viewMode === "cloud";
     const displayGrid = demoMode && viewMode === "grid";
+    const split = navigationSplit();
+    const liveCloud = isLiveCloudView();
+    updateNavigationLayout(split);
     sourceGroup.hidden = Boolean(options.demoOnly);
     press(live, !demoMode);
     press(demo, demoMode);
-    sceneModes.hidden = !demoMode;
-    cloudControls.hidden = !demoMode || displayGrid;
-    accumulateButton.hidden = color.hidden = !displayCloud;
-    goalTools.hidden = !demoMode;
-    overlayButton.hidden = !displayGrid;
-    clearGoal.hidden = !demoMode || !goal || !isDone();
-    native.hidden = nativeGoal.hidden = demoMode;
+    sceneModes.hidden = split;
+    voxelsButton.hidden = !demoMode;
+    cloudControls.hidden = demoMode ? displayGrid : !liveCloud;
+    accumulateButton.hidden = !displayCloud;
+    cloudSource.hidden = demoMode;
+    color.hidden = !displayCloud && !liveCloud;
+    goalTools.hidden = !demoMode && liveMode === "map";
+    const canvasLabel = !demoMode && liveMode === "map" && viewMode === "grid" ? "Live mapping preview"
+      : split ? "2D navigation map. Drag to place a pose and set its heading."
+      : "Map view. Drag to orbit in a 3D view. Set a pose by clicking and dragging on the occupancy grid.";
+    if (canvas.getAttribute("aria-label") !== canvasLabel) canvas.setAttribute("aria-label", canvasLabel);
+    overlayButton.hidden = !displayGrid && (demoMode || liveMode !== "nav" || viewMode !== "grid");
+    initialPose.hidden = demoMode;
+    clearGoal.hidden = demoMode ? !goal || !isDone() : !liveTool;
+    clearGoal.textContent = demoMode ? "Clear" : "Cancel selection";
     transport.hidden = !demoMode;
-    empty.hidden = demoMode || Boolean(liveGrid);
-    legend.hidden = !displayCloud;
+    legend.hidden = !displayCloud && !liveCloud;
+    cloudDisplay.hidden = !displayCloud && !liveCloud;
+    sensorBadges.hidden = demoMode;
+    radar.hidden = !demoMode;
     fit.hidden = camera.angle === defaultCamera.angle && camera.zoom === defaultCamera.zoom;
     press(cloudButton, viewMode === "cloud");
     press(gridButton, viewMode === "grid");
     press(voxelsButton, viewMode === "voxels");
-    press(overlayButton, overlayScan);
+    press(overlayButton, demoMode ? overlayScan : liveOverlayScan);
     press(accumulateButton, accumulate);
-    press(pick, picking);
-    canvas.dataset.picking = String(displayGrid && picking);
-    canvas.dataset.orbit = String(demoMode && !displayGrid);
-    canvas.dataset.dragging = String(Boolean(orbit));
+    press(pick, demoMode ? picking : liveTool === "goal");
+    press(initialPose, liveTool === "initial");
+    canvas.dataset.picking = String((displayGrid && picking) || Boolean(liveTool));
+    canvas.dataset.orbit = String(viewMode !== "grid");
+    canvas.dataset.dragging = String(!split && Boolean(orbit));
+    rawCanvas.dataset.dragging = String(split && Boolean(orbit));
     if (demoMode) {
+      empty.hidden = true;
+      scanBadge.hidden = true;
+      robotPoseBadge.hidden = true;
+      comparisonPane.hidden = true;
+      scene.hidden = !displayCloud;
+      gridScene.hidden = displayCloud;
+      cloudCanvas.hidden = true;
       const current = getReplay().frames[frameNumber]!;
       const points = displayCloud && accumulate ? current.accumulatedPoints : current.raw.length / pointStride;
       const voxelsSeen = viewMode === "voxels" ? replayStats()!.occupiedVoxels : 0;
-      scene.textContent = displayCloud ? (accumulate ? "Accumulated returns" : "Current sweep")
-        : displayGrid ? "2D occupancy" : "Occupied voxels";
+      scene.textContent = accumulate ? "Accumulated returns" : "Current sweep";
+      gridScene.textContent = displayGrid ? "2D occupancy" : "Occupied voxels";
       radar.textContent = "Simulated LiDAR";
       radar.title = "";
       summary.textContent = displayCloud ? count.format(points) + " points"
@@ -878,15 +1371,38 @@ export function createMapWorkspace(host: HTMLElement, options: MapOptions): {
         "Survey in progress"
       );
     } else {
-      summary.textContent = liveGrid?.frame ? liveGrid.frame : "ROS 2";
-      scene.textContent = "ROS occupancy grid";
+      const canStage = Boolean(poseGrid());
+      pick.disabled = !canStage || !options.onStageLiveGoal;
+      initialPose.disabled = !canStage || !options.onSetInitialPose;
+      pick.textContent = "Place goal";
       renderLiveRadar();
-      note.textContent = "Live points and pose goals are available in Foxglove 3D.";
     }
     note.dataset.state = warning ? "warning" : "";
   }
 
+  function paintNavigationRaw(ratio: number): void {
+    if (!rawContext) return;
+    const bounds = rawCanvas.getBoundingClientRect();
+    const rawWidth = Math.round(bounds.width);
+    const rawHeight = Math.round(bounds.height);
+    if (!rawWidth || !rawHeight) return;
+    const pixelsWide = Math.round(rawWidth * ratio);
+    const pixelsHigh = Math.round(rawHeight * ratio);
+    if (rawCanvas.width !== pixelsWide || rawCanvas.height !== pixelsHigh) {
+      rawCanvas.width = pixelsWide;
+      rawCanvas.height = pixelsHigh;
+    }
+    rawContext.setTransform(ratio, 0, 0, ratio, 0, 0);
+    drawBackground(rawContext, rawWidth, rawHeight);
+    paintLiveCloud(rawContext, rawWidth, rawHeight, ratio);
+  }
+
   function paint(): void {
+    const ratio = Math.min(window.devicePixelRatio || 1, 2);
+    if (navigationSplit()) {
+      renderLiveRadar();
+      paintNavigationRaw(ratio);
+    }
     if (!ctx) {
       return;
     }
@@ -896,7 +1412,6 @@ export function createMapWorkspace(host: HTMLElement, options: MapOptions): {
     if (!width || !height) {
       return;
     }
-    const ratio = Math.min(window.devicePixelRatio || 1, 2);
     if (canvas.width !== Math.round(width * ratio) || canvas.height !== Math.round(height * ratio)) {
       canvas.width = Math.round(width * ratio);
       canvas.height = Math.round(height * ratio);
@@ -911,6 +1426,11 @@ export function createMapWorkspace(host: HTMLElement, options: MapOptions): {
     }
     if (demoMode && viewMode === "voxels") {
       drawVoxels(ctx, getReplay(), frameNumber, width, height, camera);
+      return;
+    }
+    if (!demoMode && viewMode === "cloud") {
+      renderLiveRadar();
+      paintLiveCloud(ctx, width, height, ratio);
       return;
     }
     const demoFrame = demoMode ? getReplay().frames[frameNumber] : undefined;
@@ -958,11 +1478,30 @@ export function createMapWorkspace(host: HTMLElement, options: MapOptions): {
       if (activeGoal) {
         drawMarker(ctx, view.toScreen(activeGoal), activeGoal.yaw, "#8cf0c6", 10);
       }
-    } else {
+    } else if (liveMode !== "map") {
+      if (liveMode === "nav" && liveOverlayScan && alignedScan?.frame === grid.frame &&
+          window.performance.now() - alignedScan.at <= scanStaleMs) {
+        ctx.fillStyle = "#ff965f";
+        for (const sample of alignedScan.points) {
+          const p = view.toScreen(sample);
+          ctx.fillRect(Math.round(p.x) - 1, Math.round(p.y) - 1, 3, 3);
+        }
+      }
       for (const [topic, path] of livePaths) {
         if (path.frame === grid.frame) {
           drawLine(ctx, path.points.map(view.toScreen), topic === "/plan" ? "#98f0c6" : "#f1dc9e", 2.3);
         }
+      }
+      for (const tool of ["goal", "initial"] as const) {
+        const pose = tool === liveTool ? livePointer?.pose ?? liveDraft ?? livePoses[tool] : livePoses[tool];
+        if (pose?.frameId === grid.frame) {
+          drawPoseArrow(ctx, view.toScreen(pose), pose.yaw, tool === "goal" ? "#8cf0c6" : "#91cafa",
+            tool === liveTool ? livePointer?.length ?? 32 : 32);
+        }
+      }
+      if (liveMode === "nav" && grid.frame === "map" && robotPose &&
+          window.performance.now() - robotPose.at <= robotPoseStaleMs) {
+        drawMarker(ctx, view.toScreen(robotPose), robotPose.yaw, "#ffe4a7", 9);
       }
     }
     const barMeters = view.scale >= 36 ? 1 : view.scale >= 15 ? 2 : 5;
@@ -1029,19 +1568,43 @@ export function createMapWorkspace(host: HTMLElement, options: MapOptions): {
     resetGoal();
     running = false;
     demoMode = next;
-    viewMode = "cloud";
+    viewMode = next ? "cloud" : liveViewMode;
     orbit = undefined;
+    liveTool = undefined;
+    livePointer = undefined;
+    liveDraft = undefined;
+    updateLegend();
+    options.onSourceChange?.(next);
     refresh();
   }
 
-  function switchView(next: ViewMode): void {
+  function switchView(next: ViewMode, userInitiated = false): void {
+    if (!demoMode && next === "voxels") return;
+    const changed = viewMode !== next;
     viewMode = next;
+    if (!demoMode && next !== "voxels") liveViewMode = next;
     picking = false;
     pointer = undefined;
     orbit = undefined;
     draft = undefined;
     warning = undefined;
+    liveTool = undefined;
+    livePointer = undefined;
+    liveDraft = undefined;
     refresh();
+    if (changed && !demoMode && userInitiated) options.onLiveViewChange?.();
+  }
+
+  function saveDisplayPreference<Key extends keyof MapDisplayPreferences>(key: Key, value: MapDisplayPreferences[Key]): void {
+    if (options.demoOnly || displayPreferences[key] === value) return;
+    displayPreferences[key] = value;
+    options.onDisplayPreferencesChange?.({ ...displayPreferences });
+  }
+
+  function chooseLiveLayer(next: LiveViewMode): void {
+    if (navigationSplit()) return;
+    switchView(next, true);
+    if (!demoMode) saveDisplayPreference("otherView", next);
   }
 
   function resetCamera(): void {
@@ -1095,28 +1658,171 @@ export function createMapWorkspace(host: HTMLElement, options: MapOptions): {
     return transform?.toWorld({ x: event.clientX - rect.left, y: event.clientY - rect.top });
   };
 
+  function updateLivePointer(event: PointerEvent): void {
+    if (!livePointer || !transform) return;
+    const p = pointerWorld(event);
+    if (!p) return;
+    const { pose } = livePointer;
+    const dx = p.x - pose.x;
+    const dy = p.y - pose.y;
+    const length = Math.hypot(dx, dy) * transform.scale;
+    if (!number(length)) return;
+    livePointer.length = length;
+    if (length >= 4) pose.yaw = Math.atan2(dy, dx);
+  }
+
+  function cancelLiveTool(): void {
+    liveTool = undefined;
+    livePointer = undefined;
+    liveDraft = undefined;
+  }
+
+  function clearLiveGrid(): void {
+    liveGrid = undefined;
+    robotPose = undefined;
+    lastRobotPoseStamp = -Infinity;
+    mappingPreview.reset();
+    clearNavigationScan();
+    livePaths.clear();
+    raster = undefined;
+    mapRasterSource = undefined;
+    transform = undefined;
+    delete livePoses.goal;
+    delete livePoses.initial;
+    cancelLiveTool();
+    if (!demoMode) warning = undefined;
+  }
+
+  function poseGrid(): Grid | undefined {
+    return livePoseEnabled && liveMode === "nav" && liveGrid?.frame === "map" ? liveGrid : undefined;
+  }
+
+  function clearNavigationScan(): void {
+    pendingScans.length = 0;
+    alignedScan = undefined;
+    lastScanAt = -Infinity;
+  }
+
+  function updateRobotPose(): void {
+    if (!robotPoseReady || liveGrid?.frame !== "map") return;
+    const latest = transforms.latestToAncestor("base_link", "map");
+    if (!latest || latest.stamp <= lastRobotPoseStamp) return;
+    const [x, y] = latest.transform.translation;
+    const [forwardX, forwardY] = rotate(latest.transform.rotation, [1, 0, 0]);
+    if (Math.hypot(forwardX, forwardY) < 1e-6) return;
+    lastRobotPoseStamp = latest.stamp;
+    robotPose = { x, y, yaw: Math.atan2(forwardY, forwardX), at: window.performance.now() };
+    if (!demoMode && viewMode === "grid") schedule();
+  }
+
+  function alignNavigationScan(): void {
+    const frame = liveGrid?.frame;
+    if (!frame || !pendingScans.length) return;
+    const now = window.performance.now();
+    for (let i = pendingScans.length - 1; i >= 0; i--) {
+      const { scan, at } = pendingScans[i]!;
+      if (now - at > scanStaleMs || scan.stamp <= (alignedScan?.stamp ?? -Infinity)) {
+        pendingScans.splice(i, 1);
+        continue;
+      }
+      const pose = transforms.lookup(scan.frame, frame, scan.stamp);
+      if (!pose) continue;
+      pendingScans.splice(i, 1);
+      alignedScan = { frame, stamp: scan.stamp, at, points: scanPoints(scan, pose) };
+      if (viewMode === "grid" && liveOverlayScan) {
+        renderLiveRadar();
+        schedule();
+      }
+      return;
+    }
+  }
+
+  function updateMappingPreview(): void {
+    const grid = mappingPreview.read();
+    if (grid !== liveGrid) {
+      liveGrid = grid;
+      if (!demoMode && viewMode === "grid") refresh();
+    }
+  }
+
+  function beginLiveTool(tool: LivePoseTool): void {
+    if (demoMode || !poseGrid()) return;
+    warning = undefined;
+    if (liveTool === tool) {
+      cancelLiveTool();
+    } else {
+      if (viewMode !== "grid") switchView("grid", true);
+      liveTool = tool;
+      livePointer = undefined;
+      liveDraft = undefined;
+      canvas.focus();
+    }
+    refresh();
+  }
+
+  function selectLivePose(next: LiveMapPose): void {
+    const tool = liveTool;
+    const grid = poseGrid();
+    if (!tool || !grid || next.frameId !== "map" || next.frameId !== grid.frame) return;
+    const dx = next.x - grid.origin.x;
+    const dy = next.y - grid.origin.y;
+    const cos = Math.cos(grid.origin.yaw);
+    const sin = Math.sin(grid.origin.yaw);
+    const col = Math.floor((dx * cos + dy * sin) / grid.resolution);
+    const row = Math.floor((-dx * sin + dy * cos) / grid.resolution);
+    if (col < 0 || col >= grid.width || row < 0 || row >= grid.height || grid.cells[row * grid.width + col] !== 0) {
+      warning = "Choose a pose in observed free space.";
+      refresh();
+      return;
+    }
+    const receive = tool === "goal" ? options.onStageLiveGoal : options.onSetInitialPose;
+    if (!receive || receive(next) === false) {
+      warning = tool === "goal" ? "Goal unavailable. Check navigation readiness." : "Initial pose unavailable. Check localization readiness.";
+      refresh();
+      return;
+    }
+    livePoses[tool] = next;
+    warning = undefined;
+    cancelLiveTool();
+    refresh();
+  }
+
   live.addEventListener("click", () => switchInput(false));
   demo.addEventListener("click", () => switchInput(true));
-  cloudButton.addEventListener("click", () => switchView("cloud"));
-  gridButton.addEventListener("click", () => switchView("grid"));
-  voxelsButton.addEventListener("click", () => switchView("voxels"));
+  cloudButton.addEventListener("click", () => chooseLiveLayer("cloud"));
+  gridButton.addEventListener("click", () => chooseLiveLayer("grid"));
+  voxelsButton.addEventListener("click", () => switchView("voxels", true));
+  cloudSource.addEventListener("change", () => {
+    cloudLayerInitialized = true;
+    const layer = cloudSource.value as LiveCloudLayer;
+    selectCloudLayer(layer);
+    if (!demoMode) saveDisplayPreference("cloudLayer", layer);
+    refresh();
+  });
   accumulateButton.addEventListener("click", () => {
     accumulate = !accumulate;
     refresh();
   });
   overlayButton.addEventListener("click", () => {
-    overlayScan = !overlayScan;
+    if (demoMode) overlayScan = !overlayScan;
+    else if (liveMode === "nav") {
+      liveOverlayScan = !liveOverlayScan;
+      saveDisplayPreference("scanOverlay", liveOverlayScan);
+    }
     refresh();
   });
   color.addEventListener("change", () => {
     colorMode = color.value as ColorMode;
+    saveDisplayPreference("colorMode", colorMode);
     updateLegend();
     schedule();
   });
   fit.addEventListener("click", resetCamera);
-  native.addEventListener("click", () => options.onOpenNativeScene(liveGrid ? "navigation" : "mapping"));
-  nativeGoal.addEventListener("click", () => options.onOpenNativeScene("navigation"));
   pick.addEventListener("click", () => {
+    if (!demoMode) {
+      beginLiveTool("goal");
+      return;
+    }
     if (!isDone()) return;
     if (viewMode !== "grid") switchView("grid");
     picking = !picking;
@@ -1126,8 +1832,13 @@ export function createMapWorkspace(host: HTMLElement, options: MapOptions): {
     if (picking) canvas.focus();
     refresh();
   });
+  initialPose.addEventListener("click", () => beginLiveTool("initial"));
   clearGoal.addEventListener("click", () => {
-    resetGoal();
+    if (demoMode) resetGoal();
+    else {
+      cancelLiveTool();
+      warning = undefined;
+    }
     refresh();
   });
   finish.addEventListener("click", () => goTo(endFrame));
@@ -1145,12 +1856,70 @@ export function createMapWorkspace(host: HTMLElement, options: MapOptions): {
     goTo(Number(seek.value));
   });
 
+  function startOrbit(event: PointerEvent, target: HTMLCanvasElement): void {
+    if (event.button !== 0 || pointer || orbit || livePointer) return;
+    orbit = { id: event.pointerId, startX: event.clientX, angle: camera.angle };
+    target.setPointerCapture(event.pointerId);
+    refresh();
+  }
+
+  function moveOrbit(event: PointerEvent): boolean {
+    if (orbit?.id !== event.pointerId) return false;
+    camera.angle = orbit.angle + (event.clientX - orbit.startX) * 0.009;
+    schedule();
+    return true;
+  }
+
+  function endOrbit(event: PointerEvent): boolean {
+    if (orbit?.id !== event.pointerId) return false;
+    orbit = undefined;
+    refresh();
+    return true;
+  }
+
+  function zoomCloud(event: WheelEvent): void {
+    event.preventDefault();
+    camera.zoom = clamp(camera.zoom * Math.exp(-event.deltaY * 0.0015), 0.58, 2.8);
+    refresh();
+  }
+
+  function cloudKeys(event: KeyboardEvent): void {
+    const keys = ["ArrowLeft", "ArrowRight", "+", "=", "-", "0"];
+    if (!keys.includes(event.key)) return;
+    event.preventDefault();
+    if (event.key === "0") {
+      resetCamera();
+      return;
+    }
+    if (event.key.startsWith("Arrow")) {
+      camera.angle += (event.key === "ArrowLeft" ? -1 : 1) * 0.12;
+    } else {
+      camera.zoom = clamp(camera.zoom * (event.key === "-" ? 0.9 : 1.1), 0.58, 2.8);
+    }
+    refresh();
+  }
+
+  rawCanvas.addEventListener("pointerdown", (event) => startOrbit(event, rawCanvas));
+  rawCanvas.addEventListener("pointermove", moveOrbit);
+  rawCanvas.addEventListener("pointerup", endOrbit);
+  rawCanvas.addEventListener("pointercancel", endOrbit);
+  rawCanvas.addEventListener("lostpointercapture", endOrbit);
+  rawCanvas.addEventListener("wheel", zoomCloud, { passive: false });
+  rawCanvas.addEventListener("keydown", cloudKeys);
+
   canvas.addEventListener("pointerdown", (event) => {
-    if (event.button !== 0 || !demoMode || pointer || orbit) return;
+    if (event.button !== 0 || pointer || orbit || livePointer) return;
     if (viewMode !== "grid") {
-      orbit = { id: event.pointerId, startX: event.clientX, angle: camera.angle };
+      startOrbit(event, canvas);
+      return;
+    }
+    if (!demoMode) {
+      const p = liveTool && poseGrid() ? pointerWorld(event) : undefined;
+      if (!p) return;
+      liveDraft = undefined;
+      livePointer = { id: event.pointerId, pose: { ...p, yaw: 0, frameId: "map" }, length: 0 };
       canvas.setPointerCapture(event.pointerId);
-      refresh();
+      schedule();
       return;
     }
     if (!picking) return;
@@ -1161,8 +1930,9 @@ export function createMapWorkspace(host: HTMLElement, options: MapOptions): {
     schedule();
   });
   canvas.addEventListener("pointermove", (event) => {
-    if (orbit?.id === event.pointerId) {
-      camera.angle = orbit.angle + (event.clientX - orbit.startX) * 0.009;
+    if (moveOrbit(event)) return;
+    if (livePointer?.id === event.pointerId) {
+      updateLivePointer(event);
       schedule();
       return;
     }
@@ -1174,9 +1944,12 @@ export function createMapWorkspace(host: HTMLElement, options: MapOptions): {
     schedule();
   });
   canvas.addEventListener("pointerup", (event) => {
-    if (orbit?.id === event.pointerId) {
-      orbit = undefined;
-      refresh();
+    if (endOrbit(event)) return;
+    if (livePointer?.id === event.pointerId) {
+      updateLivePointer(event);
+      const next = livePointer.pose;
+      livePointer = undefined;
+      selectLivePose(next);
     } else if (pointer?.id === event.pointerId) {
       const next = pointer.goal;
       pointer = undefined;
@@ -1184,9 +1957,10 @@ export function createMapWorkspace(host: HTMLElement, options: MapOptions): {
     }
   });
   const cancelPointer = (event: PointerEvent) => {
-    if (orbit?.id === event.pointerId) {
-      orbit = undefined;
-      refresh();
+    if (endOrbit(event)) return;
+    if (livePointer?.id === event.pointerId) {
+      livePointer = undefined;
+      schedule();
     } else if (pointer?.id === event.pointerId) {
       pointer = undefined;
       schedule();
@@ -1195,27 +1969,38 @@ export function createMapWorkspace(host: HTMLElement, options: MapOptions): {
   canvas.addEventListener("pointercancel", cancelPointer);
   canvas.addEventListener("lostpointercapture", cancelPointer);
   canvas.addEventListener("wheel", (event) => {
-    if (!demoMode || viewMode === "grid") return;
-    event.preventDefault();
-    camera.zoom = clamp(camera.zoom * Math.exp(-event.deltaY * 0.0015), 0.58, 2.8);
-    refresh();
+    if (viewMode !== "grid") zoomCloud(event);
   }, { passive: false });
   canvas.addEventListener("keydown", (event) => {
-    if (!demoMode) return;
     if (viewMode !== "grid") {
-      const keys = ["ArrowLeft", "ArrowRight", "+", "=", "-", "0"];
-      if (!keys.includes(event.key)) return;
-      event.preventDefault();
-      if (event.key === "0") {
-        resetCamera();
+      cloudKeys(event);
+      return;
+    }
+    if (!demoMode) {
+      const grid = poseGrid();
+      if (!liveTool || !grid) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        cancelLiveTool();
+        refresh();
         return;
       }
-      if (event.key.startsWith("Arrow")) {
-        camera.angle += (event.key === "ArrowLeft" ? -1 : 1) * 0.12;
-      } else {
-        camera.zoom = clamp(camera.zoom * (event.key === "-" ? 0.9 : 1.1), 0.58, 2.8);
-      }
-      refresh();
+      const directions: Record<string, Point> = { ArrowLeft: { x: -1, y: 0 }, ArrowRight: { x: 1, y: 0 },
+        ArrowUp: { x: 0, y: 1 }, ArrowDown: { x: 0, y: -1 } };
+      const move = directions[event.key];
+      if (!move && event.key !== "Enter") return;
+      event.preventDefault();
+      const col = grid.width * grid.resolution / 2;
+      const row = grid.height * grid.resolution / 2;
+      const cos = Math.cos(grid.origin.yaw);
+      const sin = Math.sin(grid.origin.yaw);
+      const pose = liveDraft ?? livePoses[liveTool] ?? { x: grid.origin.x + col * cos - row * sin,
+        y: grid.origin.y + col * sin + row * cos, yaw: 0, frameId: "map" };
+      if (move) {
+        liveDraft = event.shiftKey ? { ...pose, yaw: Math.atan2(move.y, move.x) }
+          : { ...pose, x: pose.x + move.x * grid.resolution * 2, y: pose.y + move.y * grid.resolution * 2 };
+        schedule();
+      } else selectLivePose(pose);
       return;
     }
     if (!picking) return;
@@ -1248,6 +2033,7 @@ export function createMapWorkspace(host: HTMLElement, options: MapOptions): {
 
   const observer = typeof window.ResizeObserver === "function" ? new window.ResizeObserver(schedule) : undefined;
   observer?.observe(canvas);
+  observer?.observe(rawCanvas);
   const animation = window.setInterval(() => {
     if (!active) {
       return;
@@ -1263,19 +2049,30 @@ export function createMapWorkspace(host: HTMLElement, options: MapOptions): {
       renderLiveRadar();
     }
   }, 60);
+  cloudSource.value = cloudLayer;
+  color.value = colorMode;
   updateLegend();
   refresh();
   return {
     ingest(topic, message) {
-      if (topic === "/map") {
+      if (topic === navigationGridTopic && liveMode !== "map" && liveGridAvailable) {
         const grid = readGrid(message);
         if (grid) {
+          if (liveGrid && (liveGrid.frame !== grid.frame || liveGrid.width !== grid.width ||
+            liveGrid.height !== grid.height || liveGrid.resolution !== grid.resolution ||
+            liveGrid.origin.x !== grid.origin.x || liveGrid.origin.y !== grid.origin.y ||
+            liveGrid.origin.yaw !== grid.origin.yaw)) {
+            cancelLiveTool();
+            delete livePoses.goal;
+            delete livePoses.initial;
+          }
           liveGrid = grid;
+          if (liveMode === "nav") alignNavigationScan();
           if (!demoMode) {
             refresh();
           }
         }
-      } else if (topic === "/plan" || topic === "/local_plan") {
+      } else if (liveMode !== "map" && (topic === "/plan" || topic === "/local_plan")) {
         const path = readPath(message);
         if (path) {
           livePaths.set(topic, path);
@@ -1285,18 +2082,130 @@ export function createMapWorkspace(host: HTMLElement, options: MapOptions): {
         if (!demoMode) {
           schedule();
         }
-      } else if (liveRadarTopics.includes(topic)) {
-        lastSamples.set(topic, readRadarSample(topic, message, window.performance.now()));
+      } else if (topic === "/tf" || topic === "/tf_static") {
+        transforms.ingest(message, topic === "/tf_static");
+        if (liveMode === "map" && liveGridAvailable) {
+          mappingPreview.retry(transforms);
+          updateMappingPreview();
+        }
+        if (liveMode === "nav") {
+          alignNavigationScan();
+          updateRobotPose();
+        }
+        if (isLiveCloudView() && currentClouds.length) schedule();
+      } else if (topic === mappingScanTopic) {
+        if (liveMode === "map" && liveGridAvailable) {
+          mappingPreview.ingest(message, transforms);
+          updateMappingPreview();
+        } else if (liveMode === "nav") {
+          const scan = readLaserScan(message);
+          if (!scan) return;
+          lastScanAt = window.performance.now();
+          pendingScans.push({ scan, at: lastScanAt });
+          if (pendingScans.length > maxPendingScans) pendingScans.shift();
+          alignNavigationScan();
+        }
+      } else if (cloudTopics.some((candidate) => candidate === topic)) {
+        const frame = readCloud(topic, message, window.performance.now());
+        const history = clouds.get(topic) ?? [];
+        const previous = history.at(-1);
+        if (frame && !(previous?.stamp !== undefined && frame.stamp !== undefined && frame.stamp < previous.stamp)) {
+          if (previous?.stamp !== undefined && previous.stamp === frame.stamp) history.pop();
+          history.push(frame);
+          if (history.length > cloudHistorySize) history.shift();
+          clouds.set(topic, history);
+          if (isLiveCloudView()) schedule();
+        }
+      }
+    },
+    resetLive() {
+      clouds.clear();
+      transforms.clear();
+      currentClouds = [];
+      comparisonFrame = undefined;
+      lastCloudPresence = "";
+      clearLiveGrid();
+      if (!demoMode) refresh();
+    },
+    setAvailableCloudTopics(topics) {
+      advertisedClouds = new Set(topics);
+      if (!advertisedClouds.has(mappingScanTopic)) clearNavigationScan();
+      if (!cloudLayerInitialized) {
+        const hasIndividual = [...sourceTopics.primary, ...sourceTopics.secondary].some((topic) =>
+          advertisedClouds?.has(topic));
+        const hasFused = advertisedClouds.has(fusedTopic);
+        // Pick an initial view once. Discovery and reconnects only update stream availability.
+        if (hasIndividual || hasFused) {
+          cloudLayerInitialized = true;
+          if (!hasIndividual) selectCloudLayer("fused");
+        }
+      }
+      if (!demoMode) refresh();
+    },
+    setLiveGridSource(mode, available, newSession) {
+      const modeChanged = mode !== liveMode;
+      if (!modeChanged && available === liveGridAvailable && !newSession) return;
+      if (modeChanged || newSession) {
+        clouds.clear();
+        currentClouds = [];
+        transforms.clearDynamic();
+        mappingCloudFrame = false;
+      }
+      if (modeChanged || !available || newSession) {
+        // A grid delivered during the idle-to-navigation handoff may not be replayed.
+        const earlyGrid = available && liveMode === "idle" && mode !== "map" ? liveGrid : undefined;
+        clearLiveGrid();
+        liveGrid = earlyGrid;
+      }
+      if (mode === "nav" && (modeChanged || newSession)) {
+        if (modeChanged) nonNavigationView = liveViewMode;
+        liveViewMode = "grid";
+        liveOverlayScan = displayPreferences.scanOverlay ?? true;
+      } else if (modeChanged && liveMode === "nav") {
+        liveViewMode = nonNavigationView;
+      }
+      if (!demoMode) viewMode = liveViewMode;
+      liveMode = mode;
+      liveGridAvailable = available;
+      if (mode === "map" && available) mappingCloudFrame = true;
+      if (!demoMode) refresh();
+    },
+    setLiDARStarting(starting) {
+      if (lidarStarting !== starting) {
+        lidarStarting = starting;
         if (!demoMode && active) renderLiveRadar();
       }
+    },
+    setRobotPoseReady(ready) {
+      if (robotPoseReady === ready) return;
+      robotPoseReady = ready;
+      if (!ready && robotPose) {
+        robotPose = undefined;
+        if (!demoMode && viewMode === "grid") schedule();
+      }
+    },
+    setLivePoseEnabled(enabled) {
+      if (livePoseEnabled === enabled) return;
+      livePoseEnabled = enabled;
+      if (!enabled) cancelLiveTool();
+      if (!demoMode) refresh();
+    },
+    clearLiveGoal() {
+      const hadGoal = livePoses.goal !== undefined || liveTool === "goal";
+      delete livePoses.goal;
+      if (liveTool === "goal") cancelLiveTool();
+      if (hadGoal && !demoMode) refresh();
     },
     setActive(next) {
       active = next;
       running = running && next;
       pointer = undefined;
       orbit = undefined;
+      cancelLiveTool();
       if (next) {
         refresh();
+      } else {
+        comparisonPane.hidden = true;
       }
     },
     destroy() {
@@ -1306,9 +2215,11 @@ export function createMapWorkspace(host: HTMLElement, options: MapOptions): {
       if (paintId !== undefined) {
         window.cancelAnimationFrame(paintId);
       }
+      cloudRenderer?.destroy();
       mount.replaceChildren();
     },
     isDemo: () => demoMode,
+    isLiveCloudView,
     previewGoal,
     replayStats,
   };

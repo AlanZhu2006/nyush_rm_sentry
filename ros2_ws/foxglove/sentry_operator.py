@@ -607,7 +607,9 @@ class Operator(Node):
         if type(speed) not in (int, float) or speed not in MANUAL_SPEEDS:
             return
         axes = [data.get(key) for key in ('forward', 'left', 'turn')]
-        if type(seq) is not int or not all(type(axis) in (int, float) and axis in (-1, 0, 1) for axis in axes):
+        pitch = data.get('pitch', 0)  # +1 = head up; the MCU enforces the pitch limits
+        if type(seq) is not int or not all(type(axis) in (int, float) and axis in (-1, 0, 1)
+                                           for axis in (*axes, pitch)):
             return
         now = time.monotonic()
         with self.lock:
@@ -618,7 +620,8 @@ class Operator(Node):
             self.owner_seen = now
             if not self.fresh('/wheel/odom') or self.phase_override in {'saving', 'stopping'}:
                 axes = [0, 0, 0]
-            keys = [pair[axis < 0] for pair, axis in zip(('ws', 'ad', 'qe'), axes) if axis]
+                pitch = 0
+            keys = [pair[axis < 0] for pair, axis in zip(('ws', 'ad', 'qe', 'ik'), (*axes, pitch)) if axis]
             self.pending_drive = (now, self.was_token, {
                 'client': self.owner, 'sequence': seq, 'armed': bool(keys), 'keys': keys, 'speed_scale': speed,
             })
@@ -781,7 +784,7 @@ class Operator(Node):
                           standalone_parallel_supported=True,
                           sensors_phase=self.sensors_phase(sensors_running),
                           sensors_discovering=self.sensors_discovering(sensors_running),
-                          manual_speed_supported=True,
+                          manual_speed_supported=True, head_pitch_supported=True,
                           motion_stop_supported=True, motion_stop_active=self.motion_stop_active,
                           motion_stop_published=self.motion_stop_published,
                           goal=self.goal, goal_target=goal_target, goal_stage_token=self.staged_goal_token(),

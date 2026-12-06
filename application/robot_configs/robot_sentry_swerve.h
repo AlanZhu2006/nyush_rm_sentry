@@ -223,7 +223,7 @@
 
 #define SENTRY_DM_BUS_PROBE 0
 
-/* ---- Pitch: DaMiao on CAN3 (not driven yet) ----
+/* ---- Pitch: DaMiao on CAN3 ----
  * Measured with scripts/diagnostics/axis_limit_probe.py watch --bus 3 --dm 7
  * (motor kept disabled). Positions are the DaMiao output-shaft position in rad.
  * The motor had just been spun ~3.4 turns, and a DaMiao's multi-turn count
@@ -235,6 +235,18 @@
 #define SENTRY_PITCH_DM_LOWER_STOP_RAD (-0.221f) /* hand-pushed lower hard stop, 2026-12-06 */
 /* Upward is decreasing position. Span 0.718 rad = 41.1 deg between the hard
  * stops; software limits must sit a margin inside both. */
+/* Pitch control (application/sentry/sentry_pitch_dm.c): DaMiao speed mode with a
+ * position loop here. The USB head frame's pitch rate (positive = up) moves a
+ * target clamped to the hard stops minus the margin. */
+#define SENTRY_PITCH_DM_ENABLED 1
+#define SENTRY_PITCH_DM_UP_SIGN (-1.0f)              /* up = decreasing position */
+#define SENTRY_PITCH_DM_LIMIT_MARGIN_RAD 0.05f       /* 2.9 deg inside each hard stop */
+#define SENTRY_PITCH_DM_VALID_TOLERANCE_RAD 0.10f    /* outside stops+this = frame shifted: fault */
+#define SENTRY_PITCH_DM_MAX_RATE_RAD_S 0.6f
+#define SENTRY_PITCH_DM_POSITION_KP 8.0f             /* (rad/s) per rad of error */
+#define SENTRY_PITCH_DM_MAX_SPEED_RAD_S 1.0f
+/* Keep holding the last target when head commands stop (gravity load). */
+#define SENTRY_PITCH_DM_HOLD_WITHOUT_COMMAND 1
 
 /* ---- Feed mechanism: indexer (拨盘, M2006) + two rollers (供弹口, M3508) ----
  * Driven by application/sentry/sentry_feed.c. There is no USB command yet; test

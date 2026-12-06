@@ -44,6 +44,7 @@ export function createDemoTransport(panelElement: HTMLElement) {
   let logger = true;
   let manualOwner: string | null = null;
   let drive = idleMove;
+  let speedScale = 0.50;
   const notes: MessageEvent[] = [];
   const receipts: { id: string; ok: boolean; message: string }[] = [];
 
@@ -66,6 +67,7 @@ export function createDemoTransport(panelElement: HTMLElement) {
       if (topic === driveTopic) {
         if (manualOwner !== null && request.owner === manualOwner) {
           drive = { forward: request.forward, left: request.left, turn: request.turn };
+          speedScale = [0.20, 0.35, 0.50].includes(request.speed_scale) ? request.speed_scale : 0.50;
         }
         return;
       }
@@ -107,6 +109,11 @@ export function createDemoTransport(panelElement: HTMLElement) {
     ];
   }
 
+  function demoSetpoint(ms: number): number[] {
+    return Array.from({ length: 4 }, (_, wheel) =>
+      Math.round((Math.sin(ms / 1250 + wheel * 0.46) * 78 + 108) / 22) * 22);
+  }
+
   function emit(seed = false): void {
     const now = Date.now();
     const liveStatus = jsonSample(statusTopic, {
@@ -115,6 +122,7 @@ export function createDemoTransport(panelElement: HTMLElement) {
       maps: ["arena"],
       manual: manualOwner !== null,
       manual_owner: manualOwner,
+      manual_speed_supported: true,
       logger,
       logger_attached: logger,
       serial: true,
@@ -125,9 +133,7 @@ export function createDemoTransport(panelElement: HTMLElement) {
     if (seed) {
       for (let index = 40; index > 0; --index) {
         const ms = now - index * 230;
-        const setpoint = Array.from({ length: 4 }, (_, wheel) =>
-          Math.round((Math.sin(ms / 1250 + wheel * 0.46) * 78 + 108) / 22) * 22);
-        frame.push(...readings(ms, setpoint));
+        frame.push(...readings(ms, demoSetpoint(ms)));
       }
     }
     if (logger) {
@@ -135,8 +141,8 @@ export function createDemoTransport(panelElement: HTMLElement) {
       const setpoint = [
         forward - left - turn, forward + left + turn,
         forward + left - turn, forward - left + turn,
-      ].map((axis) => axis * 90);
-      frame.push(...readings(now, setpoint));
+      ].map((axis) => axis * 90 * (speedScale / 0.50));
+      frame.push(...readings(now, manualOwner ? setpoint : demoSetpoint(now)));
     }
     demoContext.onRender?.({ topics, currentFrame: frame }, () => {});
   }
@@ -145,7 +151,7 @@ export function createDemoTransport(panelElement: HTMLElement) {
     const now = Date.now();
     log("Replay", "Simulated scan sequence loaded", now - 9800);
     log("Map", "Scan observations feed the 2D occupancy grid and 3D voxels", now - 8100);
-    log("RTT", "Sample wheel feedback and chassis power available", now - 5400);
+    log("RTT", "I: Sample wheel feedback and chassis power available", now - 5400);
     log("WASD", "Waiting for simulated manual control", now - 2300);
     emit(true);
     return window.setInterval(emit, 240);

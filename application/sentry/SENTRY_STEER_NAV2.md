@@ -226,9 +226,26 @@ to a DISABLE frame. On 2026-12-06 the hand-pushed hard stops read
 -0.939 rad (upper, `SENTRY_PITCH_DM_UPPER_STOP_RAD`) and -0.221 rad (lower,
 `SENTRY_PITCH_DM_LOWER_STOP_RAD`): upward is decreasing position, and the
 span is 0.718 rad (41.1 deg). Software limits must sit a margin inside both.
+
+Pitch control (`sentry_pitch_dm.c`, `SENTRY_PITCH_DM_ENABLED`): the head frame's
+pitch rate (`frame[8..9]`, mrad/s, positive = up, clamped to 0.6 rad/s) moves a
+target position that is clamped 0.05 rad inside each hard stop (soft limits
+-0.889 and -0.271 rad). A position loop (Kp 8 /s, at most 1 rad/s) drives the
+DaMiao speed mode toward it, and a speed that would push further out past a
+soft limit is zeroed. The first fresh, enabled head command arms the motor at
+zero speed. Motion starts only after its feedback shows a position between the
+hard stops (with a 0.10 rad tolerance). Otherwise, or if feedback is lost, the
+motor is stopped and a fault latches until the head command is released and
+sent again. When head commands stop, the pitch keeps holding its last target
+(it rests on the lower stop when disabled). `sentry_pitch_status` exposes
+state, fault, position, target and limit flags over J-Link.
+`scripts/diagnostics/check_pitch_control.py` tests this logic on the host.
+The Foxglove console (0.1.19+) sends pitch from I/K through
+`sentry_operator` (`pitch` in the drive message), `wasd_web_teleop` (keys
+`i`/`k`, 0.20 rad/s) and the USB bridge's `/sentry/gimbal_manual.y`.
 The motor had been spun about 3.4 turns just before, and a DaMiao's multi-turn
 count can reset at power-up, so re-read both stops after a power cycle
-before driving the pitch.
+(the arming check refuses a position outside them).
 
 ## Safety behavior
 

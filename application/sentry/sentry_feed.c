@@ -287,6 +287,23 @@ void SentryFeedInit(SentryFeedRxIdTakenFn rx_id_taken)
     FlushStatus();
 }
 
+uint8_t SentryFeedUsesRxId(const FDCAN_HandleTypeDef *bus, uint32_t rx_id)
+{
+#if SENTRY_FEED_ENABLED
+    for (uint8_t i = 0u; i < SENTRY_FEED_MOTOR_COUNT; ++i)
+    {
+        const DJIMotorInstance *m = feed_motors[i];
+        if (m != NULL && m->motor_can_instance != NULL && m->motor_can_instance->can_handle == bus &&
+            m->motor_can_instance->rx_id == rx_id)
+            return 1u;
+    }
+#else
+    (void)bus;
+    (void)rx_id;
+#endif
+    return 0u;
+}
+
 #if SENTRY_FEED_ENABLED
 static uint8_t CommandFresh(uint32_t now_ms)
 {

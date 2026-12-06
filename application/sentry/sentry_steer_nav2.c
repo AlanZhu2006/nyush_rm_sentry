@@ -1,6 +1,7 @@
 #include "sentry_steer_nav2.h"
 #include "sentry_vision.h"
 #include "sentry_feed.h"
+#include "sentry_pitch_dm.h"
 
 #include "FreeRTOS.h"
 #include "bsp_can.h"
@@ -872,6 +873,11 @@ static uint8_t Nav2DjiRxIdTaken(const FDCAN_HandleTypeDef *bus, uint32_t rx_id)
     return DjiRxIdTakenBy(head_yaw_motor, bus, rx_id);
 }
 
+static uint8_t Nav2AnyDjiRxIdTaken(const FDCAN_HandleTypeDef *bus, uint32_t rx_id)
+{
+    return Nav2DjiRxIdTaken(bus, rx_id) || SentryFeedUsesRxId(bus, rx_id);
+}
+
 static uint8_t LowerYawSpeedIdConflicts(const FDCAN_HandleTypeDef *lower_bus, uint32_t lower_id,
                                         const FDCAN_HandleTypeDef *head_bus, uint32_t head_feedback_id)
 {
@@ -911,6 +917,7 @@ static void UpdateManualHead(uint32_t now_ms)
                    &head_pitch_origin_valid, &head_pitch_active, rx_head_pitch_mrad_s,
                    SENTRY_HEAD_PITCH_TRAVEL_DEG, dt_s, enabled);
 #endif
+    SentryPitchUpdate(now_ms, dt_s, enabled, rx_head_pitch_mrad_s);
     if (lower_yaw_motor == NULL)
         return;
 
@@ -1686,6 +1693,7 @@ void SentrySteerNav2Init(void)
 #endif
 
     SentryFeedInit(Nav2DjiRxIdTaken);
+    SentryPitchInit(Nav2AnyDjiRxIdTaken);
 
     usb_rx_buffer = USBInit(usb_config);
     LEDSetStatus(LED_STATUS_RED_ON);
