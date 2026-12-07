@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.20
+
+- Keyboard control works anywhere in the panel once it has focus (click the
+  panel), not only on the Keyboard control button. Text fields keep their keys.
+- Space is no longer required: holding a key is the dead-man. Releasing it,
+  leaving the panel or losing window focus stops.
+- Hold J/L to turn the head (small yaw) while the chassis keys are released.
+  The Camera pan buttons now appear: the operator reports
+  `camera_pan_supported` and relays `camera_pan` to the teleop J/L keys.
+
 ## 0.1.19
 
 - Add head pitch control in the manual dock: hold I/K (with Space) or the pitch

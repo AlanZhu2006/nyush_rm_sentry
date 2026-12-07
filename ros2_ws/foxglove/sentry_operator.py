@@ -608,8 +608,9 @@ class Operator(Node):
             return
         axes = [data.get(key) for key in ('forward', 'left', 'turn')]
         pitch = data.get('pitch', 0)  # +1 = head up; the MCU enforces the pitch limits
+        pan = data.get('camera_pan', 0)  # head yaw: -1 = left (j), +1 = right (l)
         if type(seq) is not int or not all(type(axis) in (int, float) and axis in (-1, 0, 1)
-                                           for axis in (*axes, pitch)):
+                                           for axis in (*axes, pitch, pan)):
             return
         now = time.monotonic()
         with self.lock:
@@ -620,10 +621,14 @@ class Operator(Node):
             self.owner_seen = now
             if not self.fresh('/wheel/odom') or self.phase_override in {'saving', 'stopping'}:
                 axes = [0, 0, 0]
-                pitch = 0
+                pitch = pan = 0
             keys = [pair[axis < 0] for pair, axis in zip(('ws', 'ad', 'qe', 'ik'), (*axes, pitch)) if axis]
+            armed = bool(keys)
+            if pan:
+                keys.append('j' if pan < 0 else 'l')  # teleop drops it at the yaw limit
             self.pending_drive = (now, self.was_token, {
-                'client': self.owner, 'sequence': seq, 'armed': bool(keys), 'keys': keys, 'speed_scale': speed,
+                'client': self.owner, 'sequence': seq, 'armed': armed, 'keys': keys, 'speed_scale': speed,
+                'head_yaw_armed': bool(pan),
             })
 
     def relay_drive(self):
@@ -785,6 +790,7 @@ class Operator(Node):
                           sensors_phase=self.sensors_phase(sensors_running),
                           sensors_discovering=self.sensors_discovering(sensors_running),
                           manual_speed_supported=True, head_pitch_supported=True,
+                          camera_pan_supported=True,
                           motion_stop_supported=True, motion_stop_active=self.motion_stop_active,
                           motion_stop_published=self.motion_stop_published,
                           goal=self.goal, goal_target=goal_target, goal_stage_token=self.staged_goal_token(),

@@ -47,7 +47,7 @@ Host sentry-nuc
 If the extension archive is staged in the NUC user's data directory, copy it to the operator computer.
 
 ```bash
-scp sentry-nuc:.local/share/sentry-foxglove/nyushrobotics.sentry-operator-0.1.19.foxe .
+scp sentry-nuc:.local/share/sentry-foxglove/nyushrobotics.sentry-operator-0.1.20.foxe .
 ```
 
 Open the SSH tunnel on the operator computer and keep it running while connected.

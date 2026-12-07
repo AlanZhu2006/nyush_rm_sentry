@@ -68,7 +68,7 @@ type Action =
   | "manual_stop"
   | "logger_start"
   | "logger_stop";
-type MoveKey = "KeyW" | "KeyA" | "KeyS" | "KeyD" | "KeyQ" | "KeyE" | "KeyI" | "KeyK";
+type MoveKey = "KeyW" | "KeyA" | "KeyS" | "KeyD" | "KeyQ" | "KeyE" | "KeyI" | "KeyK" | "KeyJ" | "KeyL";
 type Receipt = { id: string; ok: boolean; message: string };
 type Status = {
   mode: "idle" | "map" | "nav";
@@ -107,7 +107,7 @@ const zeroDrive: Drive = { forward: 0, left: 0, turn: 0, pitch: 0 };
 const driveSpeedScales = [0.20, 0.35, 0.50] as const;
 type DriveSpeedScale = (typeof driveSpeedScales)[number];
 const defaultDriveSpeedScale: DriveSpeedScale = 0.50;
-const moveKeys = new Set<string>(["KeyW", "KeyA", "KeyS", "KeyD", "KeyQ", "KeyE", "KeyI", "KeyK"]);
+const moveKeys = new Set<string>(["KeyW", "KeyA", "KeyS", "KeyD", "KeyQ", "KeyE", "KeyI", "KeyK", "KeyJ", "KeyL"]);
 const actionLabels: Record<Action, string> = {
   map_start: "Start mapping",
   map_save: "Save map",
@@ -393,7 +393,7 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
             <button data-key="KeyK" type="button" aria-label="Tilt the head down">K · Pitch ↓</button>
           </div>
           <button data-ref="keyboard" type="button" aria-describedby="key-hint-${owner}">Keyboard control</button>
-          <p class="section-note" id="key-hint-${owner}">Focus Keyboard control, then hold Space with WASD or Q/E. Hold I/K to tilt the head; the MCU stops it inside the pitch limits and holds it on release.</p>
+          <p class="section-note" id="key-hint-${owner}">Click the panel, then hold WASD to move and Q/E to turn. Hold J/L to turn the head (small yaw) and I/K to tilt it; the MCU keeps both inside their limits. Releasing a key stops.</p>
           <dl class="dock-feedback" aria-label="Actual wheel speeds">
             <div><dt>LF</dt><dd data-rtt="wheel-0">—</dd></div>
             <div><dt>RF</dt><dd data-rtt="wheel-1">—</dd></div>
@@ -683,7 +683,7 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
   }
 
   function held(key: MoveKey): boolean {
-    return (space && keys.has(key)) || Array.from(pointers.values()).includes(key);
+    return keys.has(key) || Array.from(pointers.values()).includes(key);
   }
 
   function cameraModeReady(): boolean {
@@ -711,7 +711,7 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
       return;
     }
     if (!driveAllowed()) {
-      if (moving || space || pointers.size > 0) {
+      if (moving || space || keys.size > 0 || pointers.size > 0) {
         release();
       }
       if (keepaliveAllowed() && performance.now() - lastDriveAt >= keepaliveMs) {
@@ -723,6 +723,14 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
     const left = Number(held("KeyA")) - Number(held("KeyD"));
     const turn = Number(held("KeyQ")) - Number(held("KeyE"));
     const pitch = status?.headPitchSupported === true ? Number(held("KeyI")) - Number(held("KeyK")) : 0;
+    const pan = (Number(held("KeyL")) - Number(held("KeyJ"))) as CameraDirection;
+    if (pan !== 0 && forward === 0 && left === 0 && turn === 0) {
+      // Head yaw (J/L) only while the chassis keys are released, as with the pan buttons.
+      if (sendDrive({ ...zeroDrive, pitch }, cameraAllowed(pan) ? pan : 0)) {
+        moving = true;
+      }
+      return;
+    }
     if (forward === 0 && left === 0 && turn === 0 && pitch === 0) {
       if (moving || performance.now() - lastDriveAt >= keepaliveMs) {
         sendDrive(zeroDrive);
@@ -1380,8 +1388,14 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
     button.addEventListener("lostpointercapture", endPointer);
   }
 
-  keyboard.addEventListener("keydown", (event) => {
-    if ((!moveKeys.has(event.code) && event.code !== "Space") ||
+  // Keys work anywhere in the panel once it has focus (click it), not only on the
+  // Keyboard control button. Text fields keep their keys.
+  root.tabIndex = -1;
+  const typing = (target: EventTarget | null): boolean =>
+    target instanceof HTMLElement &&
+    (target.isContentEditable || ["INPUT", "SELECT", "TEXTAREA"].includes(target.tagName));
+  root.addEventListener("keydown", (event) => {
+    if ((!moveKeys.has(event.code) && event.code !== "Space") || typing(event.target) ||
       event.altKey || event.ctrlKey || event.metaKey) {
       return;
     }
@@ -1397,8 +1411,8 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
     }
     tick();
   });
-  keyboard.addEventListener("keyup", (event) => {
-    if (!moveKeys.has(event.code) && event.code !== "Space") {
+  root.addEventListener("keyup", (event) => {
+    if ((!moveKeys.has(event.code) && event.code !== "Space") || typing(event.target)) {
       return;
     }
     event.preventDefault();
@@ -1410,7 +1424,9 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
     }
     tick();
   });
-  keyboard.addEventListener("blur", release);
+  root.addEventListener("focusout", (event) => {
+    if (!(event.relatedTarget instanceof Node && root.contains(event.relatedTarget))) release();
+  });
   window.addEventListener("blur", release);
   const onVisibility = () => {
     if (!visible()) {

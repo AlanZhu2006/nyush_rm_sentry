@@ -1117,9 +1117,24 @@ static void CalculateSwerveTargets(float vx_mm_s, float vy_mm_s, float wz_mrad_s
 
     for (uint8_t i = 0u; i < SENTRY_STEER_NAV2_MOTOR_COUNT; ++i)
     {
-        const float module_vx = vx_mm_s - wz_rad_s * module_y_mm[i];
+        float module_vx = vx_mm_s - wz_rad_s * module_y_mm[i];
         const float module_vy_left = vy_mm_s + wz_rad_s * module_x_mm[i];
-        const float module_vy_right = -module_vy_left;
+        float module_vy_right = -module_vy_left;
+
+        /* Recaptured zeros are ~90 deg from the previous set, so the same
+         * ICR diamond is scheme 2 in the chassis. Rotate yaw-only velocity
+         * +90 deg to restore the previous scheme-1 spin (wheels tangent, the
+         * wheel lines form a square). W/A/S/D keep the new mechanical forward.
+         * From the original NUC tree (92423df); the 2026-11-21 merge dropped
+         * it, which turned Q/E into a "+" of radial wheels. Translation plus
+         * rotation still uses the unrotated math. */
+        if (translation_speed < CHASSIS_STEER_NAV2_STOP_TRANSLATION_MM_S)
+        {
+            const float vx_rot = -module_vy_right;
+            const float vy_rot = module_vx;
+            module_vx = vx_rot;
+            module_vy_right = vy_rot;
+        }
 
         wheel_speed_mm_s[i] = sqrtf(module_vx * module_vx +
                                     module_vy_right * module_vy_right);
