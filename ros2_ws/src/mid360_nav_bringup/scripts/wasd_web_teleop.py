@@ -437,7 +437,8 @@ class BrowserTeleop(Node):
             message = Twist()
             if spin_in_place:
                 if not self._spin_requires_release:
-                    message.angular.z = spin_rate
+                    # Q turns counter-clockwise (+z), E clockwise; both cancel.
+                    message.angular.z = float(("q" in keys) - ("e" in keys)) * spin_rate
             else:
                 message.linear.x = vx_scale * self._linear_speed * scale
                 message.linear.y = vy_scale * self._linear_speed * scale
