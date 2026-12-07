@@ -64,7 +64,7 @@ class TransportTests(unittest.TestCase):
         modules['rclpy.node'].Node = object
         for name in ('Twist', 'Vector3'): setattr(modules['geometry_msgs.msg'], name, type(name, (), {}))
         modules['nav_msgs.msg'].Odometry = type('Odometry', (), {})
-        for name in ('Bool', 'Float64MultiArray'): setattr(modules['std_msgs.msg'], name, type(name, (), {}))
+        for name in ('Bool', 'Float64MultiArray', 'String'): setattr(modules['std_msgs.msg'], name, type(name, (), {}))
         modules['serial'].SerialException = type('SerialException', (Exception,), {})
         original = {name: sys.modules.get(name) for name in modules}
         sys.modules.update(modules)

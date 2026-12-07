@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Bridge ROS 2 body velocity commands and the sentry swerve controller over USB CDC."""
 
+import json
 import math
 from pathlib import Path
 import sys
@@ -15,7 +16,7 @@ import serial
 from serial.tools import list_ports
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from sentry_vision_transport import SharedVisionTransport, RELEASE
-from std_msgs.msg import Bool, Float64MultiArray
+from std_msgs.msg import Bool, Float64MultiArray, String
 
 
 MAGIC = b"\xa5\x5a"
@@ -24,6 +25,13 @@ COMMAND_TYPE = 0x01
 GIMBAL_COMMAND_TYPE = 0x02
 TELEMETRY_TYPE = 0x81
 HEAD_TELEMETRY_TYPE = 0x82
+HEALTH_TELEMETRY_TYPE = 0x83
+# See HEALTH_TELEMETRY_TYPE in application/sentry/sentry_steer_nav2.c.
+HEALTH_BODY = struct.Struct("<2sBBHBBBBBhhhhBBBB4x")
+CHASSIS_STATES = ("motor_offline", "no_command", "stabilizing", "holding", "moving")
+PITCH_STATES = ("off", "idle", "arming", "active", "fault")
+PITCH_FAULTS = ("none", "no_feedback", "out_of_range", "feedback_lost", "can_id_conflict", "register")
+WHEELS = ("LF", "RF", "LB", "RB")
 COMMAND_ENABLE = 0x01
 STATUS_HEAD_YAW_ONLINE = 0x04
 STATUS_HEAD_YAW_FEEDBACK_SUPPORTED = 0x40
@@ -170,6 +178,13 @@ class SentryNav2Bridge(Node):
         self.create_timer(1.0 / command_rate_hz, self._send_command)
         self.create_timer(0.01, self._read_telemetry)
         self.create_timer(0.5, self._check_telemetry)
+        # Robot health for the operator console (JSON): MCU 0x83 frame plus link state.
+        self._health_publisher = self.create_publisher(String, "/sentry/health", 10)
+        self._health: dict | None = None
+        self._health_monotonic: float | None = None
+        self._usb_disconnects = 0
+        self._usb_last_disconnect = ""
+        self.create_timer(0.2, self._publish_health)
         self.get_logger().info(
             f"USB bridge ready: {command_topic} -> controller, telemetry -> {odom_topic}"
         )
@@ -218,6 +233,8 @@ class SentryNav2Bridge(Node):
         return True
 
     def _disconnect_serial(self, reason: str) -> None:
+        self._usb_disconnects += 1
+        self._usb_last_disconnect = reason
         self._vision.close()
         self._vision.tx.clear()
         self._vision.output.clear()
@@ -356,6 +373,10 @@ class SentryNav2Bridge(Node):
         self._discarded_byte_count = self._vision.parser.discarded
         for kind, frame in frames:
             body = frame[:-CRC.size]
+            if body[3] == HEALTH_TELEMETRY_TYPE:
+                self._valid_frame_count += 1
+                self._handle_health(body)
+                continue
             if body[3] == HEAD_TELEMETRY_TYPE:
                 fields = HEAD_TELEMETRY_BODY.unpack(body)
                 # Do not refresh online or limit feedback from malformed data.
@@ -396,6 +417,49 @@ class SentryNav2Bridge(Node):
                     f"lower_yaw_enabled={online(0x10)} spin_request={online(0x20)}"
                 )
             self._handle_telemetry(mcu_time_ms, steer_ecd, drive_rpm)
+
+    def _handle_health(self, body: bytes) -> None:
+        # f: magic, version, type, seq, [6] online, [7] chassis, [8] feed, [9] pitch
+        # state/fault, [10] pitch flags, [11..18] four int16 mrad, [19..21] TEC, [22] bus flags.
+        (_, _, _, _, online, chassis, feed, pitch_sf, pitch_flags,
+         position, target, soft_upper, soft_lower, tec1, tec2, tec3, bus_flags) = HEALTH_BODY.unpack(body)
+        steer, drive = online & 0x0F, online >> 4
+        pick = lambda names, i: names[i] if i < len(names) else f"unknown_{i}"
+        mrad = lambda value: round(value * 0.001, 3)
+        self._health = {
+            "steer_online": {w: bool(steer >> i & 1) for i, w in enumerate(WHEELS)},
+            "drive_online": {w: bool(drive >> i & 1) for i, w in enumerate(WHEELS)},
+            "chassis_state": pick(CHASSIS_STATES, chassis),
+            # None = not built into this firmware.
+            "feed": {name: (bool(feed >> i & 1) if feed >> (4 + i) & 1 else None)
+                     for i, name in enumerate(("indexer", "roller_left", "roller_right"))},
+            "pitch": {
+                "state": pick(PITCH_STATES, pitch_sf & 0x0F),
+                "fault": pick(PITCH_FAULTS, pitch_sf >> 4),
+                "upper_limit": bool(pitch_flags & 1), "lower_limit": bool(pitch_flags & 2),
+                "online": bool(pitch_flags & 4),
+                # DaMiao frame: upward is decreasing.
+                "position_rad": mrad(position), "target_rad": mrad(target),
+                "soft_upper_rad": mrad(soft_upper), "soft_lower_rad": mrad(soft_lower),
+            },
+            "can": [{"bus": i + 1, "tec": tec, "bus_off": bool(bus_flags >> i & 1),
+                     "error_passive": bool(bus_flags >> (3 + i) & 1)}
+                    for i, tec in enumerate((tec1, tec2, tec3))],
+        }
+        self._health_monotonic = time.monotonic()
+
+    def _publish_health(self) -> None:
+        now = time.monotonic()
+        fresh = self._health_monotonic is not None and now - self._health_monotonic <= 0.5
+        message = {
+            "usb": {"connected": self._serial is not None, "port": self._serial_port,
+                    "telemetry_fresh": self._last_telemetry_monotonic is not None
+                    and now - self._last_telemetry_monotonic <= 0.5,
+                    "disconnects": self._usb_disconnects,
+                    "last_disconnect": self._usb_last_disconnect},
+            "mcu": self._health if fresh else None,
+        }
+        self._health_publisher.publish(String(data=json.dumps(message, separators=(",", ":"))))
 
     def _handle_head_telemetry(self, fields: tuple) -> None:
         flags = int(fields[10])

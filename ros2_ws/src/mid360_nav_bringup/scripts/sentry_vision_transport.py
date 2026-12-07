@@ -102,8 +102,8 @@ class MixedParser:
                 elif header == b'\xa5\x5a' and not self.commands:
                     if len(self.buffer) < 4: break
                     packet_type = self.buffer[3]
-                    if self.buffer[2] == 1 and packet_type in (0x81, 0x82):
-                        size, kind = 29, ('nav' if packet_type == 0x81 else 'head')
+                    if self.buffer[2] == 1 and packet_type in (0x81, 0x82, 0x83):
+                        size, kind = 29, {0x81: 'nav', 0x82: 'head', 0x83: 'health'}[packet_type]
                 if not size:
                     self._consume(1); self.discarded += 1; continue
                 if len(self.buffer) < size: break

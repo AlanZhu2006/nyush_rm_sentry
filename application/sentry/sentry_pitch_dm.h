@@ -70,5 +70,7 @@ uint8_t SentryPitchOnline(void);
 uint8_t SentryPitchActive(void);
 uint8_t SentryPitchAtUpperLimit(void);
 uint8_t SentryPitchAtLowerLimit(void);
+/* Copy of the published status (for USB health telemetry). */
+void SentryPitchGetStatus(SentryPitchStatus_s *out);
 
 #endif

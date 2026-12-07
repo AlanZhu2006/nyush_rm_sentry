@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.21
+
+- Failed goals explain themselves. The goal box turns red, and a plain-language
+  reason from the operator's `goal_reason` appears under Execute/Cancel, e.g.
+  no path on the map, or the robot is stuck. When a motor is offline, that
+  reason is added too. A note under the buttons says why Execute is unavailable.
+- Hardware health chips in the header: Chassis, Pitch, Feed and CAN, built from
+  `/sentry/health` (MCU frame 0x83 via the bridge). A red chip names the
+  problem. Clicking any chip opens a diagnostics drawer with each chassis
+  motor, the pitch state and fault, the feed motors, the CAN error counters and
+  the USB reconnect count and cause.
+- The Goal section now sits above the Map section, so Execute stays visible
+  when the WASD dock is open.
+- WASD dock: a pitch travel bar (position and target between the stops), a
+  one-line key legend, and the summary reads "Chassis disabled" when a motor
+  is offline.
+
 ## 0.1.20
 
 - Keyboard control works anywhere in the panel once it has focus (click the

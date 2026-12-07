@@ -503,3 +503,17 @@ void SentryFeedInit(SentryFeedRxIdTakenFn rx_id_taken) { (void)rx_id_taken; }
 void SentryFeedTask(uint32_t now_ms) { (void)now_ms; }
 
 #endif
+
+uint8_t SentryFeedOnlineBitmap(void)
+{
+    uint8_t bitmap = 0u;
+    for (uint8_t i = 0u; i < SENTRY_FEED_MOTOR_COUNT; ++i)
+    {
+        if (feed_motors[i] == NULL)
+            continue;
+        bitmap |= (uint8_t)(1u << (4u + i));
+        if (MotorOnline(feed_motors[i]))
+            bitmap |= (uint8_t)(1u << i);
+    }
+    return bitmap;
+}

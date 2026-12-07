@@ -103,5 +103,7 @@ void SentryFeedInit(SentryFeedRxIdTakenFn rx_id_taken);
 void SentryFeedTask(uint32_t now_ms);
 /* 1 if a registered feed motor sends feedback on rx_id on this bus. */
 uint8_t SentryFeedUsesRxId(const FDCAN_HandleTypeDef *bus, uint32_t rx_id);
+/* Bits 0..2: indexer, left roller, right roller online. Bits 4..6: registered. */
+uint8_t SentryFeedOnlineBitmap(void);
 
 #endif // SENTRY_FEED_H

@@ -24,6 +24,7 @@ from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
 from nav2_msgs.action import NavigateToPose
 from nav_msgs.msg import Odometry
+from rcl_interfaces.msg import Log
 import rclpy
 from rclpy.action import ActionClient
 from rclpy.node import Node
@@ -34,6 +35,33 @@ from std_msgs.msg import Bool, Float64, Float64MultiArray, String
 
 from logger_feed import LoggerFeed
 from map_artifacts import MAP_NAME, MAP_SUFFIXES, map_files_exist, publish_map
+
+# Nav2 Humble results carry no error code. These nodes' warnings during a goal
+# explain an abort; the first matching rule gives the operator a plain reason.
+NAV_REASON_NODES = {'planner_server', 'controller_server', 'bt_navigator', 'behavior_server',
+                    'smoother_server', 'collision_monitor', 'global_costmap.global_costmap',
+                    'local_costmap.local_costmap'}
+NAV_REASONS = (
+    (re.compile(r'start.*(lethal|occupied|obstacle)|robot.*(lethal|in collision)', re.I),
+     'The robot is inside an obstacle on the costmap. Drive it into open space, then retry.'),
+    (re.compile(r'goal.*(lethal|occupied|obstacle)', re.I),
+     'The goal is inside an obstacle. Pick a goal in open space.'),
+    (re.compile(r'no valid path|failed to create plan|failed to generate a valid path', re.I),
+     'No path to the goal. The map has no gap wide enough for the robot between it and the goal '
+     '(check the map for false obstacles), or the goal is outside the mapped area.'),
+    (re.compile(r'failed to make progress|progress checker', re.I),
+     'The robot stopped making progress: it is stuck or blocked.'),
+    (re.compile(r'collision', re.I), 'Stopped for a collision risk ahead.'),
+    (re.compile(r'transform|extrapolation|lookup', re.I),
+     'Localization or TF was unavailable during the goal.'),
+)
+
+
+def nav_failure_reason(warnings):
+    for pattern, reason in NAV_REASONS:
+        if any(pattern.search(text) for _, text in warnings):
+            return reason
+    return f'Nav2: {warnings[-1][1]}' if warnings else 'Nav2 aborted the goal without a reason.'
 from processes import ProcessManager
 
 
@@ -103,6 +131,10 @@ class Operator(Node):
         self.goal_handle = None
         self.goal_epoch = 0
         self.goal = 'idle'
+        self.goal_reason = None
+        self.nav_warnings = deque(maxlen=40)
+        self.health = None
+        self.health_at = 0.0
         self.goal_client = ActionClient(self, NavigateToPose, '/navigate_to_pose')
 
         self.status_pub = self.create_publisher(String, f'{PREFIX}/status', 1)
@@ -118,6 +150,8 @@ class Operator(Node):
         self.create_subscription(String, f'{PREFIX}/drive', self.drive, 1)
         self.create_subscription(PoseStamped, f'{PREFIX}/goal', self.stage_goal, 1)
         self.create_subscription(PoseWithCovarianceStamped, f'{PREFIX}/initialpose', self.seed_pose, 1)
+        self.create_subscription(String, '/sentry/health', self.observe_health, 5)
+        self.create_subscription(Log, '/rosout', self.observe_rosout, 100)
         for topic, kind in (('/odom', Odometry), ('/wheel/odom', Odometry), ('/scan', LaserScan),
                             (FUSED_LIDAR, PointCloud2)):
             self.create_subscription(
@@ -710,6 +744,8 @@ class Operator(Node):
         pose.header.stamp = self.get_clock().now().to_msg()
         self.goal_pending, self.cancel_on_accept = True, False
         self.goal = 'sending'
+        self.goal_reason = None
+        self.nav_warnings.clear()
         future = self.goal_client.send_goal_async(NavigateToPose.Goal(pose=pose))
         epoch = self.goal_epoch
         future.add_done_callback(lambda result: self.goal_response(result, epoch))
@@ -746,6 +782,27 @@ class Operator(Node):
                 status = GoalStatus.STATUS_UNKNOWN
             self.goal = {GoalStatus.STATUS_SUCCEEDED: 'succeeded',
                          GoalStatus.STATUS_CANCELED: 'canceled'}.get(status, 'aborted')
+            if self.goal == 'aborted':
+                self.goal_reason = nav_failure_reason(list(self.nav_warnings))
+                self.message = f'Goal failed: {self.goal_reason}'
+                self.add_log('navigation', self.message)
+
+    def observe_health(self, msg):
+        try:
+            health = json.loads(msg.data)
+        except ValueError:
+            return
+        with self.lock:
+            self.health, self.health_at = health, time.monotonic()
+
+    def observe_rosout(self, msg):
+        # Log.level is a ROS `byte`: rclpy may hand it (and Log.WARN) over as bytes.
+        level = lambda value: value[0] if isinstance(value, (bytes, bytearray)) else int(value)
+        if level(msg.level) < level(Log.WARN) or msg.name not in NAV_REASON_NODES:
+            return
+        with self.lock:
+            if self.goal_pending or self.goal_handle:
+                self.nav_warnings.append((msg.name, msg.msg))
 
     def cancel_goal(self):
         self.goal_candidate = None
@@ -794,6 +851,8 @@ class Operator(Node):
                           motion_stop_supported=True, motion_stop_active=self.motion_stop_active,
                           motion_stop_published=self.motion_stop_published,
                           goal=self.goal, goal_target=goal_target, goal_stage_token=self.staged_goal_token(),
+                          goal_reason=self.goal_reason,
+                          health=self.health if time.monotonic() - self.health_at <= 1.0 else None,
                           message=self.message,
                           receipts=list(self.receipts.values()))
             self.status_pub.publish(String(data=json.dumps(status, ensure_ascii=False)))

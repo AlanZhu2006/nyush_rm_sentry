@@ -353,6 +353,68 @@ export const panelStyle = `
   }
   .nyush-operator .receipt[data-error="true"] { border-color: #cb8996; color: var(--red); background: var(--red-soft); }
 
+  /* Hardware health chips (header) and the diagnostics drawer they open. */
+  .nyush-operator .health-chips { display: contents; }
+  .nyush-operator button.health-chip { min-height: 27px; padding: 3px 9px; border-radius: 999px; font-weight: 400; }
+  .nyush-operator button.health-chip strong { font-weight: 650; }
+  .nyush-operator button.health-chip[data-level="ready"]:not(:disabled):hover { background: #d8efe6; }
+  .nyush-operator button.health-chip[data-level="warning"]:not(:disabled):hover { background: #fbe8c4; }
+  .nyush-operator button.health-chip[data-level="offline"] { font-weight: 650; }
+  .nyush-operator button.health-chip[data-level="offline"]:not(:disabled):hover { background: #f7dfe4; }
+  .nyush-operator .diagnostics {
+    display: grid;
+    gap: 10px;
+    padding: 12px 14px;
+    border: 1px solid var(--stroke);
+    border-radius: 10px;
+    background: var(--surface);
+  }
+  .nyush-operator .diag-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .nyush-operator .diag-problem { padding: 6px 9px; border-radius: 6px; font-size: 13px; background: var(--teal-soft); color: var(--teal-hover); }
+  .nyush-operator .diag-problem[data-level="warning"] { background: var(--amber-soft); color: var(--amber); }
+  .nyush-operator .diag-problem[data-level="offline"] { background: var(--red-soft); color: var(--red); font-weight: 650; }
+  .nyush-operator .diag-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px 16px; }
+  .nyush-operator .diag-grid section { display: grid; align-content: start; gap: 6px; min-width: 0; }
+  .nyush-operator .diag-grid table { border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+  .nyush-operator .diag-grid :is(th, td) { padding: 2px 6px 2px 0; text-align: left; }
+  .nyush-operator .diag-grid th { color: var(--muted); font-weight: 500; }
+  .nyush-operator .diag-grid td { color: var(--teal); font-weight: 650; }
+  .nyush-operator .diag-grid dl { display: grid; gap: 3px; font-size: 12px; }
+  .nyush-operator .diag-grid dl div { display: flex; justify-content: space-between; gap: 8px; }
+  .nyush-operator .diag-grid dt { color: var(--muted); }
+  .nyush-operator .diag-grid dd { font-weight: 650; text-align: right; overflow-wrap: anywhere; }
+  .nyush-operator .diag-grid [data-bad] { color: var(--red); }
+
+  /* Goal outcome: failure reason and why Execute is unavailable. */
+  .nyush-operator .goal-coordinate[data-level="active"] { color: var(--focus); border-color: #bcd5ea; background: #eef5fb; }
+  .nyush-operator .goal-coordinate[data-level="failed"] { color: var(--red); border-color: #e6c3cb; background: var(--red-soft); }
+  .nyush-operator .goal-reason {
+    padding: 7px 9px;
+    border-inline-start: 3px solid #cb8996;
+    border-radius: 5px;
+    background: var(--red-soft);
+    color: var(--red);
+    font-size: 12.5px;
+    line-height: 1.45;
+  }
+  .nyush-operator .goal-blocker[data-level="offline"] { color: var(--red); font-weight: 650; }
+
+  /* Head pitch travel: fill = position between the stops, tick = target. */
+  .nyush-operator .pitch-host { width: 100%; }
+  .nyush-operator .pitch-gauge { display: grid; gap: 4px; }
+  .nyush-operator .key-legend kbd {
+    display: inline-block; min-width: 1.6em; padding: 0 4px; margin: 0 1px;
+    border: 1px solid var(--stroke); border-bottom-width: 2px; border-radius: 4px;
+    background: var(--field); color: var(--ink); font: 600 11px/1.5 ui-monospace, monospace; text-align: center;
+  }
+  .nyush-operator .pitch-track { position: relative; height: 8px; border-radius: 999px; background: var(--field); border: 1px solid var(--stroke); overflow: hidden; }
+  .nyush-operator .pitch-fill { position: absolute; inset: 0 auto 0 0; background: var(--teal); border-radius: 999px; transition: width .1s linear; }
+  .nyush-operator .pitch-target { position: absolute; top: -1px; bottom: -1px; width: 2px; margin-left: -1px; background: var(--ink); z-index: 1; }
+  .nyush-operator .pitch-gauge[data-level="warning"] .pitch-fill { background: #c08a2e; }
+  .nyush-operator .pitch-gauge[data-level="offline"] .pitch-fill { background: #cb8996; }
+  .nyush-operator .pitch-text { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .nyush-operator .pitch-gauge[data-level="offline"] .pitch-text { color: var(--red); font-weight: 650; }
+
   @container (max-width: 720px) {
     .nyush-operator .system-state { grid-column: 1 / -1; grid-row: 2; justify-content: flex-start; }
     .nyush-operator .robot-stop-control { grid-column: 3; grid-row: 1; }

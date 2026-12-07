@@ -50,6 +50,21 @@ typedef enum
 #define HEAD_COMMAND_TYPE 0x02u
 #define NAV2_TELEMETRY_TYPE 0x81u
 #define HEAD_TELEMETRY_TYPE 0x82u
+/* 0x83 health frame, 29 bytes, CRC like 0x81:
+   [6]  steer online bitmap (bits 0..3 LF,RF,LR,RR) | drive online bitmap << 4
+   [7]  chassis state (NAV2_CHASSIS_*)
+   [8]  feed: bits 0..2 indexer/left/right roller online, bits 4..6 registered
+   [9]  pitch state | pitch fault << 4      [10] pitch flags: 1 upper, 2 lower, 4 online
+   [11..12] pitch position, [13..14] target, [15..16] soft upper, [17..18] soft lower:
+            int16 mrad, DaMiao frame (upward is decreasing)
+   [19..21] TEC of FDCAN1..3   [22] bus-off bits 0..2, error-passive bits 3..5
+   [23..26] reserved 0 */
+#define HEALTH_TELEMETRY_TYPE 0x83u
+#define NAV2_CHASSIS_MOTOR_OFFLINE 0u /* a steer or drive motor is offline: all disabled */
+#define NAV2_CHASSIS_NO_COMMAND 1u    /* no fresh enabled command from the NUC */
+#define NAV2_CHASSIS_STABILIZING 2u   /* all online, waiting for the stable period */
+#define NAV2_CHASSIS_HOLDING 3u       /* enabled, zero motion */
+#define NAV2_CHASSIS_MOVING 4u
 #define NAV2_COMMAND_FRAME_SIZE 15u
 #define NAV2_TELEMETRY_FRAME_SIZE 29u
 #define NAV2_COMMAND_ENABLE_FLAG 0x01u
@@ -187,6 +202,7 @@ static uint32_t last_slew_ms;
 static uint32_t drive_brake_start_ms;
 static uint32_t drive_brake_settle_start_ms;
 static uint8_t online_timer_started;
+static uint8_t chassis_state = NAV2_CHASSIS_NO_COMMAND;
 static uint8_t command_seen;
 static volatile uint8_t telemetry_tx_pending;
 static uint8_t drive_flip_bitmap;
@@ -1308,12 +1324,52 @@ static void RecordTelemetryRecovery(uint32_t now_ms, const char *reason)
                (unsigned long)telemetry_recovery_count);
 }
 
+static int16_t RadToMrad(float rad)
+{
+    return (int16_t)(isfinite(rad) ? lroundf(ClampFloat(rad * 1000.0f, -32767.0f, 32767.0f)) : 0);
+}
+
+static void EncodeHealthFrame(uint8_t *f)
+{
+    static FDCAN_HandleTypeDef *const buses[3] = {&hfdcan1, &hfdcan2, &hfdcan3};
+    SentryPitchStatus_s pitch;
+    memset(f, 0, NAV2_TELEMETRY_FRAME_SIZE);
+    SentryPitchGetStatus(&pitch);
+    f[0] = NAV2_PROTOCOL_MAGIC_0;
+    f[1] = NAV2_PROTOCOL_MAGIC_1;
+    f[2] = NAV2_PROTOCOL_VERSION;
+    f[3] = HEALTH_TELEMETRY_TYPE;
+    WriteU16Le(&f[4], telemetry_sequence);
+    f[6] = (uint8_t)((sentry_steer_nav2_state.steer_online_bitmap & 0x0fu) |
+                     ((sentry_steer_nav2_state.drive_online_bitmap & 0x0fu) << 4));
+    f[7] = chassis_state;
+    f[8] = SentryFeedOnlineBitmap();
+    f[9] = (uint8_t)((pitch.state & 0x0fu) | ((pitch.fault & 0x0fu) << 4));
+    f[10] = (uint8_t)((pitch.at_upper_limit ? 0x01u : 0u) | (pitch.at_lower_limit ? 0x02u : 0u) |
+                      (SentryPitchOnline() ? 0x04u : 0u));
+    WriteU16Le(&f[11], (uint16_t)RadToMrad(pitch.position_rad));
+    WriteU16Le(&f[13], (uint16_t)RadToMrad(pitch.target_rad));
+    WriteU16Le(&f[15], (uint16_t)RadToMrad(pitch.soft_upper_rad));
+    WriteU16Le(&f[17], (uint16_t)RadToMrad(pitch.soft_lower_rad));
+    for (uint8_t i = 0u; i < 3u; ++i)
+    {
+        const uint32_t ecr = buses[i]->Instance->ECR;
+        const uint32_t psr = buses[i]->Instance->PSR;
+        f[19u + i] = (uint8_t)(ecr & 0xffu);
+        if (psr & FDCAN_PSR_BO)
+            f[22] |= (uint8_t)(1u << i);
+        if (psr & FDCAN_PSR_EP)
+            f[22] |= (uint8_t)(1u << (3u + i));
+    }
+    WriteU16Le(&f[27], ProtocolCrc16(f, NAV2_TELEMETRY_FRAME_SIZE - 2u));
+}
+
 static void SendTelemetry(uint32_t now_ms, uint8_t command_fresh)
 {
     /* Two CRC-protected 29-byte frames fit in one USB FS packet. The original
        chassis frame stays compatible; type 0x82 adds both yaw limits and
        motion diagnostics without repurposing its already-full status byte. */
-    static uint8_t frame[2u * NAV2_TELEMETRY_FRAME_SIZE + SENTRY_VISION_TELEMETRY_SIZE + SENTRY_VISION_STATUS_SIZE];
+    static uint8_t frame[3u * NAV2_TELEMETRY_FRAME_SIZE + SENTRY_VISION_TELEMETRY_SIZE + SENTRY_VISION_STATUS_SIZE];
     uint8_t status = NAV2_STATUS_HEAD_YAW_FEEDBACK_SUPPORTED;
     uint8_t transmit_result;
 
@@ -1397,9 +1453,11 @@ static void SendTelemetry(uint32_t now_ms, uint8_t command_fresh)
     taskEXIT_CRITICAL();
     WriteU16Le(&head_frame[27], ProtocolCrc16(head_frame, NAV2_TELEMETRY_FRAME_SIZE - 2u));
 
-    SentryVisionEncodeTelemetry(&vision_state, &vision_feedback, &frame[2u * NAV2_TELEMETRY_FRAME_SIZE]);
+    EncodeHealthFrame(&frame[2u * NAV2_TELEMETRY_FRAME_SIZE]);
+
+    SentryVisionEncodeTelemetry(&vision_state, &vision_feedback, &frame[3u * NAV2_TELEMETRY_FRAME_SIZE]);
     SentryVisionEncodeStatus(&vision_state, &vision_feedback,
-                             &frame[2u * NAV2_TELEMETRY_FRAME_SIZE + SENTRY_VISION_TELEMETRY_SIZE]);
+                             &frame[3u * NAV2_TELEMETRY_FRAME_SIZE + SENTRY_VISION_TELEMETRY_SIZE]);
 
     /* Set the flag before submission so an immediate completion interrupt
        cannot race with the task and leave a false pending state behind. */
@@ -1753,6 +1811,7 @@ void SentrySteerNav2Task(void)
         DisableAllMotors();
         online_timer_started = 0u;
         sentry_steer_nav2_state.aligned_bitmap = 0u;
+        chassis_state = NAV2_CHASSIS_MOTOR_OFFLINE;
         LEDSetStatus(LED_STATUS_RED_ON);
         SendTelemetry(now_ms, command_fresh);
         LogNav2State(now_ms, command_fresh);
@@ -1769,6 +1828,8 @@ void SentrySteerNav2Task(void)
     if (!command_fresh || !rx_enable ||
         (now_ms - online_stable_start_ms) < CHASSIS_STEER_KEYBOARD_ONLINE_STABLE_MS)
     {
+        chassis_state = (!command_fresh || !rx_enable) ? NAV2_CHASSIS_NO_COMMAND
+                                                       : NAV2_CHASSIS_STABILIZING;
         DisableAllMotors();
         sentry_steer_nav2_state.aligned_bitmap = 0u;
         LEDSetStatus(LED_STATUS_BLUE_ON);
@@ -1780,6 +1841,7 @@ void SentrySteerNav2Task(void)
 
     if (!IsMotionCommand(vx_mm_s, vy_mm_s, wz_mrad_s))
     {
+        chassis_state = NAV2_CHASSIS_HOLDING;
         HoldZeroMotion(now_ms);
         LEDSetStatus(LED_STATUS_BLUE_ON);
         SendTelemetry(now_ms, command_fresh);
@@ -1788,6 +1850,7 @@ void SentrySteerNav2Task(void)
         return;
     }
 
+    chassis_state = NAV2_CHASSIS_MOVING;
     PrepareClosedLoop();
     CancelDriveBrake();
     SlewMotionCommand(now_ms, vx_mm_s, vy_mm_s, wz_mrad_s);

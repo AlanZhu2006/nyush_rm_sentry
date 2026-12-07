@@ -9,6 +9,7 @@ import { fusedTopic, primaryRawTopic, secondaryRawTopic } from "./liveCloud";
 import { detectLoggerSeverity, loggerWorkspaceMarkup, mountLoggerWorkspace } from "./loggerWorkspace";
 import { createHeadYawView, headYawHealthTopics } from "./headYaw";
 import { createCameraPanView } from "./cameraPan";
+import { createHealthView, createPitchGauge, parseHealth, type Health } from "./health";
 import { createTelemetryView, rttTopics } from "./telemetry";
 
 const topics = {
@@ -78,6 +79,9 @@ type Status = {
   goal: string | null;
   goalTarget: string | null;
   goalStageToken: string | null | undefined;
+  /* Plain-language reason the last goal failed (operator maps Nav2 warnings). */
+  goalReason: string | null;
+  health: Health | undefined;
   manual: boolean;
   manualOwner: string | null;
   manualSpeedSupported: boolean;
@@ -135,6 +139,10 @@ const sensorsPhaseLabels = {
 type SensorsPhase = keyof typeof sensorsPhaseLabels;
 
 const modeLabels = { idle: "Idle", map: "Mapping", nav: "Navigation" };
+const goalLabels: Record<string, string> = {
+  sending: "Sending goal…", active: "Driving to goal…", canceling: "Canceling goal…",
+  succeeded: "Arrived at goal", aborted: "Goal failed", canceled: "Goal canceled", rejected: "Goal rejected",
+};
 const phaseLabels: Record<string, string> = {
   starting: "Starting", ready: "Ready", saving: "Saving", stopping: "Stopping",
   fault: "Fault", idle: "Idle", external: "Externally managed",
@@ -224,6 +232,8 @@ function readStatus(message: Record<string, unknown>): Status | undefined {
     goal: asText(message.goal),
     goalTarget: asText(message.goal_target),
     goalStageToken: Object.hasOwn(message, "goal_stage_token") ? asText(message.goal_stage_token) : undefined,
+    goalReason: asText(message.goal_reason),
+    health: parseHealth(message.health),
     manual,
     manualOwner: asText(message.manual_owner),
     manualSpeedSupported: message.manual_speed_supported === true,
@@ -269,13 +279,14 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
       <div class="system-state" aria-label="Device status">
         <span class="health" data-ref="health" role="status">Waiting for operator</span>
         <span class="sensor"><span data-ref="lidar-label">LiDAR</span><strong data-ref="lidar">—</strong></span>
-        <span class="sensor"><span>Chassis</span><strong data-ref="serial">—</strong></span>
+        <span class="health-chips" data-ref="health-chips"></span>
       </div>
       <div class="robot-stop-control">
         <span class="stop-feedback" data-ref="stop-feedback" role="status" hidden></span>
         <button data-ref="robot-stop" data-emergency type="button" disabled>Stop robot</button>
       </div>
     </header>
+    <section class="diagnostics" id="diag-${owner}" data-ref="diagnostics" aria-label="Hardware diagnostics" hidden></section>
     <nav class="operator-tabs" role="tablist" aria-label="Operator workspaces">
       <button type="button" role="tab" data-tab="navigation" id="nav-tab-${owner}" aria-controls="nav-${owner}" aria-selected="true">
         <strong>Map & Navigation</strong>
@@ -323,18 +334,19 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
               </div>
             </section>
             <section class="inspector-section" data-task-pane="navigation">
-              <h3>Map</h3>
-              <label>Saved map <select data-ref="maps"></select></label>
-              <button data-ref="nav-start" data-primary type="button">Start navigation</button>
-            </section>
-            <section class="inspector-section" data-task-pane="navigation">
               <h3>Goal</h3>
               <strong class="goal-coordinate" data-ref="goal">No goal selected</strong>
-              <p class="section-note">Choose Place goal, then drag an arrow from the destination toward its heading.</p>
               <div class="row">
                 <button data-ref="goal-send" data-primary type="button">Execute goal</button>
                 <button data-ref="nav-cancel" type="button">Cancel goal</button>
               </div>
+              <p class="goal-reason" data-ref="goal-reason" role="alert" hidden></p>
+              <p class="section-note goal-blocker" data-ref="goal-blocker">Choose Place goal, then drag an arrow from the destination toward its heading.</p>
+            </section>
+            <section class="inspector-section" data-task-pane="navigation">
+              <h3>Map</h3>
+              <label>Saved map <select data-ref="maps"></select></label>
+              <button data-ref="nav-start" data-primary type="button">Start navigation</button>
             </section>
           </div>
           <section class="inspector-section" data-ref="demo-task" hidden>
@@ -380,6 +392,7 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
             </select>
           </label>
           <p class="section-note" id="speed-note-${owner}" data-ref="manual-speed-note" hidden></p>
+          <div class="pitch-host" data-ref="pitch-gauge" hidden></div>
           <div class="keys" role="group" aria-label="Hold a direction button to move">
             <button data-key="KeyQ" type="button" aria-label="Turn counterclockwise">Q ↶</button>
             <button data-key="KeyW" type="button" aria-label="Forward">W ↑</button>
@@ -389,11 +402,11 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
             <button data-key="KeyD" type="button" aria-label="Strafe right">D →</button>
           </div>
           <div class="keys" role="group" aria-label="Hold to tilt the head" data-ref="pitch-keys" hidden>
-            <button data-key="KeyI" type="button" aria-label="Tilt the head up">I · Pitch ↑</button>
-            <button data-key="KeyK" type="button" aria-label="Tilt the head down">K · Pitch ↓</button>
+            <button data-key="KeyI" type="button" aria-label="Tilt the head up" title="Tilt the head up">I ▲ head</button>
+            <button data-key="KeyK" type="button" aria-label="Tilt the head down" title="Tilt the head down">K ▼ head</button>
           </div>
           <button data-ref="keyboard" type="button" aria-describedby="key-hint-${owner}">Keyboard control</button>
-          <p class="section-note" id="key-hint-${owner}">Click the panel, then hold WASD to move and Q/E to turn. Hold J/L to turn the head (small yaw) and I/K to tilt it; the MCU keeps both inside their limits. Releasing a key stops.</p>
+          <p class="section-note key-legend" id="key-hint-${owner}">Click the panel, then hold: <kbd>WASD</kbd> move · <kbd>Q</kbd><kbd>E</kbd> spin · <kbd>J</kbd><kbd>L</kbd> head yaw · <kbd>I</kbd><kbd>K</kbd> pitch. Release to stop.</p>
           <dl class="dock-feedback" aria-label="Actual wheel speeds">
             <div><dt>LF</dt><dd data-rtt="wheel-0">—</dd></div>
             <div><dt>RF</dt><dd data-rtt="wheel-1">—</dd></div>
@@ -447,7 +460,10 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
   const modeElement = element("mode");
   const lidarLabel = element("lidar-label");
   const lidarElement = element("lidar");
-  const serialElement = element("serial");
+  const healthView = createHealthView(element("health-chips"), element("diagnostics"));
+  const pitchGauge = createPitchGauge(element("pitch-gauge"));
+  const goalReasonElement = element("goal-reason");
+  const goalBlocker = element("goal-blocker");
   const robotStop = element<HTMLButtonElement>("robot-stop");
   const stopFeedback = element("stop-feedback");
   const receiptElement = element("receipt");
@@ -777,8 +793,7 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
   function drawSensors(online: boolean, connected: boolean, lidarStarting: boolean): void {
     const state = status;
     textIfChanged(modeElement, online && state ? modeLabels[state.mode] : "—");
-    serialElement.parentElement!.dataset.level = !online ? "idle" : connected ? "ready" : "offline";
-    textIfChanged(serialElement, demoOnly ? "Simulated" : !online ? "Waiting" : connected ? "Online" : "Offline");
+    healthView.update({ online, demo: demoOnly, serial: connected, health: state?.health });
 
     const hasSample = Number.isFinite(lidarAt);
     const receiving = performance.now() - lidarAt <= lidarStaleAfterMs;
@@ -948,8 +963,17 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
       : goalCancelUnconfirmed ? "Goal cancellation unconfirmed"
       : goalAwaitingStatus ? performance.now() > goalAwaitingStatus.deadline ? "Goal staging unconfirmed" : "Confirming goal…"
       : state?.goalTarget ? `Staged · ${state.goalTarget}`
-      : state?.goal && state.goal !== "idle" ? state.goal : "No goal selected");
-    goalElement.dataset.level = online && !goalCancelUnconfirmed && !goalAwaitingStatus && state?.goalTarget ? "ready" : "idle";
+      : state?.goal && state.goal !== "idle" ? goalLabels[state.goal] ?? state.goal : "No goal selected");
+    const goalFailed = online && (state?.goal === "aborted" || state?.goal === "rejected") && !state?.goalTarget;
+    const failureText = !goalFailed ? ""
+      : [state?.goalReason ?? (state?.goal === "rejected"
+          ? "Nav2 refused the goal. Wait until navigation reports Ready, then retry." : "Nav2 gave up on the goal."),
+        healthView.chassisProblem()].filter(Boolean).join(" ");
+    textIfChanged(goalReasonElement, failureText);
+    goalReasonElement.hidden = failureText === "";
+    goalElement.dataset.level = goalFailed ? "failed"
+      : online && !goalCancelUnconfirmed && !goalAwaitingStatus && state?.goalTarget ? "ready"
+      : online && goalInFlight(state?.goal) ? "active" : "idle";
     const manualAvailable = idle || (serial && (phase === "starting" || phase === "ready"));
     let manualMessage = "Control available";
     if (!demoOnly && mapWorkspace.isDemo()) {
@@ -989,8 +1013,11 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
     pitchKeys.hidden = !(online && state?.headPitchSupported === true);
     manualSpeedNote.hidden = !online || speedSupported || (!demoOnly && mapWorkspace.isDemo());
     textIfChanged(manualSpeedNote, manualSpeedNote.hidden ? "" : "This operator uses a fixed 50% speed.");
+    const chassisProblem = online && !demoOnly ? healthView.chassisProblem() : undefined;
     textIfChanged(driveSummary, owned ? "Control held" : manual ? "In use" : demoOnly ? "Simulation" :
-      !online ? "Waiting" : serial ? "Ready" : "Chassis offline");
+      !online ? "Waiting" : chassisProblem ? "Chassis disabled" : serial ? "Ready" : "Chassis offline");
+    driveSummary.title = chassisProblem ?? "";
+    pitchGauge.update(online && state?.headPitchSupported === true ? state.health?.mcu?.pitch : undefined);
     mapStart.disabled = !liveMapTask || !idle || manual || !validMap || mapStartPending;
     mapSave.disabled = !liveMapTask || !mapping || phase !== "ready";
     navStart.disabled = !liveMapTask || !idle || manual || !mapSelect.value || navStartPending;
@@ -1011,6 +1038,19 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
     discardConfirm.disabled = discard.disabled;
     goalSend.disabled = !liveGoalEnabled || phase !== "ready" || !serial || !state?.goalTarget ||
       goalAwaitingStatus !== undefined || goalInFlight(state?.goal);
+    textIfChanged(goalBlocker, !goalSend.disabled ? "Ready: the robot drives to the staged goal."
+      : !online ? "Waiting for the operator."
+      : !writable ? "This connection is read-only."
+      : mapWorkspace.isDemo() ? "Goals are disabled in replay."
+      : !navigating ? "Start navigation with a saved map first."
+      : manual ? "Release WASD control first (Stop & release)."
+      : inhibited ? "Software motion stop is active."
+      : phase !== "ready" ? "Navigation is still starting (waiting for localization)."
+      : !serial ? healthView.chassisProblem() ?? "No chassis feedback from the MCU."
+      : goalInFlight(state?.goal) ? "A goal is running. Cancel it to send another."
+      : goalAwaitingStatus ? "Confirming the staged goal…"
+      : "Choose Place goal, then drag an arrow from the destination toward its heading.");
+    goalBlocker.dataset.level = goalSend.disabled && navigating && online && phase === "ready" && !serial ? "offline" : "";
     navCancel.disabled = activeTab !== "navigation" || !writable || !navigating ||
       mapWorkspace.isDemo() || cancelPending;
     manualStart.disabled = !manualDockActive() || !processReady || inhibited || manualReleaseRequested ||

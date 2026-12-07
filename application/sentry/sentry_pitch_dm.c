@@ -309,3 +309,22 @@ uint8_t SentryPitchAtUpperLimit(void) { return 0u; }
 uint8_t SentryPitchAtLowerLimit(void) { return 0u; }
 
 #endif
+
+void SentryPitchGetStatus(SentryPitchStatus_s *out)
+{
+    if (out == NULL)
+        return;
+    out->magic = STATUS.magic;
+    out->state = STATUS.state;
+    out->fault = STATUS.fault;
+    out->at_upper_limit = STATUS.at_upper_limit;
+    out->at_lower_limit = STATUS.at_lower_limit;
+    out->position_rad = STATUS.position_rad;
+    out->target_rad = STATUS.target_rad;
+    out->rate_cmd_rad_s = STATUS.rate_cmd_rad_s;
+    out->speed_cmd_rad_s = STATUS.speed_cmd_rad_s;
+    out->soft_upper_rad = STATUS.soft_upper_rad;
+    out->soft_lower_rad = STATUS.soft_lower_rad;
+    out->feedback_count = STATUS.feedback_count;
+    out->arm_count = STATUS.arm_count;
+}
