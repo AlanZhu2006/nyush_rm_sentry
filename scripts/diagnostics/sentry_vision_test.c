@@ -114,7 +114,7 @@ int main(void)
     assert(SentryVisionAccept(&s, p, 29, 600, &f));
     SentryVisionUpdate(&s, &f, 600, 0);
     SentryVisionEncodeTelemetry(&s, &f, sp);
-    assert(sp[2] == 1); /* FIRE command must not select SMALL_BUFF. */
+    assert(sp[2] == 1); /* CADENCE command must not select SMALL_BUFF. */
     float rate = 0;
     assert(SentryVisionYawRate(&s, &f, 30, 10, 60, 1, 1, 600, &rate));
     assert(fabsf(rate - .4f) < 1e-5f);

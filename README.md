@@ -28,7 +28,7 @@ NYUSH Robotics Club RoboMaster firmware based on Hunan University YueLu team's *
 
 ## Repository Structure
 
-- `application/` - Robot control logic (cmd, gimbal, chassis, shoot)
+- `application/` - Robot control logic (cmd, gimbal, chassis, feed)
 - `modules/` - Hardware-agnostic drivers (motors, sensors, algorithms)
 - `bsp/` - Hardware abstraction layer (CAN, UART, peripherals)
 - `docs/` - Guides and references
@@ -113,7 +113,7 @@ wheel-odometry localization fallback and requires an explicit map name.
 
 - **BSP** - Hardware abstraction (CAN, UART, peripherals)
 - **Modules** - Hardware-agnostic drivers (motors, sensors, algorithms)
-- **Application** - Robot control logic (gimbal, chassis, shooter, command)
+- **Application** - Robot control logic (gimbal, chassis, feed, command)
 
 Configuration: `application/robot_def.h`
 

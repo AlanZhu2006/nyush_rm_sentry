@@ -4,7 +4,7 @@
 
 When the infantry robot locks onto a target using vision control, the pitch axis exhibits **oscillating/nodding behavior** instead of smooth tracking. This manifests as:
 - Rapid up-down oscillation when tracking targets
-- Unstable pitch position during AUTO_AIM/AUTO_FIRE modes
+- Unstable pitch position during AUTO_DIRECT/AUTO_RELEASE modes
 - Visible "shaking" or "nodding" motion
 
 ## 🔍 Root Cause Analysis
@@ -23,9 +23,9 @@ if (first_run) {
 }
 ```
 
-#### Path B: Vision AUTO_AIM/AUTO_FIRE (lines 498-504, 512-520)
+#### Path B: Vision AUTO_DIRECT/AUTO_RELEASE (lines 498-504, 512-520)
 ```c
-case AUTO_AIM:
+case AUTO_DIRECT:
 {
   float target_yaw = -UnwrapVisionYawToImuTotal(...);    // ✅ Negated
   float target_pitch = vision_recv_data->pitch * GYRO2GIMBAL_DIR_PITCH;  // ❌ NOT negated!
@@ -34,7 +34,7 @@ case AUTO_AIM:
 }
 ```
 
-#### Path C: NO_FIRE Hold (lines 122-123)
+#### Path C: NO_RELEASE Hold (lines 122-123)
 ```c
 float hold_yaw = -gimbal_fetch_data.gimbal_imu_data.YawTotalAngle;
 float hold_pitch = -gimbal_fetch_data.gimbal_imu_data.Pitch;  // ✅ NEGATED
@@ -42,7 +42,7 @@ float hold_pitch = -gimbal_fetch_data.gimbal_imu_data.Pitch;  // ✅ NEGATED
 
 **Problem:** 
 - Yaw is consistently negated everywhere (correct)
-- Pitch is negated in initialization and hold mode, but **NOT negated** in vision AUTO_AIM/AUTO_FIRE
+- Pitch is negated in initialization and hold mode, but **NOT negated** in vision AUTO_DIRECT/AUTO_RELEASE
 - This causes pitch to fight against itself when switching modes
 
 ### Issue 2: **Missing Pitch Sign Inversion for Motor Reverse**
@@ -96,7 +96,7 @@ The rate limiter is **too aggressive** (0.6°/frame = 120°/s @ 200Hz):
 
 **File:** `application/cmd/robot_cmd.c`
 
-**Lines 498-504** (AUTO_AIM mode):
+**Lines 498-504** (AUTO_DIRECT mode):
 ```c
 // BEFORE (WRONG):
 float target_pitch = vision_recv_data->pitch * GYRO2GIMBAL_DIR_PITCH;
@@ -107,7 +107,7 @@ float target_pitch = -(vision_recv_data->pitch * GYRO2GIMBAL_DIR_PITCH);  // Add
 gimbal_cmd_send.pitch = vision_pitch_cmd_filtered;
 ```
 
-**Lines 512-520** (AUTO_FIRE mode):
+**Lines 512-520** (AUTO_RELEASE mode):
 ```c
 // BEFORE (WRONG):
 float target_pitch = vision_recv_data->pitch * GYRO2GIMBAL_DIR_PITCH;

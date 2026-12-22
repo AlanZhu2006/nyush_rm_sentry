@@ -1,5 +1,5 @@
-#ifndef SENTRY_AIM_YAW_PROFILE_H
-#define SENTRY_AIM_YAW_PROFILE_H
+#ifndef SENTRY_HEAD_YAW_PROFILE_H
+#define SENTRY_HEAD_YAW_PROFILE_H
 
 #include <math.h>
 #include <stdint.h>
@@ -65,4 +65,4 @@ static inline SentryYawProfileResult_s SentryYawProfileStep(
     return result;
 }
 
-#endif /* SENTRY_AIM_YAW_PROFILE_H */
+#endif /* SENTRY_HEAD_YAW_PROFILE_H */

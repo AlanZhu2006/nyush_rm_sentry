@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Bridge ROS 2 body velocity commands and the sentry swerve controller over USB CDC."""
 
+import json
 import math
 from pathlib import Path
 import sys
@@ -15,7 +16,7 @@ import serial
 from serial.tools import list_ports
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from sentry_vision_transport import SharedVisionTransport, RELEASE
-from std_msgs.msg import Bool, Float64MultiArray
+from std_msgs.msg import Bool, Float64MultiArray, String
 
 
 MAGIC = b"\xa5\x5a"
@@ -23,14 +24,21 @@ PROTOCOL_VERSION = 1
 COMMAND_TYPE = 0x01
 GIMBAL_COMMAND_TYPE = 0x02
 TELEMETRY_TYPE = 0x81
-AIM_TELEMETRY_TYPE = 0x82
+HEAD_TELEMETRY_TYPE = 0x82
+HEALTH_TELEMETRY_TYPE = 0x83
+# See HEALTH_TELEMETRY_TYPE in application/sentry/sentry_steer_nav2.c.
+HEALTH_BODY = struct.Struct("<2sBBHBBBBBhhhhBBBB4x")
+CHASSIS_STATES = ("motor_offline", "no_command", "stabilizing", "holding", "moving")
+PITCH_STATES = ("off", "idle", "arming", "active", "fault")
+PITCH_FAULTS = ("none", "no_feedback", "out_of_range", "feedback_lost", "can_id_conflict", "register")
+WHEELS = ("LF", "RF", "LB", "RB")
 COMMAND_ENABLE = 0x01
-STATUS_AIM_YAW_ONLINE = 0x04
-STATUS_AIM_YAW_FEEDBACK_SUPPORTED = 0x40
-STATUS_AIM_YAW_RIGHT_LIMIT = 0x80
+STATUS_HEAD_YAW_ONLINE = 0x04
+STATUS_HEAD_YAW_FEEDBACK_SUPPORTED = 0x40
+STATUS_HEAD_YAW_RIGHT_LIMIT = 0x80
 COMMAND_BODY = struct.Struct("<2sBBHhhhB")
 TELEMETRY_BODY = struct.Struct("<2sBBHI4H4hB")
-AIM_TELEMETRY_BODY = struct.Struct("<2sBBHIHfffhB")
+HEAD_TELEMETRY_BODY = struct.Struct("<2sBBHIHfffhB")
 CRC = struct.Struct("<H")
 COMMAND_FRAME_SIZE = COMMAND_BODY.size + CRC.size
 TELEMETRY_FRAME_SIZE = TELEMETRY_BODY.size + CRC.size
@@ -152,17 +160,17 @@ class SentryNav2Bridge(Node):
         self._yaw = 0.0
 
         self._odom_publisher = self.create_publisher(Odometry, odom_topic, 20)
-        self._aim_yaw_online_publisher = self.create_publisher(
-            Bool, "/sentry/aim_yaw_online", 10
+        self._head_yaw_online_publisher = self.create_publisher(
+            Bool, "/sentry/head_yaw_online", 10
         )
-        self._aim_yaw_right_limit_publisher = self.create_publisher(
-            Bool, "/sentry/aim_yaw_right_limit", 10
+        self._head_yaw_right_limit_publisher = self.create_publisher(
+            Bool, "/sentry/head_yaw_right_limit", 10
         )
-        self._aim_yaw_left_limit_publisher = self.create_publisher(
-            Bool, "/sentry/aim_yaw_left_limit", 10
+        self._head_yaw_left_limit_publisher = self.create_publisher(
+            Bool, "/sentry/head_yaw_left_limit", 10
         )
-        self._aim_yaw_feedback_publisher = self.create_publisher(
-            Float64MultiArray, "/sentry/aim_yaw_feedback", 10
+        self._head_yaw_feedback_publisher = self.create_publisher(
+            Float64MultiArray, "/sentry/head_yaw_feedback", 10
         )
         self.create_subscription(Twist, command_topic, self._twist_callback, 20)
         self.create_subscription(Bool, "/emergency_stop", self._emergency_stop_callback, 10)
@@ -170,6 +178,13 @@ class SentryNav2Bridge(Node):
         self.create_timer(1.0 / command_rate_hz, self._send_command)
         self.create_timer(0.01, self._read_telemetry)
         self.create_timer(0.5, self._check_telemetry)
+        # Robot health for the operator console (JSON): MCU 0x83 frame plus link state.
+        self._health_publisher = self.create_publisher(String, "/sentry/health", 10)
+        self._health: dict | None = None
+        self._health_monotonic: float | None = None
+        self._usb_disconnects = 0
+        self._usb_last_disconnect = ""
+        self.create_timer(0.2, self._publish_health)
         self.get_logger().info(
             f"USB bridge ready: {command_topic} -> controller, telemetry -> {odom_topic}"
         )
@@ -218,6 +233,8 @@ class SentryNav2Bridge(Node):
         return True
 
     def _disconnect_serial(self, reason: str) -> None:
+        self._usb_disconnects += 1
+        self._usb_last_disconnect = reason
         self._vision.close()
         self._vision.tx.clear()
         self._vision.output.clear()
@@ -356,8 +373,12 @@ class SentryNav2Bridge(Node):
         self._discarded_byte_count = self._vision.parser.discarded
         for kind, frame in frames:
             body = frame[:-CRC.size]
-            if body[3] == AIM_TELEMETRY_TYPE:
-                fields = AIM_TELEMETRY_BODY.unpack(body)
+            if body[3] == HEALTH_TELEMETRY_TYPE:
+                self._valid_frame_count += 1
+                self._handle_health(body)
+                continue
+            if body[3] == HEAD_TELEMETRY_TYPE:
+                fields = HEAD_TELEMETRY_BODY.unpack(body)
                 # Do not refresh online or limit feedback from malformed data.
                 if (fields[5] >= ECD_FULL_RANGE or
                         (fields[10] & 0xE0 and not fields[10] & 0x10) or
@@ -365,7 +386,7 @@ class SentryNav2Bridge(Node):
                     self._discarded_byte_count += TELEMETRY_FRAME_SIZE
                     continue
                 self._valid_frame_count += 1
-                self._handle_aim_telemetry(fields)
+                self._handle_head_telemetry(fields)
                 continue
 
             fields = TELEMETRY_BODY.unpack(body)
@@ -374,44 +395,87 @@ class SentryNav2Bridge(Node):
             steer_ecd = tuple(int(value) for value in fields[5:9])
             drive_rpm = tuple(int(value) for value in fields[9:13])
             motor_status = int(fields[13])
-            aim_feedback_supported = bool(
-                motor_status & STATUS_AIM_YAW_FEEDBACK_SUPPORTED
+            head_feedback_supported = bool(
+                motor_status & STATUS_HEAD_YAW_FEEDBACK_SUPPORTED
             )
-            if aim_feedback_supported:
+            if head_feedback_supported:
                 # Directional limits require the dedicated two-edge frame.
                 # Older firmware may report online, but cannot permit motion.
-                aim_yaw_online = Bool()
-                aim_yaw_online.data = bool(motor_status & STATUS_AIM_YAW_ONLINE)
-                self._aim_yaw_online_publisher.publish(aim_yaw_online)
+                head_yaw_online = Bool()
+                head_yaw_online.data = bool(motor_status & STATUS_HEAD_YAW_ONLINE)
+                self._head_yaw_online_publisher.publish(head_yaw_online)
             if motor_status != self._last_motor_status:
                 self._last_motor_status = motor_status
                 online = lambda bit: "yes" if motor_status & bit else "no"
-                aim_yaw_status = (
-                    online(STATUS_AIM_YAW_ONLINE) if aim_feedback_supported else "unknown"
+                head_yaw_status = (
+                    online(STATUS_HEAD_YAW_ONLINE) if head_feedback_supported else "unknown"
                 )
                 self.get_logger().info(
-                    f"controller: chassis={online(0x01)} aim_yaw_online={aim_yaw_status} "
-                    f"aim_yaw_right_limit={online(STATUS_AIM_YAW_RIGHT_LIMIT)} "
+                    f"controller: chassis={online(0x01)} head_yaw_online={head_yaw_status} "
+                    f"head_yaw_right_limit={online(STATUS_HEAD_YAW_RIGHT_LIMIT)} "
                     f"lower_yaw_online={online(0x08)} "
                     f"lower_yaw_enabled={online(0x10)} spin_request={online(0x20)}"
                 )
             self._handle_telemetry(mcu_time_ms, steer_ecd, drive_rpm)
 
-    def _handle_aim_telemetry(self, fields: tuple) -> None:
+    def _handle_health(self, body: bytes) -> None:
+        # f: magic, version, type, seq, [6] online, [7] chassis, [8] feed, [9] pitch
+        # state/fault, [10] pitch flags, [11..18] four int16 mrad, [19..21] TEC, [22] bus flags.
+        (_, _, _, _, online, chassis, feed, pitch_sf, pitch_flags,
+         position, target, soft_upper, soft_lower, tec1, tec2, tec3, bus_flags) = HEALTH_BODY.unpack(body)
+        steer, drive = online & 0x0F, online >> 4
+        pick = lambda names, i: names[i] if i < len(names) else f"unknown_{i}"
+        mrad = lambda value: round(value * 0.001, 3)
+        self._health = {
+            "steer_online": {w: bool(steer >> i & 1) for i, w in enumerate(WHEELS)},
+            "drive_online": {w: bool(drive >> i & 1) for i, w in enumerate(WHEELS)},
+            "chassis_state": pick(CHASSIS_STATES, chassis),
+            # None = not built into this firmware.
+            "feed": {name: (bool(feed >> i & 1) if feed >> (4 + i) & 1 else None)
+                     for i, name in enumerate(("indexer", "roller_left", "roller_right"))},
+            "pitch": {
+                "state": pick(PITCH_STATES, pitch_sf & 0x0F),
+                "fault": pick(PITCH_FAULTS, pitch_sf >> 4),
+                "upper_limit": bool(pitch_flags & 1), "lower_limit": bool(pitch_flags & 2),
+                "online": bool(pitch_flags & 4),
+                # DaMiao frame: upward is decreasing.
+                "position_rad": mrad(position), "target_rad": mrad(target),
+                "soft_upper_rad": mrad(soft_upper), "soft_lower_rad": mrad(soft_lower),
+            },
+            "can": [{"bus": i + 1, "tec": tec, "bus_off": bool(bus_flags >> i & 1),
+                     "error_passive": bool(bus_flags >> (3 + i) & 1)}
+                    for i, tec in enumerate((tec1, tec2, tec3))],
+        }
+        self._health_monotonic = time.monotonic()
+
+    def _publish_health(self) -> None:
+        now = time.monotonic()
+        fresh = self._health_monotonic is not None and now - self._health_monotonic <= 0.5
+        message = {
+            "usb": {"connected": self._serial is not None, "port": self._serial_port,
+                    "telemetry_fresh": self._last_telemetry_monotonic is not None
+                    and now - self._last_telemetry_monotonic <= 0.5,
+                    "disconnects": self._usb_disconnects,
+                    "last_disconnect": self._usb_last_disconnect},
+            "mcu": self._health if fresh else None,
+        }
+        self._health_publisher.publish(String(data=json.dumps(message, separators=(",", ":"))))
+
+    def _handle_head_telemetry(self, fields: tuple) -> None:
         flags = int(fields[10])
         left_limit = Bool()
         left_limit.data = bool(flags & 0x02)
-        self._aim_yaw_left_limit_publisher.publish(left_limit)
+        self._head_yaw_left_limit_publisher.publish(left_limit)
         right_limit = Bool()
         right_limit.data = bool(flags & 0x04)
-        self._aim_yaw_right_limit_publisher.publish(right_limit)
+        self._head_yaw_right_limit_publisher.publish(right_limit)
         online = Bool()
         online.data = bool(flags & 0x01)
-        self._aim_yaw_online_publisher.publish(online)
+        self._head_yaw_online_publisher.publish(online)
         feedback = Float64MultiArray()
         # Encoder, actual angle, target angle, speed, output, flags, MCU time.
         feedback.data = [float(value) for value in (*fields[5:11], fields[4])]
-        self._aim_yaw_feedback_publisher.publish(feedback)
+        self._head_yaw_feedback_publisher.publish(feedback)
 
     def _handle_telemetry(
         self,

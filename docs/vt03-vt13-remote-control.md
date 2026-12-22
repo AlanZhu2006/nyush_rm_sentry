@@ -83,7 +83,7 @@ The VT remote path is mapped as follows in this repository:
   - Toggles vision control
   - Enabling vision control disables keyboard/mouse control
 - `trigger`
-  - Manual fire
+  - Manual release
 - `custom button (left)`
   - Latches emergency stop
 - `custom button (right)`
@@ -97,10 +97,10 @@ When keyboard/mouse control is enabled:
 
 - `W/S/A/D`: chassis translation
 - `mouse x/y`: gimbal yaw/pitch
-- `Z`: cycle bullet speed
+- `Z`: cycle piece speed
 - `E`: cycle load mode
-- `R`: toggle lid
-- `F`: toggle friction wheels
+- `R`: toggle hatch
+- `F`: toggle roller wheels
 - `C`: cycle keyboard movement speed scale
 
 ## Robot config switch

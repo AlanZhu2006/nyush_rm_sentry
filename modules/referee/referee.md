@@ -97,17 +97,17 @@ typedef struct
  // 为UI绘制以及交互数据所用
  chassis_mode_e chassis_mode;    // 底盘模式
  gimbal_mode_e gimbal_mode;     // 云台模式
- shoot_mode_e shoot_mode;     // 发射模式设置
- friction_mode_e friction_mode;    // 摩擦轮关闭
- lid_mode_e lid_mode;      // 弹舱盖打开
+ feed_mode_e feed_mode;     // 供弹模式设置
+ roller_mode_e roller_mode;    // 滚轮关闭
+ hatch_mode_e hatch_mode;      // 舱盖打开
  Chassis_Power_Data_s Chassis_Power_Data; // 功率控制
 
  // 上一次的模式，用于flag判断
  chassis_mode_e chassis_last_mode; 
  gimbal_mode_e gimbal_last_mode;  
- shoot_mode_e shoot_last_mode;  
- friction_mode_e friction_last_mode; 
- lid_mode_e lid_last_mode;   
+ feed_mode_e feed_last_mode;
+ roller_mode_e roller_last_mode;
+ hatch_mode_e hatch_last_mode;
  Chassis_Power_Data_s Chassis_last_Power_Data;
 
 } Referee_Interactive_info_t;
@@ -120,9 +120,9 @@ typedef struct
 {
  uint32_t chassis_flag : 1;
  uint32_t gimbal_flag : 1;
- uint32_t shoot_flag : 1;
- uint32_t lid_flag : 1;
- uint32_t friction_flag : 1;
+ uint32_t feed_flag : 1;
+ uint32_t hatch_flag : 1;
+ uint32_t roller_flag : 1;
  uint32_t Power_flag : 1;
 } Referee_Interactive_Flag_t;
 ```
@@ -135,10 +135,10 @@ static void UIChangeCheck(Referee_Interactive_info_t *_Interactive_data)
     if (_Interactive_data->chassis_mode != _Interactive_data->chassis_last_mode)
     ......
     ......
-    if (_Interactive_data->lid_mode != _Interactive_data->lid_last_mode)
+    if (_Interactive_data->hatch_mode != _Interactive_data->hatch_last_mode)
     {
-        _Interactive_data->Referee_Interactive_Flag.lid_flag = 1;
-        _Interactive_data->lid_last_mode = _Interactive_data->lid_mode;
+        _Interactive_data->Referee_Interactive_Flag.hatch_flag = 1;
+        _Interactive_data->hatch_last_mode = _Interactive_data->hatch_mode;
     }
 
 	if (_Interactive_data->Chassis_Power_Data.chassis_power_mx != _Interactive_data->Chassis_last_Power_Data.chassis_power_mx)

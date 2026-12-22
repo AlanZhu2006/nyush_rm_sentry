@@ -9,10 +9,10 @@ typedef struct
     uint8_t vision_enabled;
     uint8_t keyboard_mouse_enabled;
     uint8_t emergency_latched;
-    uint8_t shooter_ready;
-    uint8_t fire_request_active;
+    uint8_t feed_ready;
+    uint8_t release_request_active;
     uint8_t reverse_request_active;
-    shoot_fire_select_e fire_select;
+    feed_cadence_e cadence;
 } RobotCMDDebugState_s;
 
 /**

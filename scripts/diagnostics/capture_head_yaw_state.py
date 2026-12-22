@@ -21,14 +21,14 @@ from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[2]
 STATE_FIELDS = (
-    "small_yaw_mcu_time_ms", "active_client", "keys", "armed",
-    "small_yaw_armed", "small_yaw_controller_active", "small_yaw_online",
-    "small_yaw_left_limit", "small_yaw_right_limit", "small_yaw_ecd",
-    "small_yaw_actual_deg", "small_yaw_target_deg", "small_yaw_error_deg",
-    "small_yaw_speed_deg_s", "small_yaw_output", "small_yaw_feedback_age_s",
-    "small_yaw_diagnostic_age_s", "small_yaw_limit_feedback_age_s",
-    "small_yaw_left_limit_feedback_age_s", "heartbeat_age_s", "speed_scale",
-    "small_yaw_rate", "chassis_ready", "chassis_control_enabled",
+    "head_yaw_mcu_time_ms", "active_client", "keys", "armed",
+    "head_yaw_armed", "head_yaw_controller_active", "head_yaw_online",
+    "head_yaw_left_limit", "head_yaw_right_limit", "head_yaw_ecd",
+    "head_yaw_actual_deg", "head_yaw_target_deg", "head_yaw_error_deg",
+    "head_yaw_speed_deg_s", "head_yaw_output", "head_yaw_feedback_age_s",
+    "head_yaw_diagnostic_age_s", "head_yaw_limit_feedback_age_s",
+    "head_yaw_left_limit_feedback_age_s", "heartbeat_age_s", "speed_scale",
+    "head_yaw_rate", "chassis_ready", "chassis_control_enabled",
     "chassis_block_reason",
 )
 CSV_FIELDS = (
@@ -47,10 +47,14 @@ def read_state(url):
     state = payload.get("state")
     if not isinstance(state, dict):
         raise ValueError("API state is not an object")
-    values = {name: state.get(name) for name in STATE_FIELDS}
-    for name, value in values.items():
+    values = {}
+    for name in STATE_FIELDS:
+        value = state.get(name)
+        if name.startswith("head_yaw_") and name not in state:
+            value = state.get("small_yaw_" + name.removeprefix("head_yaw_"))
         if isinstance(value, float) and not math.isfinite(value):
             raise ValueError(f"Non-finite API field: {name}")
+        values[name] = value
     keys = values["keys"]
     if keys is not None:
         if not isinstance(keys, list) or any(not isinstance(key, str) for key in keys):
@@ -75,7 +79,7 @@ def main():
         parser.error("--url must be an HTTP(S) base URL without a query or fragment")
     url = args.url.rstrip("/") + "/api/state"
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    output = args.output or Path("monitor") / f"small_yaw_state_{stamp}.csv"
+    output = args.output or Path("monitor") / f"head_yaw_state_{stamp}.csv"
     if not output.is_absolute():
         output = ROOT / output
     output.parent.mkdir(parents=True, exist_ok=True)

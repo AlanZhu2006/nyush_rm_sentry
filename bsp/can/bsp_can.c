@@ -334,9 +334,14 @@ uint8_t CANTransmit(CANInstance *instance, float timeout)
         }
     }
 
-    if (HAL_FDCAN_AddMessageToTxFifoQ(instance->can_handle,
-                                      &instance->txconf,
-                                      instance->tx_buff) != HAL_OK)
+    /* HAL selects the FIFO slot before writing it. Serialize concurrent senders. */
+    const uint32_t irq_state = __get_PRIMASK();
+    __disable_irq();
+    const HAL_StatusTypeDef status = HAL_FDCAN_AddMessageToTxFifoQ(instance->can_handle,
+                                                                 &instance->txconf,
+                                                                 instance->tx_buff);
+    __set_PRIMASK(irq_state);
+    if (status != HAL_OK)
     {
         CANPollRecover(instance->can_handle);
         LOGWARNING("[bsp_can] failed to enqueue FDCAN frame, count=%lu", (unsigned long)busy_count++);

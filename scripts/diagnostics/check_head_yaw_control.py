@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise small-yaw control without opening a serial port or ROS node.
+"""Exercise head-yaw control without opening a serial port or ROS node.
 
 Source the ROS environment, then run through ``just _py``. All publishers,
 serial connections, parameters, and clocks below are test doubles.
@@ -39,10 +39,10 @@ def load_script(name, filename):
     return module
 
 
-web = load_script("small_yaw_web_under_test", "wasd_web_teleop.py")
-bridge = load_script("small_yaw_bridge_under_test", "sentry_nav2_bridge.py")
+web = load_script("head_yaw_web_under_test", "wasd_web_teleop.py")
+bridge = load_script("head_yaw_bridge_under_test", "sentry_nav2_bridge.py")
 diagnostic_spec = importlib.util.spec_from_file_location(
-    "small_yaw_diagnostic_under_test", ROOT / "scripts/diagnostics/small_yaw_status.py"
+    "head_yaw_diagnostic_under_test", ROOT / "scripts/diagnostics/head_yaw_status.py"
 )
 diagnostic = importlib.util.module_from_spec(diagnostic_spec)
 diagnostic_spec.loader.exec_module(diagnostic)
@@ -87,7 +87,7 @@ class SharedStateTests(ClockedTest):
     def setUp(self):
         super().setUp()
         self.state = web.SharedControlState(0.35)
-        self.client = "small-yaw-test-client"
+        self.client = "head-yaw-test-client"
         self.state.claim(self.client)
 
     def update(self, sequence=1, armed=False, keys=None, yaw=False, spin=False, scale=1.0):
@@ -97,16 +97,16 @@ class SharedStateTests(ClockedTest):
 
     def test_unknown_feedback_prevents_yaw_arm(self):
         snapshot = self.update(keys=["j"], yaw=True)
-        self.assertIsNone(snapshot["small_yaw_online"])
-        self.assertFalse(snapshot["small_yaw_armed"])
+        self.assertIsNone(snapshot["head_yaw_online"])
+        self.assertFalse(snapshot["head_yaw_armed"])
         self.assertEqual(snapshot["keys"], [])
 
     def test_independent_arm_filters_wrong_axis_keys(self):
-        self.state.set_small_yaw_online(True)
-        self.state.set_small_yaw_left_limit(False)
-        self.state.set_small_yaw_right_limit(False)
+        self.state.set_head_yaw_online(True)
+        self.state.set_head_yaw_left_limit(False)
+        self.state.set_head_yaw_right_limit(False)
         snapshot = self.update(keys=["j", "w"], yaw=True, spin=True)
-        self.assertTrue(snapshot["small_yaw_armed"])
+        self.assertTrue(snapshot["head_yaw_armed"])
         self.assertFalse(snapshot["armed"])
         self.assertFalse(snapshot["spin_enabled"])
         self.assertEqual(snapshot["keys"], ["j"])
@@ -115,40 +115,40 @@ class SharedStateTests(ClockedTest):
         self.assertTrue(snapshot["spin_enabled"])
 
     def test_feedback_timeout_disarms_only_yaw(self):
-        self.state.set_small_yaw_online(True)
+        self.state.set_head_yaw_online(True)
         self.update(armed=True, keys=["j", "w"], yaw=True, spin=True)
         self.now += 0.26
         snapshot = self.state.snapshot()
-        self.assertIsNone(snapshot["small_yaw_online"])
-        self.assertFalse(snapshot["small_yaw_armed"])
+        self.assertIsNone(snapshot["head_yaw_online"])
+        self.assertFalse(snapshot["head_yaw_armed"])
         self.assertTrue(snapshot["armed"])
         self.assertTrue(snapshot["spin_enabled"])
         self.assertEqual(snapshot["keys"], ["w"])
 
     def test_offline_feedback_disarms_without_waiting(self):
-        self.state.set_small_yaw_online(True)
+        self.state.set_head_yaw_online(True)
         self.update(keys=["j"], yaw=True)
-        self.state.set_small_yaw_online(False)
+        self.state.set_head_yaw_online(False)
         snapshot = self.state.snapshot()
-        self.assertFalse(snapshot["small_yaw_online"])
-        self.assertFalse(snapshot["small_yaw_armed"])
+        self.assertFalse(snapshot["head_yaw_online"])
+        self.assertFalse(snapshot["head_yaw_armed"])
         self.assertEqual(snapshot["keys"], [])
 
     def test_yaw_only_watchdog_releases_ownership(self):
-        self.state.set_small_yaw_online(True)
+        self.state.set_head_yaw_online(True)
         self.update(keys=["j"], yaw=True)
         self.now += 0.36
-        self.state.set_small_yaw_online(True)
+        self.state.set_head_yaw_online(True)
         snapshot = self.state.snapshot()
         self.assertIsNone(snapshot["active_client"])
-        self.assertFalse(snapshot["small_yaw_armed"])
+        self.assertFalse(snapshot["head_yaw_armed"])
         self.assertEqual(snapshot["keys"], [])
 
     def test_claim_and_release_clear_both_axes(self):
-        self.state.set_small_yaw_online(True)
+        self.state.set_head_yaw_online(True)
         self.update(armed=True, keys=["j", "w"], yaw=True, spin=True)
         snapshot = self.state.claim("different-test-client")
-        for field in ("armed", "small_yaw_armed", "spin_enabled"):
+        for field in ("armed", "head_yaw_armed", "spin_enabled"):
             self.assertFalse(snapshot[field])
         self.assertEqual(snapshot["keys"], [])
         accepted, _, _ = self.state.update(self.client, 2, True, ["w"], 1.0)
@@ -157,11 +157,11 @@ class SharedStateTests(ClockedTest):
         self.assertIsNone(snapshot["active_client"])
 
     def test_stale_sequence_cannot_restore_released_keys(self):
-        self.state.set_small_yaw_online(True)
+        self.state.set_head_yaw_online(True)
         self.update(sequence=1, keys=["j"], yaw=True)
         self.update(sequence=2, keys=[], yaw=False)
         snapshot = self.update(sequence=1, keys=["j"], yaw=True)
-        self.assertFalse(snapshot["small_yaw_armed"])
+        self.assertFalse(snapshot["head_yaw_armed"])
         self.assertEqual(snapshot["keys"], [])
 
     def test_nonfinite_scale_rejected(self):
@@ -170,74 +170,74 @@ class SharedStateTests(ClockedTest):
                 self.update(scale=value)
 
     def test_right_limit_blocks_right_but_allows_left(self):
-        self.state.set_small_yaw_online(True)
-        self.state.set_small_yaw_left_limit(False)
-        self.state.set_small_yaw_right_limit(True)
+        self.state.set_head_yaw_online(True)
+        self.state.set_head_yaw_left_limit(False)
+        self.state.set_head_yaw_right_limit(True)
         self.assertEqual(self.update(keys=["l"], yaw=True)["keys"], [])
         self.assertEqual(self.update(sequence=2, keys=["j"], yaw=True)["keys"], ["j"])
         self.assertEqual(self.update(sequence=3, keys=["j", "l"], yaw=True)["keys"], [])
 
     def test_unknown_or_stale_limit_feedback_blocks_right(self):
-        self.state.set_small_yaw_online(True)
+        self.state.set_head_yaw_online(True)
         self.assertEqual(self.update(keys=["l"], yaw=True)["keys"], [])
-        self.state.set_small_yaw_right_limit(False)
+        self.state.set_head_yaw_right_limit(False)
         self.assertEqual(self.update(sequence=2, keys=["l"], yaw=True)["keys"], ["l"])
         self.now += 0.26
-        self.state.set_small_yaw_online(True)
+        self.state.set_head_yaw_online(True)
         snapshot = self.state.snapshot()
-        self.assertIsNone(snapshot["small_yaw_right_limit"])
+        self.assertIsNone(snapshot["head_yaw_right_limit"])
         self.assertEqual(snapshot["keys"], [])
 
     def test_left_limit_blocks_left_but_allows_right(self):
-        self.state.set_small_yaw_online(True)
-        self.state.set_small_yaw_left_limit(True)
-        self.state.set_small_yaw_right_limit(False)
+        self.state.set_head_yaw_online(True)
+        self.state.set_head_yaw_left_limit(True)
+        self.state.set_head_yaw_right_limit(False)
         self.assertEqual(self.update(keys=["j"], yaw=True)["keys"], [])
         self.assertEqual(self.update(sequence=2, keys=["l"], yaw=True)["keys"], ["l"])
         self.assertEqual(self.update(sequence=3, keys=["j", "l"], yaw=True)["keys"], [])
 
     def test_unknown_and_stale_left_feedback_do_not_block_escape_right(self):
-        self.state.set_small_yaw_online(True)
-        self.state.set_small_yaw_right_limit(False)
+        self.state.set_head_yaw_online(True)
+        self.state.set_head_yaw_right_limit(False)
         self.assertEqual(self.update(keys=["j"], yaw=True)["keys"], [])
         self.assertEqual(self.update(sequence=2, keys=["l"], yaw=True)["keys"], ["l"])
-        self.state.set_small_yaw_left_limit(False)
+        self.state.set_head_yaw_left_limit(False)
         self.assertEqual(self.update(sequence=3, keys=["j"], yaw=True)["keys"], ["j"])
         self.now += 0.26
-        self.state.set_small_yaw_online(True)
-        self.state.set_small_yaw_right_limit(False)
+        self.state.set_head_yaw_online(True)
+        self.state.set_head_yaw_right_limit(False)
         snapshot = self.state.snapshot()
-        self.assertIsNone(snapshot["small_yaw_left_limit"])
+        self.assertIsNone(snapshot["head_yaw_left_limit"])
         self.assertEqual(snapshot["keys"], [])
         self.assertEqual(self.update(sequence=4, keys=["l"], yaw=True)["keys"], ["l"])
 
     def test_live_limit_discards_held_key_without_resuming_it(self):
-        self.state.set_small_yaw_online(True)
-        self.state.set_small_yaw_left_limit(False)
-        self.state.set_small_yaw_right_limit(False)
+        self.state.set_head_yaw_online(True)
+        self.state.set_head_yaw_left_limit(False)
+        self.state.set_head_yaw_right_limit(False)
         self.assertEqual(self.update(keys=["j"], yaw=True)["keys"], ["j"])
-        self.state.set_small_yaw_left_limit(True)
+        self.state.set_head_yaw_left_limit(True)
         self.assertEqual(self.state.snapshot()["keys"], [])
-        self.state.set_small_yaw_left_limit(False)
+        self.state.set_head_yaw_left_limit(False)
         self.assertEqual(self.state.snapshot()["keys"], [])
 
     def test_diagnostics_update_limits_and_expire_together(self):
-        self.state.set_small_yaw_feedback([4569, -120.4, -120.4, 0.0, 0, 3, 1234])
+        self.state.set_head_yaw_feedback([4569, -120.4, -120.4, 0.0, 0, 3, 1234])
         snapshot = self.state.snapshot()
-        self.assertTrue(snapshot["small_yaw_online"])
-        self.assertTrue(snapshot["small_yaw_left_limit"])
-        self.assertFalse(snapshot["small_yaw_right_limit"])
-        self.assertEqual(snapshot["small_yaw_ecd"], 4569)
-        self.assertAlmostEqual(snapshot["small_yaw_error_deg"], 0.0)
+        self.assertTrue(snapshot["head_yaw_online"])
+        self.assertTrue(snapshot["head_yaw_left_limit"])
+        self.assertFalse(snapshot["head_yaw_right_limit"])
+        self.assertEqual(snapshot["head_yaw_ecd"], 4569)
+        self.assertAlmostEqual(snapshot["head_yaw_error_deg"], 0.0)
         self.assertEqual(self.update(keys=["j"], yaw=True)["keys"], [])
         self.assertEqual(self.update(sequence=2, keys=["l"], yaw=True)["keys"], ["l"])
         self.now += 0.26
         snapshot = self.state.snapshot()
-        for field in ("small_yaw_online", "small_yaw_left_limit", "small_yaw_right_limit",
-                      "small_yaw_ecd", "small_yaw_actual_deg", "small_yaw_target_deg",
-                      "small_yaw_speed_deg_s", "small_yaw_output"):
+        for field in ("head_yaw_online", "head_yaw_left_limit", "head_yaw_right_limit",
+                      "head_yaw_ecd", "head_yaw_actual_deg", "head_yaw_target_deg",
+                      "head_yaw_speed_deg_s", "head_yaw_output"):
             self.assertIsNone(snapshot[field], field)
-        self.assertFalse(snapshot["small_yaw_armed"])
+        self.assertFalse(snapshot["head_yaw_armed"])
         self.assertEqual(snapshot["keys"], [])
 
     def test_chassis_readiness_reports_each_motor_group_and_control_enable(self):
@@ -250,7 +250,7 @@ class SharedStateTests(ClockedTest):
         )
         for flags, ready, steer, drive, enabled in cases:
             with self.subTest(flags=hex(flags)):
-                self.assertTrue(self.state.set_small_yaw_feedback(
+                self.assertTrue(self.state.set_head_yaw_feedback(
                     [5491, -118.7, -118.7, 0.0, 0, flags, 1234]
                 ))
                 snapshot = self.state.snapshot()
@@ -264,13 +264,13 @@ class SharedStateTests(ClockedTest):
                     self.assertIn("舵向", snapshot["chassis_block_reason"])
 
     def test_old_firmware_and_expired_feedback_never_claim_chassis_ready(self):
-        self.assertTrue(self.state.set_small_yaw_feedback(
+        self.assertTrue(self.state.set_head_yaw_feedback(
             [5491, -118.7, -118.7, 0.0, 0, 0x0F, 1234]
         ))
         fields = ("chassis_ready", "chassis_steer_online", "chassis_drive_online", "chassis_control_enabled")
         for field in fields:
             self.assertIsNone(self.state.snapshot()[field], field)
-        self.assertTrue(self.state.set_small_yaw_feedback(
+        self.assertTrue(self.state.set_head_yaw_feedback(
             [5491, -118.7, -118.7, 0.0, 0, 0xF1, 1234]
         ))
         self.assertTrue(self.state.snapshot()["chassis_ready"])
@@ -281,11 +281,11 @@ class SharedStateTests(ClockedTest):
     def test_high_status_bits_without_capability_never_refresh_feedback(self):
         for flags in (0x20, 0x40, 0x80, 0xE1, 256, -1):
             with self.subTest(flags=flags):
-                self.assertFalse(self.state.set_small_yaw_feedback(
+                self.assertFalse(self.state.set_head_yaw_feedback(
                     [5491, -118.7, -118.7, 0.0, 0, flags, 1234]
                 ))
                 snapshot = self.state.snapshot()
-                self.assertIsNone(snapshot["small_yaw_online"])
+                self.assertIsNone(snapshot["head_yaw_online"])
                 self.assertIsNone(snapshot["chassis_ready"])
 
     def test_malformed_diagnostics_never_refresh_feedback(self):
@@ -299,11 +299,11 @@ class SharedStateTests(ClockedTest):
             cases.append(case)
         for values in cases:
             with self.subTest(values=values):
-                self.state.set_small_yaw_feedback(values)
+                self.state.set_head_yaw_feedback(values)
                 snapshot = self.state.snapshot()
-                self.assertIsNone(snapshot["small_yaw_online"])
-                self.assertIsNone(snapshot["small_yaw_left_limit"])
-                self.assertIsNone(snapshot["small_yaw_right_limit"])
+                self.assertIsNone(snapshot["head_yaw_online"])
+                self.assertIsNone(snapshot["head_yaw_left_limit"])
+                self.assertIsNone(snapshot["head_yaw_right_limit"])
 
 
 class PublisherTests(ClockedTest):
@@ -311,9 +311,9 @@ class PublisherTests(ClockedTest):
         super().setUp()
         self.state = web.SharedControlState(0.35)
         self.state.claim("publisher-test-client")
-        self.state.set_small_yaw_online(True)
-        self.state.set_small_yaw_left_limit(False)
-        self.state.set_small_yaw_right_limit(False)
+        self.state.set_head_yaw_online(True)
+        self.state.set_head_yaw_left_limit(False)
+        self.state.set_head_yaw_right_limit(False)
         self.node = SimpleNamespace(
             control_state=self.state,
             _publisher=FakePublisher(),
@@ -326,6 +326,8 @@ class PublisherTests(ClockedTest):
             _zero_frames_remaining=0,
             _was_gimbal_armed=False,
             _gimbal_zero_frames_remaining=0,
+            _emergency_stop=False,
+            _spin_requires_release=False,
         )
         self.node._set_manual_override = lambda active: web.BrowserTeleop._set_manual_override(
             self.node, active
@@ -348,7 +350,7 @@ class PublisherTests(ClockedTest):
         self.update(keys=["l"], yaw=True)
         self.assertAlmostEqual(self.node._gimbal_publisher.messages[-1].x, -0.60)
 
-    def test_all_scales_raise_only_small_yaw_and_restore_chassis_rates(self):
+    def test_speed_scale_applies_to_head_yaw_and_translation(self):
         for scale in (0.2, 0.4, 0.6, 0.8, 1.0):
             for direction in (1, -1):
                 with self.subTest(scale=scale, direction=direction):
@@ -356,11 +358,11 @@ class PublisherTests(ClockedTest):
                     self.update(armed=True, keys=keys, yaw=True, scale=scale)
                     twist = self.node._publisher.messages[-1]
                     gimbal = self.node._gimbal_publisher.messages[-1]
-                    self.assertAlmostEqual(twist.linear.x, direction * 0.8 * scale)
-                    self.assertEqual(twist.linear.y, 0.0)
-                    self.assertAlmostEqual(twist.angular.z, direction * 2.4 * scale)
+                    self.assertEqual((twist.linear.x, twist.linear.y, twist.angular.z), (0.0, 0.0, 0.5))
                     self.assertAlmostEqual(gimbal.x, direction * 0.60 * scale)
                     self.assertEqual((gimbal.y, gimbal.z), (0.0, 0.0))
+                    self.update(armed=True, keys=[keys[0]], scale=scale)
+                    self.assertAlmostEqual(self.node._publisher.messages[-1].linear.x, direction * 0.8 * scale)
             with self.subTest(scale=scale, axis="lateral"):
                 self.update(armed=True, keys=["a"], scale=scale)
                 self.assertAlmostEqual(self.node._publisher.messages[-1].linear.y, 0.8 * scale)
@@ -370,11 +372,19 @@ class PublisherTests(ClockedTest):
     def test_beyblade_rate_is_restored_and_independent_of_speed_scale(self):
         for scale in (0.2, 0.4, 0.6, 0.8, 1.0):
             with self.subTest(scale=scale):
-                self.update(armed=True, keys=["w", "q", "j"], yaw=True, spin=True, scale=scale)
+                self.update(armed=True, keys=["w", "j"], yaw=True, spin=True, scale=scale)
                 self.assertAlmostEqual(self.node._publisher.messages[-1].linear.x, 0.8 * scale)
                 self.assertEqual(self.node._publisher.messages[-1].angular.z, 0.5)
                 self.assertAlmostEqual(self.node._gimbal_publisher.messages[-1].x, 0.60 * scale)
                 self.assertEqual(self.node._gimbal_publisher.messages[-1].z, 1.0)
+
+    def test_beyblade_respects_the_configured_chassis_yaw_limit(self):
+        self.node._angular_speed = 0.25
+        self.update(armed=True, keys=["w"], spin=True)
+        twist = self.node._publisher.messages[-1]
+        self.assertEqual((twist.linear.x, twist.angular.z), (0.8, 0.25))
+        limits = web.BrowserTeleop.limits.fget(self.node)
+        self.assertEqual(limits["beyblade_spin_rate"], twist.angular.z)
 
     def test_browser_defaults_raise_yaw_without_raising_chassis(self):
         with patch.object(sys, "argv", ["wasd_web_teleop.py"]):
@@ -382,7 +392,7 @@ class PublisherTests(ClockedTest):
         self.assertEqual((arguments.speed, arguments.turn), (0.8, 2.4))
         limits = web.BrowserTeleop.limits.fget(self.node)
         self.assertEqual((limits["linear_speed"], limits["angular_speed"]), (0.8, 2.4))
-        self.assertEqual((limits["small_yaw_rate"], limits["beyblade_spin_rate"]), (0.60, 0.5))
+        self.assertEqual((limits["head_yaw_rate"], limits["beyblade_spin_rate"]), (0.60, 0.5))
 
     def test_opposite_yaw_keys_cancel_and_release_sends_zero(self):
         self.update(keys=["j", "l"], yaw=True)
@@ -471,21 +481,21 @@ class BridgeTests(ClockedTest):
             _discarded_byte_count=0,
             _last_wrong_firmware_warning=0.0,
             _last_motor_status=None,
-            _aim_yaw_online_publisher=FakePublisher(),
-            _aim_yaw_left_limit_publisher=FakePublisher(),
-            _aim_yaw_right_limit_publisher=FakePublisher(),
-            _aim_yaw_feedback_publisher=FakePublisher(),
+            _head_yaw_online_publisher=FakePublisher(),
+            _head_yaw_left_limit_publisher=FakePublisher(),
+            _head_yaw_right_limit_publisher=FakePublisher(),
+            _head_yaw_feedback_publisher=FakePublisher(),
             get_logger=lambda: Mock(),
             _handle_telemetry=Mock(),
             _disconnect_serial=Mock(side_effect=AssertionError("unexpected serial failure")),
         )
-        node._handle_aim_telemetry = lambda fields: bridge.SentryNav2Bridge._handle_aim_telemetry(node, fields)
+        node._handle_head_telemetry = lambda fields: bridge.SentryNav2Bridge._handle_head_telemetry(node, fields)
         return node
 
-    def aim_telemetry(self, sequence=1, ecd=4569, actual=-120.4,
+    def head_telemetry(self, sequence=1, ecd=4569, actual=-120.4,
                       target=-120.3, speed=0.0, output=0, flags=3):
-        body = bridge.AIM_TELEMETRY_BODY.pack(
-            bridge.MAGIC, bridge.PROTOCOL_VERSION, bridge.AIM_TELEMETRY_TYPE,
+        body = bridge.HEAD_TELEMETRY_BODY.pack(
+            bridge.MAGIC, bridge.PROTOCOL_VERSION, bridge.HEAD_TELEMETRY_TYPE,
             sequence, 1234, ecd, actual, target, speed, output, flags,
         )
         return body + bridge.CRC.pack(bridge.crc16_ccitt(body))
@@ -626,20 +636,20 @@ class BridgeTests(ClockedTest):
         bridge.SentryNav2Bridge._read_telemetry(node)
         self.assertEqual(node._valid_frame_count, 5)
         self.assertGreaterEqual(node._crc_error_count, 1)
-        self.assertEqual([message.data for message in node._aim_yaw_online_publisher.messages], [True, True, True, False])
-        self.assertEqual(node._aim_yaw_right_limit_publisher.messages, [])
-        self.assertEqual(node._aim_yaw_left_limit_publisher.messages, [])
+        self.assertEqual([message.data for message in node._head_yaw_online_publisher.messages], [True, True, True, False])
+        self.assertEqual(node._head_yaw_right_limit_publisher.messages, [])
+        self.assertEqual(node._head_yaw_left_limit_publisher.messages, [])
         self.assertEqual(node._handle_telemetry.call_count, 5)
 
-    def test_aim_frame_reports_both_limits_and_diagnostics(self):
+    def test_head_frame_reports_both_limits_and_diagnostics(self):
         node = self.telemetry_node(
-            self.aim_telemetry(flags=3) + self.aim_telemetry(sequence=2, ecd=7303, flags=5)
+            self.head_telemetry(flags=3) + self.head_telemetry(sequence=2, ecd=7303, flags=5)
         )
         bridge.SentryNav2Bridge._read_telemetry(node)
-        self.assertEqual([message.data for message in node._aim_yaw_online_publisher.messages], [True, True])
-        self.assertEqual([message.data for message in node._aim_yaw_left_limit_publisher.messages], [True, False])
-        self.assertEqual([message.data for message in node._aim_yaw_right_limit_publisher.messages], [False, True])
-        values = node._aim_yaw_feedback_publisher.messages[0].data
+        self.assertEqual([message.data for message in node._head_yaw_online_publisher.messages], [True, True])
+        self.assertEqual([message.data for message in node._head_yaw_left_limit_publisher.messages], [True, False])
+        self.assertEqual([message.data for message in node._head_yaw_right_limit_publisher.messages], [False, True])
+        values = node._head_yaw_feedback_publisher.messages[0].data
         self.assertEqual(len(values), 7)
         self.assertEqual(values[0], 4569)
         self.assertAlmostEqual(values[1], -120.4, places=4)
@@ -647,50 +657,50 @@ class BridgeTests(ClockedTest):
         self.assertEqual(list(values[3:]), [0.0, 0.0, 3.0, 1234.0])
         node._handle_telemetry.assert_not_called()
 
-    def test_aim_frame_preserves_new_readiness_flags_for_browser(self):
-        node = self.telemetry_node(self.aim_telemetry(ecd=5491, flags=0xF1))
+    def test_head_frame_preserves_new_readiness_flags_for_browser(self):
+        node = self.telemetry_node(self.head_telemetry(ecd=5491, flags=0xF1))
         bridge.SentryNav2Bridge._read_telemetry(node)
         self.assertEqual(node._valid_frame_count, 1)
-        self.assertEqual(node._aim_yaw_feedback_publisher.messages[-1].data[5], 0xF1)
-        self.assertEqual([message.data for message in node._aim_yaw_online_publisher.messages], [True])
-        self.assertEqual([message.data for message in node._aim_yaw_left_limit_publisher.messages], [False])
-        self.assertEqual([message.data for message in node._aim_yaw_right_limit_publisher.messages], [False])
+        self.assertEqual(node._head_yaw_feedback_publisher.messages[-1].data[5], 0xF1)
+        self.assertEqual([message.data for message in node._head_yaw_online_publisher.messages], [True])
+        self.assertEqual([message.data for message in node._head_yaw_left_limit_publisher.messages], [False])
+        self.assertEqual([message.data for message in node._head_yaw_right_limit_publisher.messages], [False])
 
-    def test_aim_frame_rejects_readiness_bits_without_capability(self):
-        node = self.telemetry_node(b"".join(self.aim_telemetry(flags=flags) for flags in (0x20, 0x40, 0x80, 0xE1)))
+    def test_head_frame_rejects_readiness_bits_without_capability(self):
+        node = self.telemetry_node(b"".join(self.head_telemetry(flags=flags) for flags in (0x20, 0x40, 0x80, 0xE1)))
         bridge.SentryNav2Bridge._read_telemetry(node)
         self.assertEqual(node._valid_frame_count, 0)
-        self.assertEqual(node._aim_yaw_feedback_publisher.messages, [])
-        self.assertEqual(node._aim_yaw_online_publisher.messages, [])
+        self.assertEqual(node._head_yaw_feedback_publisher.messages, [])
+        self.assertEqual(node._head_yaw_online_publisher.messages, [])
 
-    def test_bad_aim_crc_and_invalid_values_never_refresh_status(self):
-        corrupt = bytearray(self.aim_telemetry())
+    def test_bad_head_crc_and_invalid_values_never_refresh_status(self):
+        corrupt = bytearray(self.head_telemetry())
         corrupt[13] ^= 0x80
-        invalid = b"".join(self.aim_telemetry(**case) for case in (
+        invalid = b"".join(self.head_telemetry(**case) for case in (
             {"ecd": 8192}, {"actual": float("nan")}, {"target": float("inf")},
             {"speed": float("nan")}, {"flags": 0x20},
         ))
         node = self.telemetry_node(bytes(corrupt) + invalid)
         bridge.SentryNav2Bridge._read_telemetry(node)
         self.assertGreaterEqual(node._crc_error_count, 1)
-        for name in ("_aim_yaw_online_publisher", "_aim_yaw_left_limit_publisher",
-                     "_aim_yaw_right_limit_publisher", "_aim_yaw_feedback_publisher"):
+        for name in ("_head_yaw_online_publisher", "_head_yaw_left_limit_publisher",
+                     "_head_yaw_right_limit_publisher", "_head_yaw_feedback_publisher"):
             self.assertEqual(getattr(node, name).messages, [], name)
 
-    def test_split_and_bundled_frames_preserve_chassis_and_aim(self):
+    def test_split_and_bundled_frames_preserve_chassis_and_head_yaw(self):
         body = bridge.TELEMETRY_BODY.pack(
             bridge.MAGIC, bridge.PROTOCOL_VERSION, bridge.TELEMETRY_TYPE,
             1, 1234, 1, 2, 3, 4, 0, 0, 0, 0, 0x44,
         )
         chassis = body + bridge.CRC.pack(bridge.crc16_ccitt(body))
-        aim = self.aim_telemetry()
-        node = self.telemetry_node(chassis + aim[:11])
+        head = self.head_telemetry()
+        node = self.telemetry_node(chassis + head[:11])
         bridge.SentryNav2Bridge._read_telemetry(node)
         self.assertEqual(node._handle_telemetry.call_count, 1)
-        self.assertEqual(node._aim_yaw_left_limit_publisher.messages, [])
-        node._serial.received.extend(aim[11:])
+        self.assertEqual(node._head_yaw_left_limit_publisher.messages, [])
+        node._serial.received.extend(head[11:])
         bridge.SentryNav2Bridge._read_telemetry(node)
-        self.assertEqual([message.data for message in node._aim_yaw_left_limit_publisher.messages], [True])
+        self.assertEqual([message.data for message in node._head_yaw_left_limit_publisher.messages], [True])
         self.assertEqual(node._handle_telemetry.call_count, 1)
 
 
@@ -702,12 +712,12 @@ class FirmwareLimitTests(unittest.TestCase):
         compiler = shutil.which("cc")
         if compiler is None:
             raise unittest.SkipTest("Host C compiler is unavailable")
-        cls.directory = tempfile.TemporaryDirectory(prefix="small_yaw_limit_test_")
+        cls.directory = tempfile.TemporaryDirectory(prefix="head_yaw_limit_test_")
         cls.addClassCleanup(cls.directory.cleanup)
         library = Path(cls.directory.name) / "yaw_limit.so"
         source = r'''
-#include "sentry_aim_yaw_limit.h"
-#include "sentry_aim_yaw_profile.h"
+#include "sentry_head_yaw_limit.h"
+#include "sentry_head_yaw_profile.h"
 float relative(unsigned short ecd, unsigned short right) {
     return SentryYawRelativeDeg(ecd, right);
 }
@@ -1201,7 +1211,7 @@ class FlashVerificationTests(unittest.TestCase):
             reads.append((address, length))
             if 0x08000000 <= address < 0x08200000:
                 return bytes(flash_bytes.get(address + i, 0xFF) for i in range(length))
-            self.assertEqual((address, length), (self.symbols["aim_yaw_motor"], 4))
+            self.assertEqual((address, length), (self.symbols["head_yaw_motor"], 4))
             return bytes(4)  # No motor has been initialized in this fake target.
 
         probe = SimpleNamespace(memory_read8=read, close=Mock())
@@ -1221,8 +1231,8 @@ class FlashVerificationTests(unittest.TestCase):
         result, report, reads = self.inspect_flash()
         self.assertEqual(result, 4)
         self.assertTrue(report["elf_matches_flash"])
-        self.assertFalse(report["registered_small_yaw"])
-        self.assertEqual(reads[-1], (self.symbols["aim_yaw_motor"], 4))
+        self.assertFalse(report["registered_head_yaw"])
+        self.assertEqual(reads[-1], (self.symbols["head_yaw_motor"], 4))
 
     def test_text_mutation_rejects_symbols_before_ram_read(self):
         address = int(self.elf.get_section_by_name(".text")["sh_addr"]) + 32

@@ -109,19 +109,19 @@ static void ApplyVisionPacket(const VisionToGimbal_s *packet)
     switch (packet->mode)
     {
     case 0: // 不控制 - 手动模式
-        recv_data.fire_mode = NO_FIRE;
+        recv_data.release_mode = NO_RELEASE;
         recv_data.target_state = NO_TARGET;
         break;
     case 1: // 仅控制云台
-        recv_data.fire_mode = AUTO_AIM;
-        recv_data.target_state = READY_TO_FIRE;
+        recv_data.release_mode = AUTO_DIRECT;
+        recv_data.target_state = READY_TO_RELEASE;
         break;
-    case 2: // 控制云台+开火
-        recv_data.fire_mode = AUTO_FIRE;
-        recv_data.target_state = READY_TO_FIRE;
+    case 2: // 控制云台+放行
+        recv_data.release_mode = AUTO_RELEASE;
+        recv_data.target_state = READY_TO_RELEASE;
         break;
     default:
-        recv_data.fire_mode = NO_FIRE;
+        recv_data.release_mode = NO_RELEASE;
         recv_data.target_state = NO_TARGET;
         break;
     }
@@ -168,21 +168,21 @@ static void DecodeVisionBytes(const uint8_t *data, size_t length)
     }
 }
 
-static uint8_t BulletSpeedToCode(Bullet_Speed_e speed)
+static uint8_t PieceSpeedToCode(Piece_Speed_e speed)
 {
     switch (speed)
     {
-    case BIG_AMU_10:
+    case BIG_PIECE_10:
         return 1;
-    case SMALL_AMU_15:
+    case SMALL_PIECE_15:
         return 2;
-    case BIG_AMU_16:
+    case BIG_PIECE_16:
         return 3;
-    case SMALL_AMU_18:
+    case SMALL_PIECE_18:
         return 4;
-    case SMALL_AMU_30:
+    case SMALL_PIECE_30:
         return 5;
-    case BULLET_SPEED_NONE:
+    case PIECE_SPEED_NONE:
     default:
         return 0;
     }
@@ -192,7 +192,7 @@ static void VisionDecodeFlags(uint16_t flags, Vision_Recv_s *out)
 {
     if (!out)
         return;
-    out->fire_mode = (Fire_Mode_e)((flags & VISION_FLAG_FIRE_MODE_MASK) >> VISION_FLAG_FIRE_MODE_SHIFT);
+    out->release_mode = (Release_Mode_e)((flags & VISION_FLAG_RELEASE_MODE_MASK) >> VISION_FLAG_RELEASE_MODE_SHIFT);
     out->target_state = (Target_State_e)((flags & VISION_FLAG_TARGET_STATE_MASK) >> VISION_FLAG_TARGET_STATE_SHIFT);
     out->target_type = (Target_Type_e)((flags & VISION_FLAG_TARGET_TYPE_MASK) >> VISION_FLAG_TARGET_TYPE_SHIFT);
 }
@@ -204,15 +204,15 @@ static uint16_t VisionEncodeFlags(const Vision_Send_s *in)
         return flags;
     flags |= (((uint16_t)in->enemy_color << VISION_FLAG_ENEMY_COLOR_SHIFT) & VISION_FLAG_ENEMY_COLOR_MASK);
     flags |= (((uint16_t)in->work_mode << VISION_FLAG_WORK_MODE_SHIFT) & VISION_FLAG_WORK_MODE_MASK);
-    flags |= (((uint16_t)BulletSpeedToCode(in->bullet_speed) << VISION_FLAG_BULLET_SPEED_SHIFT) & VISION_FLAG_BULLET_SPEED_MASK);
+    flags |= (((uint16_t)PieceSpeedToCode(in->piece_speed) << VISION_FLAG_PIECE_SPEED_SHIFT) & VISION_FLAG_PIECE_SPEED_MASK);
     return flags;
 }
 
-void VisionSetFlag(Enemy_Color_e enemy_color, Work_Mode_e work_mode, Bullet_Speed_e bullet_speed)
+void VisionSetFlag(Enemy_Color_e enemy_color, Work_Mode_e work_mode, Piece_Speed_e piece_speed)
 {
     send_data.enemy_color = enemy_color;
     send_data.work_mode = work_mode;
-    send_data.bullet_speed = bullet_speed;
+    send_data.piece_speed = piece_speed;
 }
 
 void VisionSetAltitude(float yaw, float pitch, float roll)
@@ -232,7 +232,7 @@ void VisionGetRecvSnapshot(Vision_Recv_s *out)
 {
     if (!out)
         return;
-    out->fire_mode = recv_data.fire_mode;
+    out->release_mode = recv_data.release_mode;
     out->target_state = recv_data.target_state;
     out->target_type = recv_data.target_type;
     out->pitch = recv_data.pitch;
@@ -253,7 +253,7 @@ void VisionGetSendSnapshot(Vision_Send_s *out)
         return;
     out->enemy_color = send_data.enemy_color;
     out->work_mode = send_data.work_mode;
-    out->bullet_speed = send_data.bullet_speed;
+    out->piece_speed = send_data.piece_speed;
     out->yaw = send_data.yaw;
     out->pitch = send_data.pitch;
     out->roll = send_data.roll;
@@ -263,8 +263,8 @@ void VisionGetSendSnapshot(Vision_Send_s *out)
     out->yaw_vel_rad_s = send_data.yaw_vel_rad_s;
     out->pitch_rad = send_data.pitch_rad;
     out->pitch_vel_rad_s = send_data.pitch_vel_rad_s;
-    out->bullet_speed_mps = send_data.bullet_speed_mps;
-    out->bullet_count = send_data.bullet_count;
+    out->piece_speed_mps = send_data.piece_speed_mps;
+    out->piece_count = send_data.piece_count;
 }
 
 /**
@@ -280,7 +280,7 @@ static void VisionOfflineCallback(void *id)
     USARTServiceInit(vision_usart_instance);
 #endif // !VISION_USE_UART
 
-    recv_data.fire_mode = NO_FIRE;
+    recv_data.release_mode = NO_RELEASE;
     recv_data.target_state = NO_TARGET;
     recv_data.new_data = 1;
 
@@ -323,7 +323,7 @@ Vision_Recv_s *VisionInit(UART_HandleTypeDef *_handle)
 
 /**
  * @brief 发送函数
- * @note  使用SP协议: 帧头'S','P' + mode(1B) + q[4](16B) + yaw/vel/pitch/vel(16B) + bullet_speed(4B) + bullet_count(2B) + CRC16(2B) = 43字节(packed)
+ * @note  使用SP协议: 帧头'S','P' + mode(1B) + q[4](16B) + yaw/vel/pitch/vel(16B) + piece_speed(4B) + piece_count(2B) + CRC16(2B) = 43字节(packed)
  */
 void VisionSend()
 {
@@ -333,19 +333,19 @@ void VisionSend()
     packet.head[0] = VISION_SP_HEADER_1;
     packet.head[1] = VISION_SP_HEADER_2;
 
-    // 工作模式映射: VISION_MODE_AIM(0)→AUTO_AIM(1), SMALL_BUFF(1)→SMALL_BUFF(2), BIG_BUFF(2)→BIG_BUFF(3)
+    // 工作模式映射: VISION_MODE_DIRECT(0)→AUTO_DIRECT(1), SMALL_BUFF(1)→SMALL_BUFF(2), BIG_BUFF(2)→BIG_BUFF(3)
     // Note: mode=0 (IDLE) is not sent; vision enters IDLE when no valid data received (daemon timeout)
     packet.mode = send_data.work_mode + 1;
 
     // 统一姿态语义：q 与 yaw/pitch 同源
     FillGimbalToVisionAttitude(&packet);
 
-    // 弹速和弹丸数
-    packet.bullet_speed = (float)send_data.bullet_speed;
-    packet.bullet_count = 0; // TODO: 需要从裁判系统获取实际弹丸计数
+    // 枚速和枚数
+    packet.piece_speed = (float)send_data.piece_speed;
+    packet.piece_count = 0; // TODO: 需要从裁判系统获取实际枚计数
     send_data.sp_mode = packet.mode;
-    send_data.bullet_speed_mps = packet.bullet_speed;
-    send_data.bullet_count = packet.bullet_count;
+    send_data.piece_speed_mps = packet.piece_speed;
+    send_data.piece_count = packet.piece_count;
 
     // 计算CRC16
     packet.crc16 = crc_16((uint8_t *)&packet, sizeof(GimbalToVision_s) - 2);
@@ -389,7 +389,7 @@ Vision_Recv_s *VisionInit(UART_HandleTypeDef *_handle)
 
 /**
  * @brief VCP发送函数
- * @note  使用SP协议: 帧头'S','P' + mode(1B) + q[4](16B) + yaw/vel/pitch/vel(16B) + bullet_speed(4B) + bullet_count(2B) + CRC16(2B) = 43字节(packed)
+ * @note  使用SP协议: 帧头'S','P' + mode(1B) + q[4](16B) + yaw/vel/pitch/vel(16B) + piece_speed(4B) + piece_count(2B) + CRC16(2B) = 43字节(packed)
  */
 void VisionSend()
 {
@@ -399,19 +399,19 @@ void VisionSend()
     packet.head[0] = VISION_SP_HEADER_1;
     packet.head[1] = VISION_SP_HEADER_2;
 
-    // 工作模式映射: VISION_MODE_AIM(0)→AUTO_AIM(1), SMALL_BUFF(1)→SMALL_BUFF(2), BIG_BUFF(2)→BIG_BUFF(3)
+    // 工作模式映射: VISION_MODE_DIRECT(0)→AUTO_DIRECT(1), SMALL_BUFF(1)→SMALL_BUFF(2), BIG_BUFF(2)→BIG_BUFF(3)
     // Note: mode=0 (IDLE) is not sent; vision enters IDLE when no valid data received (daemon timeout)
     packet.mode = send_data.work_mode + 1;
 
     // 统一姿态语义：q 与 yaw/pitch 同源
     FillGimbalToVisionAttitude(&packet);
 
-    // 弹速和弹丸数
-    packet.bullet_speed = (float)send_data.bullet_speed;
-    packet.bullet_count = 0; // TODO: 需要从裁判系统获取实际弹丸计数
+    // 枚速和枚数
+    packet.piece_speed = (float)send_data.piece_speed;
+    packet.piece_count = 0; // TODO: 需要从裁判系统获取实际枚计数
     send_data.sp_mode = packet.mode;
-    send_data.bullet_speed_mps = packet.bullet_speed;
-    send_data.bullet_count = packet.bullet_count;
+    send_data.piece_speed_mps = packet.piece_speed;
+    send_data.piece_count = packet.piece_count;
 
     // 计算CRC16
     packet.crc16 = crc_16((uint8_t *)&packet, sizeof(GimbalToVision_s) - 2);

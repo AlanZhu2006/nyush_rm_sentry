@@ -89,8 +89,8 @@ static void JudgeReadData(uint8_t *buff)
 				case ID_robot_hurt: // 0x0206
 					memcpy(&referee_info.RobotHurt, (buff + DATA_Offset), LEN_robot_hurt);
 					break;
-				case ID_shoot_data: // 0x0207
-					memcpy(&referee_info.ShootData, (buff + DATA_Offset), LEN_shoot_data);
+				case ID_feed_data: // 0x0207
+					memcpy(&referee_info.FeedData, (buff + DATA_Offset), LEN_feed_data);
 					break;
 				case ID_student_interactive: // 0x0301   syhtodo接收代码未测试
 					memcpy(&referee_info.ReceiveData, (buff + DATA_Offset), LEN_receive_data);

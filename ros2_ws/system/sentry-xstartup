@@ -1,3 +1,9 @@
 #!/usr/bin/env bash
 unset SESSION_MANAGER DBUS_SESSION_BUS_ADDRESS
+
+# Let alan's local RViz processes use this VNC desktop after it restarts.
+if id -u alan >/dev/null 2>&1; then
+  /usr/bin/xhost +SI:localuser:alan >/dev/null
+fi
+
 exec /usr/bin/dbus-run-session -- /usr/bin/startxfce4

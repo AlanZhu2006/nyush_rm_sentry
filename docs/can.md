@@ -189,7 +189,7 @@ if (rx.IDE==CAN_ID_STD && rx.DLC==8 && rx.StdId>=0x205 && rx.StdId<=0x20B) {
 
 ---
 
-## C620 + M3508 Motor (Chassis/Shooter)
+## C620 + M3508 Motor (Chassis/Feed)
 
 M3508 motors require an external C620 speed controller (ESC).
 
@@ -202,7 +202,7 @@ M3508 motors require an external C620 speed controller (ESC).
 - Stall torque: 3.0 N·m (at stall current 20A)
 - Built-in reduction ratio: 19:1 (3591:187 internally)
 - Encoder resolution: 8192 counts/revolution (13-bit, after reduction)
-- Common use: Chassis wheels, friction wheels, feed motor
+- Common use: Chassis wheels, roller wheels, feed motor
 
 **C620 ESC Specifications:**
 - Input voltage: 12-24V DC (typically 24V)
@@ -385,7 +385,7 @@ if (rx.IDE==CAN_ID_STD && rx.DLC==8 && rx.StdId>=0x201 && rx.StdId<=0x208) {
 **Control Loop Timing:**
 - Send control commands at consistent intervals
 - GM6020: 200-500 Hz recommended for smooth gimbal control
-- C620: 100-200 Hz sufficient for chassis/shooter
+- C620: 100-200 Hz sufficient for chassis/feed
 - Monitor CAN bus utilization (don't saturate the bus)
 - Formula: Bus load ≈ (# of devices) × (control frequency) × (frame size)
 

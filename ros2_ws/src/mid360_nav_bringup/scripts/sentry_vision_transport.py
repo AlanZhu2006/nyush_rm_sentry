@@ -2,7 +2,7 @@
 """Bounded shared SP/nav USB transport; deliberately independent of ROS/serial.
 
 SP29: <2sB6fH (yaw,yaw rate,yaw accel,pitch,pitch rate,pitch accel).
-SP43: <2sB9fHH (wxyz,yaw,yaw rate,pitch,pitch rate,bullet speed,count,crc).
+SP43: <2sB9fHH (wxyz,yaw,yaw rate,pitch,pitch rate,piece speed,count,crc).
 SC12: <2sBBBBHHH (version,caps,flags,last mode,accepted,rejected,crc).
 SP angles retain legacy right/up signs; this bridge performs no conversion.
 """
@@ -102,8 +102,8 @@ class MixedParser:
                 elif header == b'\xa5\x5a' and not self.commands:
                     if len(self.buffer) < 4: break
                     packet_type = self.buffer[3]
-                    if self.buffer[2] == 1 and packet_type in (0x81, 0x82):
-                        size, kind = 29, ('nav' if packet_type == 0x81 else 'aim')
+                    if self.buffer[2] == 1 and packet_type in (0x81, 0x82, 0x83):
+                        size, kind = 29, {0x81: 'nav', 0x82: 'head', 0x83: 'health'}[packet_type]
                 if not size:
                     self._consume(1); self.discarded += 1; continue
                 if len(self.buffer) < size: break
@@ -158,6 +158,7 @@ class SharedVisionTransport:
     def __init__(self, path='/tmp/nyush-rm-sentry-vision'):
         self.path = path; self.master = None; self.inode = None
         self.tx = TxQueue(); self.output = TxQueue()
+        self.pty_restarts = 0
         self.parser = MixedParser(); self.commands = MixedParser(True)
         self.status = None; self.status_time = None; self.telemetry_time = None
         self.work_mode = None
@@ -275,6 +276,20 @@ class SharedVisionTransport:
             self.commands.clear()
             self.release(now)
         try: self.output.flush(lambda data: os.write(self.master, data), now)
+        except TimeoutError:
+            # Nobody is draining the PTY (no vision client, or a stuck one), so a
+            # frame stayed half written. That is a vision-link fault: rebuild only
+            # the PTY. Letting it propagate used to drop the MCU USB link too,
+            # every ~19 s whenever no vision client was running.
+            self._restart_pty(now)
         except OSError as error:
             if error.errno != errno.EIO: raise
             self.output.clear(); self.release(now)
+
+    def _restart_pty(self, now):
+        self.release(now)
+        self.close(); self.output.clear(); self.commands.clear()
+        self.client_seen = False
+        self.command_time = self.command_fragment_time = None
+        self.pty_restarts += 1
+        self._create()

@@ -187,42 +187,42 @@ typedef enum
     GIMBAL_GYRO_MODE,      // 云台陀螺仪反馈模式,反馈值为陀螺仪pitch,total_yaw_angle,底盘可以为小陀螺和跟随模式
 } gimbal_mode_e;
 
-// 发射模式设置
+// 供弹模式设置
 typedef enum
 {
-    SHOOT_OFF = 0,
-    SHOOT_ON,
-} shoot_mode_e;
+    FEED_OFF = 0,
+    FEED_ON,
+} feed_mode_e;
 typedef enum
 {
-    FRICTION_OFF = 0, // 摩擦轮关闭
-    FRICTION_ON,      // 摩擦轮开启
-} friction_mode_e;
+    ROLLER_OFF = 0, // 滚轮关闭
+    ROLLER_ON,      // 滚轮开启
+} roller_mode_e;
 
 typedef enum
 {
-    LID_OPEN = 0, // 弹舱盖打开
-    LID_CLOSE,    // 弹舱盖关闭
-} lid_mode_e;
+    HATCH_OPEN = 0, // 舱盖打开
+    HATCH_CLOSE,    // 舱盖关闭
+} hatch_mode_e;
 
 typedef enum
 {
-    LOAD_STOP = 0,  // 停止发射
+    LOAD_STOP = 0,  // 停止供弹
     LOAD_REVERSE,   // 反转
-    LOAD_1_BULLET,  // 单发
-    LOAD_3_BULLET,  // 三发
-    LOAD_BURSTFIRE, // 连发
-} loader_mode_e;
+    LOAD_1_PIECE,  // 单次
+    LOAD_3_PIECE,  // 三次
+    LOAD_STREAM, // 连续
+} indexer_mode_e;
 
 typedef enum
 {
-    FIRE_SELECT_SINGLE = 0,
-    FIRE_SELECT_TRIPLE,
-    FIRE_SELECT_AUTO,
-} shoot_fire_select_e;
+    CADENCE_SINGLE = 0,
+    CADENCE_TRIPLE,
+    CADENCE_STREAM,
+} feed_cadence_e;
 
-#ifndef VTM_DEFAULT_FIRE_SELECT
-#define VTM_DEFAULT_FIRE_SELECT FIRE_SELECT_SINGLE
+#ifndef VTM_DEFAULT_CADENCE
+#define VTM_DEFAULT_CADENCE CADENCE_SINGLE
 #endif
 
 // 功率限制,从裁判系统获取,是否有必要保留?
@@ -231,7 +231,7 @@ typedef struct
     float chassis_power_mx;
 } Chassis_Power_Data_s;
 
-/* ----------------CMD应用发布的控制数据,应当由gimbal/chassis/shoot订阅---------------- */
+/* ----------------CMD应用发布的控制数据,应当由gimbal/chassis/feed订阅---------------- */
 /**
  * @brief 对于双板情况,遥控器和pc在云台,裁判系统在底盘
  *
@@ -262,19 +262,19 @@ typedef struct
     gimbal_mode_e gimbal_mode;
 } Gimbal_Ctrl_Cmd_s;
 
-// cmd发布的发射控制数据,由shoot订阅
+// cmd发布的供弹控制数据,由feed订阅
 typedef struct
 {
-    shoot_mode_e shoot_mode;
-    loader_mode_e load_mode;
-    lid_mode_e lid_mode;
-    friction_mode_e friction_mode;
-    Bullet_Speed_e bullet_speed; // 弹速枚举
+    feed_mode_e feed_mode;
+    indexer_mode_e load_mode;
+    hatch_mode_e hatch_mode;
+    roller_mode_e roller_mode;
+    Piece_Speed_e piece_speed; // 枚速枚举
     uint8_t rest_heat;
-    float shoot_rate; // 连续发射的射频,unit per s,发/秒
-} Shoot_Ctrl_Cmd_s;
+    float feed_rate; // 连续供弹的供弹速率,unit per s,枚/秒
+} Feed_Ctrl_Cmd_s;
 
-/* ----------------gimbal/shoot/chassis发布的反馈数据----------------*/
+/* ----------------gimbal/feed/chassis发布的反馈数据----------------*/
 /**
  * @brief 由cmd订阅,其他应用也可以根据需要获取.
  *
@@ -290,8 +290,8 @@ typedef struct
     // float real_vy;
     // float real_wz;
 
-    uint8_t rest_heat;           // 剩余枪口热量
-    Bullet_Speed_e bullet_speed; // 弹速限制
+    uint8_t rest_heat;           // 剩余热量
+    Piece_Speed_e piece_speed; // 枚速限制
     Enemy_Color_e enemy_color;   // 0 for blue, 1 for red
     float motor_target_rpm[4];   // 底盘四轮目标转速,LF RF LB RB
     float motor_rpm[4];          // 底盘四轮转速,LF RF LB RB
@@ -324,11 +324,11 @@ typedef struct
 
 typedef struct
 {
-    uint8_t motor_online_bitmap; // bit0: loader, bit1: friction_l, bit2: friction_r
-    float loader_speed_aps;
-    float friction_l_speed_aps;
-    float friction_r_speed_aps;
-} Shoot_Upload_Data_s;
+    uint8_t motor_online_bitmap; // bit0: indexer, bit1: roller_l, bit2: roller_r
+    float indexer_speed_aps;
+    float roller_l_speed_aps;
+    float roller_r_speed_aps;
+} Feed_Upload_Data_s;
 
 #pragma pack() // 开启字节对齐,结束前面的#pragma pack(1)
 

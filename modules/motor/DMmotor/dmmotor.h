@@ -7,6 +7,7 @@
 #include "daemon.h"
 
 #define DM_MOTOR_CNT 4
+#define DM_SPEED_CONTROL_CAN_OFFSET 0x200u
 
 #define DM_P_MIN  (-12.5f)
 #define DM_P_MAX  12.5f
@@ -69,6 +70,8 @@ typedef struct
     uint32_t tx_ok_count;
     uint32_t tx_fail_count;
     uint32_t rx_count;
+    volatile uint32_t esc_id_reply_count;
+    volatile uint16_t esc_id_probe_target;
     uint32_t last_rx_ms;
     uint32_t bootstrap_last_action_ms;
     uint32_t bootstrap_not_before_ms;
@@ -93,6 +96,9 @@ DMMotorInstance *DMMotorInit(Motor_Init_Config_s *config);
 uint8_t DMMotorIsOnline(const DMMotorInstance *motor);
 
 uint8_t DMMotorIsEnabled(const DMMotorInstance *motor);
+
+/* Read ESC_ID through the stopped motor's CAN interface. */
+void DMMotorReadEscId(DMMotorInstance *motor, uint16_t probe_id);
 
 void DMMotorSetRef(DMMotorInstance *motor, float ref);
 

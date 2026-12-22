@@ -14,8 +14,8 @@ typedef struct
 {
     uint32_t timestamp_ms;
     uint8_t capabilities, armed, work_mode;
-    float quaternion[4], yaw, pitch, roll, yaw_rate, pitch_rate, bullet_speed;
-    uint16_t bullet_count;
+    float quaternion[4], yaw, pitch, roll, yaw_rate, pitch_rate, piece_speed;
+    uint16_t piece_count;
 } SentryVisionFeedback_s;
 typedef struct
 {
@@ -36,7 +36,7 @@ uint8_t SentryVisionYawRate(const SentryVisionState_s *state, const SentryVision
                             float relative_deg, float min_deg, float max_deg, int sign, float max_rate_rad_s,
                             uint32_t now_ms, float *rate_rad_s);
 /* Application hooks. Defaults supply no feedback or authority. A board-specific
-   real provider must be configured before any aiming capability is advertised.
+   real provider must be configured before any head capability is advertised.
  */
 uint8_t SentryVisionReadFeedback(SentryVisionFeedback_s *feedback);
 #endif

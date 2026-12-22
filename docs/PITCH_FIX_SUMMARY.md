@@ -15,7 +15,7 @@
 
 ## 📝 Detailed Changes
 
-### Change 1: Fix AUTO_AIM Pitch Sign (Line 500)
+### Change 1: Fix AUTO_DIRECT Pitch Sign (Line 500)
 
 **Before:**
 ```c
@@ -30,7 +30,7 @@ float target_pitch = -(vision_recv_data->pitch * GYRO2GIMBAL_DIR_PITCH);
 
 ---
 
-### Change 2: Fix AUTO_FIRE Pitch Sign (Line 516)
+### Change 2: Fix AUTO_RELEASE Pitch Sign (Line 516)
 
 **Before:**
 ```c
@@ -124,18 +124,18 @@ just flash stlink
 
 ### Step 2: Tracking Test
 1. Place a target in front of the robot
-2. Enable AUTO_AIM mode (fire_mode=1 from vision)
+2. Enable AUTO_DIRECT mode (release_mode=1 from vision)
 3. Observe pitch tracking - should be smooth, no nodding
 
-### Step 3: Shooting Test
-1. Enable AUTO_FIRE mode (fire_mode=2 from vision)
-2. Verify pitch holds steady while shooting
+### Step 3: Feeding Test
+1. Enable AUTO_RELEASE mode (release_mode=2 from vision)
+2. Verify pitch holds steady while feeding
 3. Check for any oscillation under recoil
 
 ### Step 4: Mode Transition Test
-1. Switch between AUTO_AIM, AUTO_FIRE, and NO_FIRE
+1. Switch between AUTO_DIRECT, AUTO_RELEASE, and NO_RELEASE
 2. Verify smooth transitions without jerking
-3. Confirm pitch holds position correctly in NO_FIRE
+3. Confirm pitch holds position correctly in NO_RELEASE
 
 ---
 
@@ -145,13 +145,13 @@ just flash stlink
 - ❌ Visible pitch oscillation (nodding)
 - ❌ Jerky tracking motion
 - ❌ Unstable when switching modes
-- ❌ Poor shooting accuracy
+- ❌ Poor feeding accuracy
 
 ### After Fix
 - ✅ Smooth pitch motion
 - ✅ Stable target tracking
 - ✅ Clean mode transitions
-- ✅ Improved shooting accuracy
+- ✅ Improved feeding accuracy
 
 ---
 
@@ -231,7 +231,7 @@ If you still observe issues after applying all fixes:
 - [ ] Pitch responds to vision commands
 - [ ] No oscillation during tracking
 - [ ] Smooth mode transitions
-- [ ] Stable during shooting
+- [ ] Stable during feeding
 - [ ] Acceptable steady-state accuracy
 
 ---
