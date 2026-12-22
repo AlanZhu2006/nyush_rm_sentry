@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CycloneDDS xmlns="https://cdds.io/config">
+  <Domain Id="any">
+    <General>
+      <!-- Keep high-bandwidth LiDAR/costmap DDS traffic off Wi-Fi and the
+           MID-360 Ethernet NIC when ROS_LOCALHOST_ONLY=1 is active. -->
+      <AllowMulticast>false</AllowMulticast>
+    </General>
+    <Discovery>
+      <ParticipantIndex>auto</ParticipantIndex>
+      <!-- Full stack (Foxglove + Dual MID-360 + Nav2 + WASD + CLI tools) can
+           exceed Cyclone's default limit of 9 (and even 31). -->
+      <MaxAutoParticipantIndex>64</MaxAutoParticipantIndex>
+      <Peers>
+        <Peer Address="127.0.0.1"/>
+      </Peers>
+    </Discovery>
+  </Domain>
+</CycloneDDS>

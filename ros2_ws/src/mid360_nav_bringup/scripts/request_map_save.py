@@ -14,6 +14,7 @@ from std_srvs.srv import Trigger
 DISCOVERY_SECONDS = 5.0
 DUAL_PREFERENCE_SECONDS = 0.5
 PARAMETER_SECONDS = 5.0
+SAVE_TIMEOUT_SECONDS = 60.0
 
 
 class MapSaveError(RuntimeError):
@@ -109,6 +110,7 @@ def request_map_save(node, expected_path):
     # The file transaction must not roll back while that writer is still active.
     response = await_response(
         node, service.call_async(Trigger.Request()), f'from {writer} after requesting the PCD',
+        deadline=time.monotonic() + SAVE_TIMEOUT_SECONDS,
     )
     if not response.success:
         raise MapSaveError(response.message or f'{writer} reported that the map was not saved.')

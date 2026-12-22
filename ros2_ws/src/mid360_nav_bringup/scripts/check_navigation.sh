@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+script_real_dir="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)"
+ros_env_script="$(cd -- "$script_real_dir/../../.." 2>/dev/null && pwd)/system/ros_env.sh"
+if [ -r "$ros_env_script" ]; then
+  # shellcheck disable=SC1090
+  source "$ros_env_script"
+fi
+export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-42}"
+export RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}"
+export ROS_LOCALHOST_ONLY="${ROS_LOCALHOST_ONLY:-1}"
+
 # Use one local rclpy node for the whole health check.  The ROS 2 CLI daemon on
 # Humble can remain in a failed rclpy.ok() state after a command is interrupted,
 # which made the previous sequence of `ros2 topic echo` calls report false

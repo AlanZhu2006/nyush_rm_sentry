@@ -1,3 +1,14 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e091f3a..2145659 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -28 +28,5 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "(x86)|(X86)|(amd64)|(AMD64)")
+-  if(N GREATER 4)
++  if(N GREATER 8)
++    add_definitions(-DMP_EN)
++    add_definitions(-DMP_PROC_NUM=4)
++    message("core for MP: 4")
++  elseif(N GREATER 4)
 diff --git a/config/mid360.yaml b/config/mid360.yaml
 index b940253..c178154 100644
 --- a/config/mid360.yaml
@@ -15,12 +26,27 @@ index b940253..c178154 100644
 \ No newline at end of file
 +                                        # -1 : all frames will be saved in ONE pcd file, may lead to memory crash when having too much frames.
 diff --git a/src/IMU_Processing.hpp b/src/IMU_Processing.hpp
-index f35378f..40fca19 100644
+index f35378f..20eb82d 100644
 --- a/src/IMU_Processing.hpp
 +++ b/src/IMU_Processing.hpp
 @@ -9,0 +10 @@
 +#include <Eigen/Geometry>
-@@ -193,3 +194,11 @@ void ImuProcess::IMU_init(const MeasureGroup &meas, esekfom::esekf<state_ikfom,
+@@ -26 +27 @@
+-#define MAX_INI_COUNT (10)
++#define MAX_INI_COUNT (150)
+@@ -48,0 +50 @@ class ImuProcess
++  V3D get_last_angvel() const { return angvel_last; }
+@@ -180,0 +183,9 @@ void ImuProcess::IMU_init(const MeasureGroup &meas, esekfom::esekf<state_ikfom,
++    if (cur_gyr.norm() > 0.35)
++    {
++      b_first_frame_ = true;
++      N = 1;
++      std::cerr << "[FAST-LIO] Motion detected during IMU init (gyro="
++                << cur_gyr.norm() << " rad/s); waiting for robot to stay still."
++                << std::endl;
++      return;
++    }
+@@ -193,3 +204,17 @@ void ImuProcess::IMU_init(const MeasureGroup &meas, esekfom::esekf<state_ikfom,
 -  init_state.grav = S2(- mean_acc / mean_acc.norm() * G_m_s2);
 -  
 -  //state_inout.rot = Eye3d; // Exp(mean_acc.cross(V3D(0, 0, -1 / scale_gravity)));
@@ -28,6 +54,12 @@ index f35378f..40fca19 100644
 +  // world +Z is up and gravity in the world frame is (0, 0, -g). Keep yaw at 0
 +  // so this rotation matches the URDF rpy of livox_frame in base_link.
 +  const double acc_norm = mean_acc.norm();
++  if (acc_norm < 1e-6)
++  {
++    b_first_frame_ = true;
++    N = 1;
++    return;
++  }
 +  const double roll = std::atan2(mean_acc[1], mean_acc[2]);
 +  const double pitch = std::atan2(-mean_acc[0], std::hypot(mean_acc[1], mean_acc[2]));
 +  const M3D R_wi = (Eigen::AngleAxisd(pitch, V3D::UnitY()) *
@@ -35,29 +67,129 @@ index f35378f..40fca19 100644
 +  const V3D grav_imu = -mean_acc / acc_norm * G_m_s2;
 +  init_state.rot = SO3(R_wi);
 +  init_state.grav = S2(R_wi * grav_imu);
-@@ -364 +373,4 @@ void ImuProcess::Process(const MeasureGroup &meas,  esekfom::esekf<state_ikfom,
+@@ -364,4 +389,4 @@ void ImuProcess::Process(const MeasureGroup &meas,  esekfom::esekf<state_ikfom,
 -      std::cout << "IMU Initial Done" << std::endl;
+-      // ROS_INFO("IMU Initial Done: Gravity: %.4f %.4f %.4f %.4f; state.bias_g: %.4f %.4f %.4f; acc covarience: %.8f %.8f %.8f; gry covarience: %.8f %.8f %.8f",\
+-      //          imu_state.grav[0], imu_state.grav[1], imu_state.grav[2], mean_acc.norm(), cov_bias_gyr[0], cov_bias_gyr[1], cov_bias_gyr[2], cov_acc[0], cov_acc[1], cov_acc[2], cov_gyr[0], cov_gyr[1], cov_gyr[2]);
+-      fout_imu.open(DEBUG_FILE_DIR("imu.txt"),ios::out);
 +      const vect3 rpy_deg = SO3ToEuler(imu_state.rot);
 +      std::cout << "IMU Initial Done. camera_init Z-up, IMU rpy(deg) = "
 +                << rpy_deg[0] << ", " << rpy_deg[1] << ", " << rpy_deg[2]
 +                << std::endl;
 diff --git a/src/laserMapping.cpp b/src/laserMapping.cpp
-index d441261..c5ab365 100644
+index d441261..258abf7 100644
 --- a/src/laserMapping.cpp
 +++ b/src/laserMapping.cpp
-@@ -920,0 +921 @@ public:
+@@ -581 +581 @@ void publish_effect_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::Shar
+-void publish_map(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudMap)
++void accumulate_map_scan()
+@@ -585,3 +585 @@ void publish_map(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub
+-    PointCloudXYZI::Ptr laserCloudWorld( \
+-                    new PointCloudXYZI(size, 1));
+-
++    PointCloudXYZI::Ptr laserCloudWorld(new PointCloudXYZI(size, 1));
+@@ -590,2 +588 @@ void publish_map(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub
+-        RGBpointBodyToWorld(&laserCloudFullRes->points[i], \
+-                            &laserCloudWorld->points[i]);
++        RGBpointBodyToWorld(&laserCloudFullRes->points[i], &laserCloudWorld->points[i]);
+@@ -593,0 +591 @@ void publish_map(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub
++}
+@@ -594,0 +593,6 @@ void publish_map(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub
++void publish_map(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudMap)
++{
++    if (pcl_wait_pub->empty() || pubLaserCloudMap->get_subscription_count() == 0)
++    {
++        return;
++    }
+@@ -597 +600,0 @@ void publish_map(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub
+-    // laserCloudmsg.header.stamp = ros::Time().fromSec(lidar_end_time);
+@@ -601,6 +603,0 @@ void publish_map(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub
+-
+-    // sensor_msgs::msg::PointCloud2 laserCloudMap;
+-    // pcl::toROSMsg(*featsFromMap, laserCloudMap);
+-    // laserCloudMap.header.stamp = get_ros_time(lidar_end_time);
+-    // laserCloudMap.header.frame_id = "camera_init";
+-    // pubLaserCloudMap->publish(laserCloudMap);
+@@ -634 +630,0 @@ void publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPt
+-    pubOdomAftMapped->publish(odomAftMapped);
+@@ -645,0 +642,16 @@ void publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPt
++    const V3D vel_body = state_point.rot.conjugate() * state_point.vel;
++    const V3D angvel_body = p_imu->get_last_angvel();
++    odomAftMapped.twist.twist.linear.x = vel_body(0);
++    odomAftMapped.twist.twist.linear.y = vel_body(1);
++    odomAftMapped.twist.twist.linear.z = vel_body(2);
++    odomAftMapped.twist.twist.angular.x = angvel_body(0);
++    odomAftMapped.twist.twist.angular.y = angvel_body(1);
++    odomAftMapped.twist.twist.angular.z = angvel_body(2);
++    odomAftMapped.twist.covariance.fill(0.0);
++    odomAftMapped.twist.covariance[0] = 0.02;
++    odomAftMapped.twist.covariance[7] = 0.02;
++    odomAftMapped.twist.covariance[14] = 0.02;
++    odomAftMapped.twist.covariance[21] = 0.01;
++    odomAftMapped.twist.covariance[28] = 0.01;
++    odomAftMapped.twist.covariance[35] = 0.01;
++    pubOdomAftMapped->publish(odomAftMapped);
+@@ -907,12 +919,13 @@ public:
+-        // FILE *fp;
+-        string pos_log_dir = root_dir + "/Log/pos_log.txt";
+-        fp = fopen(pos_log_dir.c_str(),"w");
+-
+-        // ofstream fout_pre, fout_out, fout_dbg;
+-        fout_pre.open(DEBUG_FILE_DIR("mat_pre.txt"),ios::out);
+-        fout_out.open(DEBUG_FILE_DIR("mat_out.txt"),ios::out);
+-        fout_dbg.open(DEBUG_FILE_DIR("dbg.txt"),ios::out);
+-        if (fout_pre && fout_out)
+-            cout << "~~~~"<<ROOT_DIR<<" file opened" << endl;
+-        else
+-            cout << "~~~~"<<ROOT_DIR<<" doesn't exist" << endl;
++        fp = nullptr;
++        if (runtime_pos_log)
++        {
++            string pos_log_dir = root_dir + "/Log/pos_log.txt";
++            fp = fopen(pos_log_dir.c_str(),"w");
++            fout_pre.open(DEBUG_FILE_DIR("mat_pre.txt"),ios::out);
++            fout_out.open(DEBUG_FILE_DIR("mat_out.txt"),ios::out);
++            fout_dbg.open(DEBUG_FILE_DIR("dbg.txt"),ios::out);
++            if (fout_pre && fout_out)
++                cout << "~~~~"<<ROOT_DIR<<" file opened" << endl;
++            else
++                cout << "~~~~"<<ROOT_DIR<<" doesn't exist" << endl;
++        }
+@@ -920,0 +934 @@ public:
 +        const auto lidar_qos = rclcpp::SensorDataQoS().keep_last(1);
-@@ -923 +924 @@ public:
+@@ -923 +937 @@ public:
 -            sub_pcl_livox_ = this->create_subscription<livox_ros_driver2::msg::CustomMsg>(lid_topic, 20, livox_pcl_cbk);
 +            sub_pcl_livox_ = this->create_subscription<livox_ros_driver2::msg::CustomMsg>(lid_topic, lidar_qos, livox_pcl_cbk);
-@@ -927 +928 @@ public:
+@@ -927 +941 @@ public:
 -            sub_pcl_pc_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(lid_topic, rclcpp::SensorDataQoS(), standard_pcl_cbk);
 +            sub_pcl_pc_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(lid_topic, lidar_qos, standard_pcl_cbk);
-@@ -1072,4 +1073,9 @@ private:
+@@ -929 +943 @@ public:
+-        sub_imu_ = this->create_subscription<sensor_msgs::msg::Imu>(imu_topic, 10, imu_cbk);
++        sub_imu_ = this->create_subscription<sensor_msgs::msg::Imu>(imu_topic, 400, imu_cbk);
+@@ -952,3 +966,4 @@ public:
+-        fout_out.close();
+-        fout_pre.close();
+-        fclose(fp);
++        if (fout_out.is_open()) fout_out.close();
++        if (fout_pre.is_open()) fout_pre.close();
++        if (fout_dbg.is_open()) fout_dbg.close();
++        if (fp != nullptr) fclose(fp);
+@@ -1030,3 +1045,6 @@ private:
+-            V3D ext_euler = SO3ToEuler(state_point.offset_R_L_I);
+-            fout_pre<<setw(20)<<Measures.lidar_beg_time - first_lidar_time<<" "<<euler_cur.transpose()<<" "<< state_point.pos.transpose()<<" "<<ext_euler.transpose() << " "<<state_point.offset_T_L_I.transpose()<< " " << state_point.vel.transpose() \
+-            <<" "<<state_point.bg.transpose()<<" "<<state_point.ba.transpose()<<" "<<state_point.grav<< endl;
++            if (runtime_pos_log && fout_pre.is_open())
++            {
++                V3D ext_euler = SO3ToEuler(state_point.offset_R_L_I);
++                fout_pre<<setw(20)<<Measures.lidar_beg_time - first_lidar_time<<" "<<euler_cur.transpose()<<" "<< state_point.pos.transpose()<<" "<<ext_euler.transpose() << " "<<state_point.offset_T_L_I.transpose()<< " " << state_point.vel.transpose() \
++                <<" "<<state_point.bg.transpose()<<" "<<state_point.ba.transpose()<<" "<<state_point.grav<< endl;
++            }
+@@ -1072,5 +1090,11 @@ private:
 -            if (path_en)                         publish_path(pubPath_);
 -            if (scan_pub_en)      publish_frame_world(pubLaserCloudFull_);
 -            if (scan_pub_en && scan_body_pub_en) publish_frame_body(pubLaserCloudFull_body_);
 -            if (effect_pub_en) publish_effect_world(pubLaserCloudEffect_);
+-            // if (map_pub_en) publish_map(pubLaserCloudMap_);
 +            if (path_en && pubPath_->get_subscription_count() > 0)
 +                publish_path(pubPath_);
 +            if (scan_pub_en && pubLaserCloudFull_->get_subscription_count() > 0)
@@ -67,3 +199,20 @@ index d441261..c5ab365 100644
 +                publish_frame_body(pubLaserCloudFull_body_);
 +            if (effect_pub_en && pubLaserCloudEffect_->get_subscription_count() > 0)
 +                publish_effect_world(pubLaserCloudEffect_);
++            if (pcd_save_en || (map_pub_en && pubLaserCloudMap_->get_subscription_count() > 0))
++                accumulate_map_scan();
+@@ -1102,4 +1126,10 @@ private:
+-                ext_euler = SO3ToEuler(state_point.offset_R_L_I);
+-                fout_out << setw(20) << Measures.lidar_beg_time - first_lidar_time << " " << euler_cur.transpose() << " " << state_point.pos.transpose()<< " " << ext_euler.transpose() << " "<<state_point.offset_T_L_I.transpose()<<" "<< state_point.vel.transpose() \
+-                <<" "<<state_point.bg.transpose()<<" "<<state_point.ba.transpose()<<" "<<state_point.grav<<" "<<feats_undistort->points.size()<<endl;
+-                dump_lio_state_to_log(fp);
++                if (fout_out.is_open())
++                {
++                    V3D ext_euler = SO3ToEuler(state_point.offset_R_L_I);
++                    fout_out << setw(20) << Measures.lidar_beg_time - first_lidar_time << " " << euler_cur.transpose() << " " << state_point.pos.transpose()<< " " << ext_euler.transpose() << " "<<state_point.offset_T_L_I.transpose()<<" "<< state_point.vel.transpose() \
++                    <<" "<<state_point.bg.transpose()<<" "<<state_point.ba.transpose()<<" "<<state_point.grav<<" "<<feats_undistort->points.size()<<endl;
++                }
++                if (fp != nullptr)
++                {
++                    dump_lio_state_to_log(fp);
++                }

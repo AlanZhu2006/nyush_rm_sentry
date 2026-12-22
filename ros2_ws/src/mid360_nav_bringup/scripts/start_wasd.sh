@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+script_real_dir="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)"
+ros_env_script="$(cd -- "$script_real_dir/../../.." 2>/dev/null && pwd)/system/ros_env.sh"
+if [ -r "$ros_env_script" ]; then
+  # shellcheck disable=SC1090
+  source "$ros_env_script"
+fi
+
 workspace_root="${ROBOT_WS:-${HOME}/robot_ws}"
 ros_setup="${ROS_SETUP:-/opt/ros/${ROS_DISTRO:-humble}/setup.bash}"
 bringup_pid=""
@@ -52,6 +59,7 @@ source_relaxed "$ros_setup"
 source_relaxed "$workspace_root/install/setup.bash"
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-42}"
 export RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}"
+export ROS_LOCALHOST_ONLY="${ROS_LOCALHOST_ONLY:-1}"
 
 # Reuse only if the processes are actually alive. A just-stopped mapping
 # stack can still appear in `ros2 node list` after its PIDs are gone.

@@ -112,7 +112,7 @@ fi
 
 fast_lio_status="$(git -C "$fast_lio_dir" status --short)"
 unexpected_fast_lio_status="$(printf '%s\n' "$fast_lio_status" |
-  grep -Ev '^ M (config/mid360.yaml|src/laserMapping.cpp|src/IMU_Processing.hpp)$' || true)"
+  grep -Ev '^ M (CMakeLists\.txt|config/mid360\.yaml|src/laserMapping\.cpp|src/IMU_Processing\.hpp)$' || true)"
 if [ -n "$unexpected_fast_lio_status" ]; then
   echo "Error: FAST-LIO contains changes outside the recorded patch:" >&2
   printf '%s\n' "$unexpected_fast_lio_status" >&2

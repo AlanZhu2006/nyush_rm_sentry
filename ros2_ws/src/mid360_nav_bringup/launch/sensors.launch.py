@@ -52,6 +52,19 @@ def _sensor_pipeline(context, dual_livox_config, scan_config):
 
     if mount_file:
         xyz, rpy = _load_secondary_mount(mount_file)
+        base_length = float(LaunchConfiguration('base_length').perform(context))
+        base_width = float(LaunchConfiguration('base_width').perform(context))
+        sx, sy = float(xyz[0]), float(xyz[1])
+        if abs(sx) > 0.5 * base_length or abs(sy) > 0.5 * base_width:
+            print(
+                f'[mid360_nav_bringup] WARNING: secondary LiDAR mount xyz=({sx:.4f}, {sy:.4f}, {xyz[2]}) '
+                f'lies outside the configured base_link footprint '
+                f'[+/-{0.5 * base_length:.3f}, +/-{0.5 * base_width:.3f}] m. '
+                'Verify that base_link is centered on the physical swerve rotation center '
+                'and re-measure primary/secondary extrinsics if needed!',
+                file=sys.stderr,
+                flush=True,
+            )
         livox_config = str(dual_livox_config)
         xfer_format = 1
         scan_cloud_topic = '/lidar/points_fused'

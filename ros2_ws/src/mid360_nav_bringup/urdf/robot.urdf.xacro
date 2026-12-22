@@ -3,12 +3,12 @@
   <xacro:arg name="base_length" default="0.55"/>
   <xacro:arg name="base_width" default="0.55"/>
   <xacro:arg name="base_height" default="0.50"/>
-  <xacro:arg name="lidar_x" default="0.0"/>
-  <xacro:arg name="lidar_y" default="-0.11"/>
-  <xacro:arg name="lidar_z" default="0.35"/>
-  <xacro:arg name="lidar_roll" default="-0.01798"/>
-  <xacro:arg name="lidar_pitch" default="1.03795"/>
-  <xacro:arg name="lidar_yaw" default="0.0"/>
+  <xacro:arg name="lidar_x" default="0.0106"/>
+  <xacro:arg name="lidar_y" default="-0.2073"/>
+  <xacro:arg name="lidar_z" default="0.3916"/>
+  <xacro:arg name="lidar_roll" default="0.00536"/>
+  <xacro:arg name="lidar_pitch" default="1.04879"/>
+  <xacro:arg name="lidar_yaw" default="-1.51511"/>
 
   <link name="base_footprint"/>
 

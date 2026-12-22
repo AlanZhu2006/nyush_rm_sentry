@@ -96,6 +96,17 @@ def quaternion_yaw(q: tuple[float, float, float, float]) -> float:
     return math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
 
 
+def cross_product(
+    first: tuple[float, float, float],
+    second: tuple[float, float, float],
+) -> tuple[float, float, float]:
+    return (
+        first[1] * second[2] - first[2] * second[1],
+        first[2] * second[0] - first[0] * second[2],
+        first[0] * second[1] - first[1] * second[0],
+    )
+
+
 def wrap_angle(angle: float) -> float:
     return math.atan2(math.sin(angle), math.cos(angle))
 
@@ -111,12 +122,12 @@ class FastlioOdomAdapter(Node):
         self.declare_parameter("source_body_frame", "body")
         self.declare_parameter("odom_frame", "odom")
         self.declare_parameter("base_frame", "base_link")
-        self.declare_parameter("base_to_lidar_x", 0.0)
-        self.declare_parameter("base_to_lidar_y", -0.11)
-        self.declare_parameter("base_to_lidar_z", 0.35)
-        self.declare_parameter("base_to_lidar_roll", -0.01798)
-        self.declare_parameter("base_to_lidar_pitch", 1.03795)
-        self.declare_parameter("base_to_lidar_yaw", 0.0)
+        self.declare_parameter("base_to_lidar_x", 0.0106)
+        self.declare_parameter("base_to_lidar_y", -0.2073)
+        self.declare_parameter("base_to_lidar_z", 0.3916)
+        self.declare_parameter("base_to_lidar_roll", 0.00536)
+        self.declare_parameter("base_to_lidar_pitch", 1.04879)
+        self.declare_parameter("base_to_lidar_yaw", -1.51511)
         # FAST-LIO mid360.yaml defines the LiDAR pose in the IMU body frame.
         self.declare_parameter("body_to_lidar_x", -0.011)
         self.declare_parameter("body_to_lidar_y", -0.02329)
@@ -162,6 +173,9 @@ class FastlioOdomAdapter(Node):
         self._previous_translation: tuple[float, float, float] | None = None
         self._previous_rotation: tuple[float, float, float, float] | None = None
         self._filtered_twist = [0.0, 0.0, 0.0]
+        self._velocity_filter_alpha = max(
+            0.0, min(1.0, float(self.get_parameter("velocity_filter_alpha").value))
+        )
         self.create_timer(0.25, self._check_source)
 
         translation = self._base_to_body[0]
@@ -213,12 +227,28 @@ class FastlioOdomAdapter(Node):
             )
 
         stamp = source.header.stamp.sec + source.header.stamp.nanosec * 1.0e-9
-        if stamp <= 0.0 or (self._previous_stamp is not None and stamp <= self._previous_stamp):
+        if stamp <= 0.0:
             self.get_logger().warning(
-                "Ignoring FAST-LIO odometry with a non-increasing timestamp",
+                "Ignoring FAST-LIO odometry with a non-positive timestamp",
                 throttle_duration_sec=2.0,
             )
             return
+        if self._previous_stamp is not None and stamp <= self._previous_stamp:
+            if self._previous_stamp - stamp > 1.0:
+                self.get_logger().warning(
+                    "FAST-LIO timestamp stepped backward; resetting velocity differentiation state",
+                    throttle_duration_sec=2.0,
+                )
+                self._previous_stamp = None
+                self._previous_translation = None
+                self._previous_rotation = None
+                self._filtered_twist = [0.0, 0.0, 0.0]
+            else:
+                self.get_logger().warning(
+                    "Ignoring FAST-LIO odometry with a non-increasing timestamp",
+                    throttle_duration_sec=2.0,
+                )
+                return
 
         source_translation = (
             source.pose.pose.position.x,
@@ -257,13 +287,13 @@ class FastlioOdomAdapter(Node):
         output.pose.pose.orientation.w = base_rotation[3]
         output.pose.covariance = source.pose.covariance
 
-        self._update_velocity(stamp, base_translation, base_rotation)
+        self._update_velocity(stamp, base_translation, base_rotation, source)
         output.twist.twist.linear.x = self._filtered_twist[0]
         output.twist.twist.linear.y = self._filtered_twist[1]
         output.twist.twist.angular.z = self._filtered_twist[2]
-        output.twist.covariance[0] = 0.04
-        output.twist.covariance[7] = 0.04
-        output.twist.covariance[35] = 0.03
+        output.twist.covariance[0] = 0.02 if self._has_source_twist(source) else 0.04
+        output.twist.covariance[7] = 0.02 if self._has_source_twist(source) else 0.04
+        output.twist.covariance[35] = 0.015 if self._has_source_twist(source) else 0.03
 
         self._publisher.publish(output)
         transform = TransformStamped()
@@ -276,13 +306,47 @@ class FastlioOdomAdapter(Node):
         self._tf_broadcaster.sendTransform(transform)
         self._last_source_at = time.monotonic()
 
+    @staticmethod
+    def _has_source_twist(source: Odometry) -> bool:
+        twist = source.twist.twist
+        values = (
+            twist.linear.x, twist.linear.y, twist.linear.z,
+            twist.angular.x, twist.angular.y, twist.angular.z,
+        )
+        if not all(math.isfinite(value) for value in values):
+            return False
+        return float(source.twist.covariance[0]) > 0.0 and float(source.twist.covariance[35]) > 0.0
+
     def _update_velocity(
         self,
         stamp: float,
         translation: tuple[float, float, float],
         rotation: tuple[float, float, float, float],
+        source: Odometry,
     ) -> None:
-        if (
+        if self._has_source_twist(source):
+            # Transform FAST-LIO's EKF body linear velocity and IMU gyro rate
+            # directly into base_link using exact rigid-body kinematics:
+            #   v_base = R_{base,body} * (v_body + omega_body x r_{body->base})
+            #   omega_base = R_{base,body} * omega_body
+            v_body = (
+                float(source.twist.twist.linear.x),
+                float(source.twist.twist.linear.y),
+                float(source.twist.twist.linear.z),
+            )
+            omega_body = (
+                float(source.twist.twist.angular.x),
+                float(source.twist.twist.angular.y),
+                float(source.twist.twist.angular.z),
+            )
+            lever_term = cross_product(omega_body, self._body_to_base[0])
+            v_base = rotate_vector(
+                self._base_to_body[1],
+                (v_body[0] + lever_term[0], v_body[1] + lever_term[1], v_body[2] + lever_term[2]),
+            )
+            omega_base = rotate_vector(self._base_to_body[1], omega_body)
+            self._filtered_twist = [v_base[0], v_base[1], omega_base[2]]
+        elif (
             self._previous_stamp is not None
             and self._previous_translation is not None
             and self._previous_rotation is not None
@@ -297,13 +361,14 @@ class FastlioOdomAdapter(Node):
                 angular_z = wrap_angle(
                     quaternion_yaw(rotation) - quaternion_yaw(self._previous_rotation)
                 ) / dt
-                alpha = float(self.get_parameter("velocity_filter_alpha").value)
-                alpha = max(0.0, min(1.0, alpha))
+                alpha = self._velocity_filter_alpha
                 measurements = (body_velocity[0], body_velocity[1], angular_z)
                 self._filtered_twist = [
                     alpha * measurement + (1.0 - alpha) * previous
                     for measurement, previous in zip(measurements, self._filtered_twist)
                 ]
+            elif dt > 0.5:
+                self._filtered_twist = [0.0, 0.0, 0.0]
         self._previous_stamp = stamp
         self._previous_translation = translation
         self._previous_rotation = rotation

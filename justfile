@@ -255,7 +255,7 @@ vision *args:
 
 # Start the browser WASD controller through the ROS 2 teleop topic.
 wasd *args:
-  @workspace="${ROBOT_WS:-${HOME}/robot_ws}"; launcher="${workspace}/src/mid360_nav_bringup/scripts/start_wasd.sh"; \
+  @source "{{justfile_directory()}}/ros2_ws/system/ros_env.sh"; launcher="${ROBOT_WS}/src/mid360_nav_bringup/scripts/start_wasd.sh"; \
   if [[ ! -x "${launcher}" ]]; then \
     echo "WASD launcher not found: ${launcher}" >&2; exit 2; \
   fi; \
@@ -263,7 +263,7 @@ wasd *args:
 
 # Start MID-360 + FAST-LIO mapping. Example: just map arena
 map *args:
-  @workspace="${ROBOT_WS:-${HOME}/robot_ws}"; launcher="${workspace}/src/mid360_nav_bringup/scripts/start_mapping.sh"; \
+  @source "{{justfile_directory()}}/ros2_ws/system/ros_env.sh"; launcher="${ROBOT_WS}/src/mid360_nav_bringup/scripts/start_mapping.sh"; \
   if [[ ! -x "${launcher}" ]]; then \
     echo "Mapping launcher not found: ${launcher}" >&2; exit 2; \
   fi; \
@@ -273,7 +273,8 @@ map *args:
 sensors:
   #!/usr/bin/env bash
   set -eo pipefail
-  workspace="${ROBOT_WS:-$HOME/robot_ws}"
+  source "{{justfile_directory()}}/ros2_ws/system/ros_env.sh"
+  workspace="${ROBOT_WS}"
   ros_setup="${ROS_SETUP:-/opt/ros/${ROS_DISTRO:-humble}/setup.bash}"
   stack_lock="${MID360_STACK_LOCK:-$workspace/.mid360_mapping_navigation.lock}"
   mount_file="${MID360_SENSOR_MOUNT_FILE:-$workspace/install/mid360_nav_bringup/share/mid360_nav_bringup/config/secondary_mount_candidate.yaml}"
@@ -283,7 +284,6 @@ sensors:
   fi
   source "$ros_setup"
   source "$workspace/install/setup.bash"
-  export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-42}" RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}" ROS_LOCALHOST_ONLY=1
   ulimit -c 0
   command=(ros2 launch mid360_nav_bringup sensors.launch.py "dual_lidar_mount_file:=$mount_file" use_scan:=false)
   inherited="${MID360_STACK_LOCK_FD:-}"
@@ -303,7 +303,7 @@ foxglove:
 
 # Save the active FAST-LIO map as PCD + PGM + YAML. Example: just map-save arena
 map-save *args:
-  @workspace="${ROBOT_WS:-${HOME}/robot_ws}"; launcher="${workspace}/src/mid360_nav_bringup/scripts/save_map.sh"; \
+  @source "{{justfile_directory()}}/ros2_ws/system/ros_env.sh"; launcher="${ROBOT_WS}/src/mid360_nav_bringup/scripts/save_map.sh"; \
   if [[ ! -x "${launcher}" ]]; then \
     echo "Map saver not found: ${launcher}" >&2; exit 2; \
   fi; \
@@ -311,7 +311,7 @@ map-save *args:
 
 # Start MID-360 + ICP localization + Nav2. Example: just nav arena
 nav *args:
-  @workspace="${ROBOT_WS:-${HOME}/robot_ws}"; launcher="${workspace}/src/mid360_nav_bringup/scripts/start_navigation.sh"; \
+  @source "{{justfile_directory()}}/ros2_ws/system/ros_env.sh"; launcher="${ROBOT_WS}/src/mid360_nav_bringup/scripts/start_navigation.sh"; \
   if [[ ! -x "${launcher}" ]]; then \
     echo "Navigation launcher not found: ${launcher}" >&2; exit 2; \
   fi; \
@@ -319,7 +319,7 @@ nav *args:
 
 # Build one ROS 2 package from the robot workspace. Example: just ros-build fast_lio
 ros-build package="fast_lio":
-  @package="{{package}}"; workspace="${ROBOT_WS:-${HOME}/robot_ws}"; \
+  @package="{{package}}"; source "{{justfile_directory()}}/ros2_ws/system/ros_env.sh"; workspace="${ROBOT_WS}"; \
   if [[ ! "${package}" =~ ^[A-Za-z0-9_]+$ ]]; then \
     echo "Invalid ROS package name: ${package}" >&2; exit 2; \
   fi; \
@@ -331,7 +331,7 @@ ros-build package="fast_lio":
   set -u; \
   cd "${workspace}"; \
   colcon build --symlink-install --packages-select "${package}" \
-    --allow-overriding "${package}"
+    --allow-overriding "${package}" --cmake-args -DCMAKE_BUILD_TYPE=Release
 
 # Short aliases for daily use.
 b *args:
@@ -361,7 +361,7 @@ ros-setup:
 
 # Build/install Livox-SDK2 in the user prefix; no root build is needed.
 livox-sdk jobs="4":
-  @workspace="${ROBOT_WS:-${HOME}/robot_ws}"; \
+  @source "{{justfile_directory()}}/ros2_ws/system/ros_env.sh"; workspace="${ROBOT_WS}"; \
   cmake -S "${workspace}/src/Livox-SDK2" -B "${workspace}/build/livox_sdk2" \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="${HOME}/.local"; \
   cmake --build "${workspace}/build/livox_sdk2" --parallel {{jobs}}; \
@@ -369,7 +369,7 @@ livox-sdk jobs="4":
 
 # Build the full ROS 2 workspace with bounded memory use on a 16 GB NUC.
 ros-build-all jobs="4":
-  @workspace="${ROBOT_WS:-${HOME}/robot_ws}"; \
+  @source "{{justfile_directory()}}/ros2_ws/system/ros_env.sh"; workspace="${ROBOT_WS}"; \
   set +u; source "${ROS_SETUP:-/opt/ros/${ROS_DISTRO:-humble}/setup.bash}"; set -u; \
   export CMAKE_PREFIX_PATH="${HOME}/.local:${CMAKE_PREFIX_PATH:-}"; \
   export LD_LIBRARY_PATH="${HOME}/.local/lib:${LD_LIBRARY_PATH:-}"; \
@@ -397,7 +397,7 @@ offline-check:
 
 # Check installed Nav2/ICP/RViz with synthetic localhost data, never hardware.
 runtime-check *args:
-  @workspace="${ROBOT_WS:-${HOME}/robot_ws}"; \
+  @source "{{justfile_directory()}}/ros2_ws/system/ros_env.sh"; workspace="${ROBOT_WS}"; \
   set +u; source /opt/ros/humble/setup.bash; source "${workspace}/install/setup.bash"; set -u; \
   export ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=182 RMW_IMPLEMENTATION=rmw_cyclonedds_cpp; \
   export CYCLONEDDS_URI="file://{{justfile_directory()}}/ros2_ws/system/cyclonedds-test.xml"; \
@@ -406,10 +406,55 @@ runtime-check *args:
 
 # Exercise the standalone PCD converter without overwriting the recorded map.
 map-converter-check:
-  @workspace="${ROBOT_WS:-${HOME}/robot_ws}"; \
+  @source "{{justfile_directory()}}/ros2_ws/system/ros_env.sh"; workspace="${ROBOT_WS}"; \
   test_dir="$(mktemp -d /tmp/nyush-sentry-map-check.XXXXXX)"; \
   "${workspace}/install/icp_probe/lib/icp_probe/pcd_to_pgm" \
     --input ros2_ws/src/mid360_nav_bringup/maps/arena.pcd --output "${test_dir}/arena"
+
+# Audit dual-LiDAR mounting geometry against Nav2 footprint and self-filter bounds.
+geometry-check *args:
+  @/usr/bin/python3 ros2_ws/src/mid360_nav_bringup/scripts/check_lidar_geometry.py {{args}}
+
+# Stage-1 stationary calibration: dual MID-360 IMU gravity + floor plane + 6-DoF GICP.
+calibrate-static output="/tmp/dual_mid360_static_cal.yaml":
+  #!/usr/bin/env bash
+  set -euo pipefail
+  source "{{justfile_directory()}}/ros2_ws/system/ros_env.sh"
+  workspace="${ROBOT_WS}"
+  set +u; source /opt/ros/humble/setup.bash; source "${workspace}/install/setup.bash"; set -u
+  export LD_LIBRARY_PATH="/home/nyush/.local/lib:${HOME}/.local/lib:${LD_LIBRARY_PATH:-}"
+  export ROS_DOMAIN_ID=186 ROS_LOCALHOST_ONLY=1
+  stack_lock="${MID360_STACK_LOCK:-$workspace/.mid360_mapping_navigation.lock}"
+  exec 9>"$stack_lock"
+  if ! flock -n 9; then
+    echo "Error: another MID-360 stack owns the LiDARs. Stop it first." >&2
+    exit 1
+  fi
+  driver_log="$(mktemp /tmp/nyush-cal-driver.XXXXXX.log)"
+  driver_pid=""
+  cleanup() {
+    if [[ -n "$driver_pid" ]] && kill -0 "$driver_pid" 2>/dev/null; then
+      kill -INT "$driver_pid" 2>/dev/null || true
+      wait "$driver_pid" 2>/dev/null || true
+    fi
+    rm -f "$driver_log"
+  }
+  trap cleanup EXIT
+  "${workspace}/install/livox_ros_driver2/lib/livox_ros_driver2/livox_ros_driver2_node" \
+    --ros-args -p xfer_format:=1 -p multi_topic:=1 -p data_src:=0 \
+    -p publish_freq:=10.0 -p output_data_type:=0 -p frame_id:=livox_frame \
+    -p "user_config_path:=${workspace}/install/mid360_nav_bringup/share/mid360_nav_bringup/config/dual_mid360_config.json" \
+    >"$driver_log" 2>&1 &
+  driver_pid=$!
+  sleep 1.2
+  "${workspace}/install/mid360_nav_bringup/lib/mid360_nav_bringup/dual_mid360_static_calibrator" \
+    --ros-args -p capture_seconds:=4.0 -p "output_yaml:={{output}}"
+
+# Stage-2 kinematic self-calibration (spin + straight drive) while FAST-LIO is running.
+calibrate-kinematic *args:
+  @source "{{justfile_directory()}}/ros2_ws/system/ros_env.sh"; \
+  set +u; source /opt/ros/humble/setup.bash; source "${ROBOT_WS}/install/setup.bash"; set -u; \
+  exec /usr/bin/python3 ros2_ws/src/mid360_nav_bringup/scripts/calibrate_base_extrinsics.py {{args}}
 
 # Install the exact MCU's CMSIS device support for the documented pyOCD target.
 debug-setup:
@@ -417,7 +462,7 @@ debug-setup:
 
 # Audit all ROS package dependencies against the package database.
 ros-deps-check:
-  @workspace="${ROBOT_WS:-${HOME}/robot_ws}"; \
+  @source "{{justfile_directory()}}/ros2_ws/system/ros_env.sh"; workspace="${ROBOT_WS}"; \
   rosdep check --from-paths "${workspace}/src" --ignore-src --rosdistro humble
 
 # Configure an SSH-tunneled VNC desktop after host packages are installed.
@@ -426,8 +471,18 @@ vnc-setup:
 
 # Check deployment script syntax and the Linux editor configuration.
 deployment-check:
-  @for script in ros2_ws/setup_workspace.sh ros2_ws/system/install_nuc_host.sh ros2_ws/system/configure_nuc_vnc.sh ros2_ws/system/sentry-xstartup; do bash -n "${script}"; done
-  @/usr/bin/python3 -c 'import ast, pathlib; [ast.parse(p.read_text(), filename=str(p)) for p in pathlib.Path("ros2_ws/system").glob("*_check.py")]'
+  @for script in \
+    ros2_ws/setup_workspace.sh \
+    ros2_ws/system/ros_env.sh \
+    ros2_ws/system/setup_lidar_ptp.sh \
+    ros2_ws/system/install_nuc_host.sh \
+    ros2_ws/system/configure_nuc_vnc.sh \
+    ros2_ws/system/sentry-xstartup \
+    ros2_ws/foxglove/run.sh \
+    ros2_ws/src/mid360_nav_bringup/scripts/*.sh; do \
+    bash -n "${script}"; \
+  done
+  @/usr/bin/python3 -c 'import ast, pathlib; [ast.parse(p.read_text(), filename=str(p)) for p in list(pathlib.Path("ros2_ws/system").glob("*_check.py")) + list(pathlib.Path("ros2_ws/src/mid360_nav_bringup/scripts").glob("*.py")) + list(pathlib.Path("ros2_ws/foxglove").glob("*.py"))]'
   /usr/bin/python3 -m json.tool .vscode/c_cpp_properties.json >/dev/null
   git diff --check
 

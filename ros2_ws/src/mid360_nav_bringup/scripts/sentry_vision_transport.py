@@ -167,6 +167,14 @@ class SharedVisionTransport:
         if self.path is not None: self._create()
 
     def _create(self):
+        # Clean up a dangling symlink left behind by a SIGKILL'd prior bridge
+        # pointing to a dead /dev/pts/* slave; never replace an active PTY or file.
+        if os.path.islink(self.path) and not os.path.exists(self.path):
+            try:
+                if os.readlink(self.path).startswith('/dev/pts/'):
+                    os.unlink(self.path)
+            except OSError:
+                pass
         master, slave = os.openpty()
         try:
             tty.setraw(slave); os.set_blocking(master, False)

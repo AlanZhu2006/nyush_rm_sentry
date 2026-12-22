@@ -223,19 +223,30 @@ def main():
             if not accepted:
                 raise RuntimeError(f'Lost browser ownership during held-spin test: {reason}')
 
-        for keys in (('q',), ('e',), ('q', 'e')):
+        for keys, expected_wz, expected_wire in (
+            (('q',), 0.50, (0, 0, 500, 1)),
+            (('e',), -0.50, (0, 0, -500, 1)),
+            (('q', 'e'), 0.0, (0, 0, 0, 0)),
+        ):
             hold(*keys, speed_scale=0.2)
             spin(0.13)
-            check(teleop_twists and teleop_twists[-1] == (0.0, 0.0, 0.50)
-                  and commands_of_type(0x01)[-1] == (0, 0, 500, 1),
-                  f'{"/".join(keys).upper()} sends pure +0.50 rad/s on ROS and USB')
+            if expected_wz != 0.0:
+                check(teleop_twists and teleop_twists[-1] == (0.0, 0.0, expected_wz)
+                      and commands_of_type(0x01)[-1] == expected_wire,
+                      f'{"/".join(keys).upper()} sends pure {expected_wz:+.2f} rad/s on ROS and USB')
+            else:
+                check(teleop_twists and teleop_twists[-1] == (0.0, 0.0, 0.0)
+                      and commands_of_type(0x01)[-1][:3] == (0, 0, 0),
+                      'Q/E together cancel to zero angular velocity')
+        hold('q', speed_scale=0.2)
+        spin(0.13)
         check(manual_overrides[-1].data and not (wheel_messages or odom_messages),
               'held spin signals navigation manual takeover without odometry')
 
         start = len(teleop_twists)
         deadline = time.monotonic() + math.pi / 0.50 + 0.15
         while time.monotonic() < deadline:
-            hold('q', 'e', 'w', 'a')
+            hold('q', 'w', 'a')
             spin(0.12)
         check(teleop_twists[start:] and all(twist == (0.0, 0.0, 0.50) for twist in teleop_twists[start:])
               and not (commands_of_type(0x02)[-1][3] & 0x02),
@@ -243,10 +254,10 @@ def main():
         hold('w')
         spin(0.13)
         check(teleop_twists[-1] == (0.8, 0.0, 0.0), 'releasing Q/E restores held W translation')
-        hold('q', 'e')
+        hold('q')
         spin(0.13)
         stops.publish(Bool(data=True))
-        hold('q', 'e')
+        hold('q')
         spin(0.13)
         check(teleop_twists[-1] == (0.0, 0.0, 0.0) and commands_of_type(0x01)[-1] == (0, 0, 0, 0),
               'emergency stop suppresses the held spin on ROS and USB')
@@ -283,7 +294,7 @@ def main():
         teleop.control_state.claim(owner)
         hold('e')
         spin(0.18)
-        check(teleop_twists[-1] == (0.0, 0.0, 0.25) and commands_of_type(0x01)[-1] == (0, 0, 250, 1),
+        check(teleop_twists[-1] == (0.0, 0.0, -0.25) and commands_of_type(0x01)[-1] == (0, 0, -250, 1),
               'held spin honors a lower configured angular limit')
         client.destroy_subscription(relay)
 
@@ -321,19 +332,22 @@ def main():
         pose.pose.pose.position.z = 3.0
         # A level chassis has the measured LiDAR mount rotation in the
         # gravity-aligned FAST-LIO output, since the LiDAR and IMU axes coincide.
-        half_roll, half_pitch = -0.01798 / 2, 1.03795 / 2
+        half_roll, half_pitch, half_yaw = 0.00536 / 2, 1.04879 / 2, -1.51511 / 2
+        cr, sr = math.cos(half_roll), math.sin(half_roll)
+        cp, sp = math.cos(half_pitch), math.sin(half_pitch)
+        cy, sy = math.cos(half_yaw), math.sin(half_yaw)
         orientation = pose.pose.pose.orientation
-        orientation.x = math.sin(half_roll) * math.cos(half_pitch)
-        orientation.y = math.cos(half_roll) * math.sin(half_pitch)
-        orientation.z = -math.sin(half_roll) * math.sin(half_pitch)
-        orientation.w = math.cos(half_roll) * math.cos(half_pitch)
+        orientation.x = sr * cp * cy - cr * sp * sy
+        orientation.y = cr * sp * cy + sr * cp * sy
+        orientation.z = cr * cp * sy - sr * sp * cy
+        orientation.w = cr * cp * cy + sr * sp * sy
         poses.publish(pose)
         spin(0.10)
         check(bool(odom_messages), 'FAST-LIO input produces /odom')
         result = odom_messages[-1]
         position = result.pose.pose.position
         orientation = result.pose.pose.orientation
-        expected_position = (1.03277008858, 2.08750699936, 2.68209649072)
+        expected_position = (0.96772756912, 2.17339066231, 2.63987159127)
         check(all(math.isclose(actual, expected, abs_tol=1e-8) for actual, expected in
                   zip((position.x, position.y, position.z), expected_position)),
               'tilted IMU/LiDAR/base mounting offsets are applied to odometry')
