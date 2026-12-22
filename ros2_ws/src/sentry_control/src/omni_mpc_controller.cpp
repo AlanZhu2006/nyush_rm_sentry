@@ -217,23 +217,41 @@ geometry_msgs::msg::TwistStamped OmniMpcController::computeVelocityCommands(
       }
     }
     auto * map = map_->getCostmap();
-    const bool current = map_->isCurrent();
-    Twist result;
+    bool current = false;
+    unsigned size_x = 0, size_y = 0;
+    double resolution = 0.0;
+    double origin_x = 0.0, origin_y = 0.0;
     {
+      // Take an immutable ~25 KB snapshot under a minimal lock (~10 us) so 50 Hz tracking
+      // never blocks 10 Hz costmap updates or clear_entirely_local_costmap services.
       std::lock_guard<nav2_costmap_2d::Costmap2D::mutex_t> map_lock(*map->getMutex());
-      const CostGrid grid{map->getCharMap(), map->getSizeInCellsX(), map->getSizeInCellsY(),
-        map->getResolution(), {grid_tf.point({map->getOriginX(), map->getOriginY()}), grid_tf.yaw},
-        current};
-      result = tracker_->track(robot, measured, grid, obstacles, profile, now,
-          recent ? std::max(age, 0.0) : 0.0, limit_);
+      current = map_->isCurrent();
+      size_x = map->getSizeInCellsX();
+      size_y = map->getSizeInCellsY();
+      resolution = map->getResolution();
+      origin_x = map->getOriginX();
+      origin_y = map->getOriginY();
+      const size_t nbytes = static_cast<size_t>(size_x) * static_cast<size_t>(size_y);
+      costmap_snapshot_.resize(nbytes);
+      if (nbytes > 0 && map->getCharMap() != nullptr) {
+        std::copy_n(map->getCharMap(), nbytes, costmap_snapshot_.data());
+      }
     }
+    const CostGrid grid{
+      costmap_snapshot_.empty() ? nullptr : costmap_snapshot_.data(),
+      size_x, size_y, resolution,
+      {grid_tf.point({origin_x, origin_y}), grid_tf.yaw},
+      current};
+    const Twist result = tracker_->track(
+      robot, measured, grid, obstacles, profile, now,
+      recent ? std::max(age, 0.0) : 0.0, limit_);
     cmd.twist.linear.x = result.linear.x;
     cmd.twist.linear.y = result.linear.y;
     cmd.twist.angular.z = result.wz;
     publishFlags(current ? (profile.power_boost ? 4 : 0) | (profile.spin_priority ? 8 : 0) : 0);
   } catch (const tf2::TransformException & e) {
     RCLCPP_WARN_THROTTLE(node->get_logger(), *node->get_clock(), 2000, "Controller TF: %s", e.what());
-    tracker_->track({}, measured, {}, {}, {}, now);
+    tracker_->resetMotion();
     publishFlags(0);
   }
   return cmd;

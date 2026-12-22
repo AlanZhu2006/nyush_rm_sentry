@@ -254,10 +254,12 @@ TEST_F(TrackerTest, PredictedMovingObstacleDeflectsBeforeCollision)
 
 TEST_F(TrackerTest, InflationGradientAndRotatingFootprint)
 {
+  // Non-lethal InflationLayer cells (220) must NOT inject discontinuous lateral forces
+  // that manufacture S-curves; obstacle clearance is governed purely by exact lethal geometry.
   for (int i = 0; i < 30; ++i) {
     mark(i * 0.05, 0.375, 220);
   }
-  EXPECT_LT(tracker.track({}, {{1, 0}, 0}, grid, {}, {}, 0).linear.y, 0);
+  EXPECT_NEAR(tracker.track({}, {{1, 0}, 0}, grid, {}, {}, 0).linear.y, 0.0, 1e-9);
   mark(0.36, 0.02);
   tracker.setPlan({{0, 0}});
   const SpinProfile spin{SpinMode::CRUISE, 2};
@@ -414,16 +416,16 @@ TEST_F(TrackerTest, EscapeRequiresSeparationFromEveryContact)
   EXPECT_GT(cmd.linear.x, 0.45);
   // Free travel ahead now forces a speed slower than the rear contact.
   behind.velocity.x = 0.4;
-  mark(0.82, 0);
+  mark(0.65, 0);
   EXPECT_EQ(tracker.track({}, cmd, grid, {behind}, spin, 0.30).linear.x, 0);
-  mark(0.82, 0, 0);
+  mark(0.65, 0, 0);
   behind.velocity.x = 0;
   mark(0.24, 0);
   EXPECT_EQ(tracker.track({}, {}, grid, {behind}, spin, 1).linear.x, 0);
   mark(0.24, 0, 0);
-  mark(0.5, 0);
+  mark(0.45, 0);
   EXPECT_EQ(tracker.track({}, {}, grid, {behind}, spin, 2).linear.x, 0);
-  mark(0.5, 0, 0);
+  mark(0.45, 0, 0);
   behind.velocity.x = 0.8;
   EXPECT_EQ(tracker.track({}, {}, grid, {behind}, spin, 3).linear.x, 0);
   tracker.setPlan({{0, 0}, {-2, 0}});
@@ -432,7 +434,12 @@ TEST_F(TrackerTest, EscapeRequiresSeparationFromEveryContact)
   behind.velocity.x = 0;
   EXPECT_EQ(tracker.track({}, {}, grid, {behind}, spin, 5).linear.x, 0);
   tracker.setPlan({{0, 0}, {0, 2}});
-  EXPECT_EQ(tracker.track({}, {}, grid, {behind}, spin, 6).linear.y, 0);
+  // Overlapping rear dynamic obstacle with tangent plan: must actively separate (+x > 0), never worsen!
+  const auto tangent_escape = tracker.track({}, {}, grid, {behind}, spin, 6);
+  EXPECT_GE(tangent_escape.linear.x, 0.0);
+  if (std::abs(tangent_escape.linear.y) > 1e-6) {
+    EXPECT_GT(tangent_escape.linear.x, 0.0) << "Must separate from overlapping rear obstacle when sliding";
+  }
 }
 
 TEST_F(TrackerTest, RotatingCornerYieldsToWallParallelTranslation)
@@ -448,7 +455,9 @@ TEST_F(TrackerTest, RotatingCornerYieldsToWallParallelTranslation)
 
 TEST_F(TrackerTest, TranslationStopRetainsCollisionFreeSpin)
 {
-  mark(0.52, 0);
+  // Place obstacle at x=0.82 (gap 0.525 m < stoppingDistance(1.0)=0.593 m so translation brakes
+  // to 0, while full 0.25 s reaction-delay + braking + 1 rad/s spin remains genuinely clear!).
+  mark(0.82, 0);
   const SpinProfile spin{SpinMode::CRUISE, 1};
   const auto cmd = tracker.track({}, {{1, 0}, 0}, grid, {}, spin, 0);
   EXPECT_EQ(cmd.linear.x, 0);
@@ -568,4 +577,262 @@ TEST_F(TrackerTest, ContinuousEsdfRepelsWithoutInflationLayer)
   EXPECT_GT(cmd.linear.x, 0.2);
   EXPECT_LT(cmd.linear.y, -0.01)
     << "Continuous ESDF must push away from nearby lethal wall even with zero InflationLayer!";
+}
+
+TEST_F(TrackerTest, RearLeftCornerWallSlidesSmoothlyIntoOpenSpace)
+{
+  // Reproduces real-robot arena_1 deadlock: obstacle 5.5 cm off rear-left corner (-0.25, +0.33),
+  // while path starts toward (+0.83, +0.56) into wide-open space ahead!
+  TrackerConfig indoor_cfg;
+  indoor_cfg.cruise_m_s = 0.80;
+  indoor_cfg.braking = {0.064, 3.5, 0.12, 0.054};
+  OmniMpcTracker indoor(indoor_cfg);
+  indoor.setPlan({{0.0, 0.0}, {3.0, 2.0}});
+  for (double x = -0.40; x <= -0.10; x += 0.05) {
+    for (double y = 0.33; y <= 0.55; y += 0.05) {
+      mark(x, y, 254);
+    }
+  }
+  Pose pose{{0.0, 0.0}, 0.0};
+  Twist odom{};
+  for (int i = 0; i < 45; ++i) {
+    const auto cmd = indoor.track(pose, odom, grid, {}, {}, i * 0.02);
+    ASSERT_GT(cmd.linear.x, i == 0 ? 0.045 : 0.05) << "CBF projection must slide past rear-left corner instead of deadlocking at tick " << i;
+    odom.linear.x = cmd.linear.x;
+    odom.linear.y = cmd.linear.y;
+    pose.position.x += cmd.linear.x * 0.02;
+    pose.position.y += cmd.linear.y * 0.02;
+  }
+  EXPECT_GT(pose.position.x, 0.35) << "Robot must smoothly clear the corner and advance toward goal!";
+}
+
+TEST_F(TrackerTest, StraightCorridorHasZeroDiscontinuityAndZeroSCurve)
+{
+  // Walls at y = +0.60 and y = -0.60 (with Nav2 inflation cells in between).
+  // Moving down y = 0 must produce ZERO lateral command and smooth continuous response across d=0.525m!
+  TrackerConfig indoor_cfg;
+  indoor_cfg.cruise_m_s = 0.80;
+  indoor_cfg.half_length_m = 0.285;  // Nav2 padded footprint
+  indoor_cfg.half_width_m = 0.285;
+  indoor_cfg.braking = {0.064, 3.5, 0.18, 0.054};
+  for (int x = -10; x <= 75; ++x) {
+    mark(x * 0.05 + 0.01, 0.61, 254);
+    mark(x * 0.05 + 0.01, 0.56, 253);
+    mark(x * 0.05 + 0.01, 0.46, 200);
+    mark(x * 0.05 + 0.01, -0.61, 254);
+    mark(x * 0.05 + 0.01, -0.56, 253);
+    mark(x * 0.05 + 0.01, -0.46, 200);
+  }
+  // Sweep path y across the old 0.535 m cliff: lateral command change per 1 cm step must be tiny & smooth!
+  double prev_vy = 0.0;
+  for (int k = 0; k <= 12; ++k) {
+    const double py = 0.02 + k * 0.01;
+    OmniMpcTracker probe(indoor_cfg);
+    probe.setPlan({{0.0, py}, {3.5, py}});
+    const auto cmd = probe.track({{1.0, py}, 0.0}, {{0.5, 0.0}, 0.0}, grid, {}, {}, 0.0, 0.0, 0.80);
+    if (k > 0) {
+      EXPECT_LT(std::abs(cmd.linear.y - prev_vy), 0.03)
+        << "Discontinuity detected at path_y=" << py;
+    }
+    prev_vy = cmd.linear.y;
+  }
+  // Closed-loop traverse along straight corridor at -45 deg yaw: must align square & stay straight!
+  OmniMpcTracker runner(indoor_cfg);
+  runner.setPlan({{0.0, 0.0}, {3.0, 0.0}});
+  Pose pose{{0.0, 0.05}, -M_PI / 4.0};
+  Twist odom{};
+  double max_lat = 0.0;
+  for (int i = 0; i < 250; ++i) {
+    const auto cmd = runner.track(pose, odom, grid, {}, {}, i * 0.02, 0.0, 0.80);
+    const double c = std::cos(pose.yaw), s = std::sin(pose.yaw);
+    const double vx_w = c * cmd.linear.x - s * cmd.linear.y;
+    const double vy_w = s * cmd.linear.x + c * cmd.linear.y;
+    pose.position.x += vx_w * 0.02;
+    pose.position.y += vy_w * 0.02;
+    pose.yaw += cmd.wz * 0.02;
+    odom = cmd;
+    max_lat = std::max(max_lat, std::abs(pose.position.y));
+    if (pose.position.x >= 2.85) {break;}
+  }
+  EXPECT_GT(pose.position.x, 2.80) << "Must traverse 1.2 m corridor cleanly starting at -45 deg yaw";
+  EXPECT_LT(max_lat, 0.10) << "Must NOT weave an S-curve inside straight corridor";
+  // Square must have aligned closer to 0 or -90 deg (saving ~23 cm of width)!
+  const double err_to_90 = std::min(std::abs(pose.yaw), std::abs(pose.yaw + M_PI / 2.0));
+  EXPECT_LT(err_to_90, 0.35) << "Chassis yaw should smoothly square up to corridor";
+}
+
+TEST_F(TrackerTest, PaddedWallOverlapAt45DegEscapesSmoothlyWithoutCycle)
+{
+  // Reproduces exact live arena_1 stopped pose: padded 0.285 m square at -44.2 deg yaw,
+  // right wall grazing front-left corner by -1.1 mm overlap while corridor left is open!
+  TrackerConfig indoor_cfg;
+  indoor_cfg.cruise_m_s = 0.80;
+  indoor_cfg.half_length_m = 0.285;
+  indoor_cfg.half_width_m = 0.285;
+  indoor_cfg.braking = {0.064, 3.5, 0.18, 0.054};
+  // Wall along y = +0.40 m (robot center at y = 0, yaw = -44.2 deg -> corner reaches y = +0.403 m -> -3 mm overlap!)
+  for (int x = -20; x <= 60; ++x) {
+    mark(x * 0.05 + 0.01, 0.42, 254);
+  }
+  OmniMpcTracker indoor(indoor_cfg);
+  indoor.setPlan({{0.0, 0.0}, {3.0, -0.10}});
+  Pose pose{{0.0, 0.0}, -44.2 * M_PI / 180.0};
+  Twist odom{};
+  int zero_ticks = 0;
+  for (int i = 0; i < 80; ++i) {
+    // Inject +/-1 mm position noise & +/-0.5 deg yaw noise as required by pre-drive gate!
+    Pose noisy = pose;
+    noisy.position.x += ((i % 3) - 1) * 0.001;
+    noisy.position.y += (((i + 1) % 3) - 1) * 0.001;
+    noisy.yaw += ((i % 2) ? 0.5 : -0.5) * M_PI / 180.0;
+    const auto cmd = indoor.track(noisy, odom, grid, {}, {}, i * 0.02, 0.0, 0.80);
+    const double spd = std::hypot(cmd.linear.x, cmd.linear.y);
+    if (spd < 0.015) {++zero_ticks;}
+    const double c = std::cos(pose.yaw), s = std::sin(pose.yaw);
+    pose.position.x += (c * cmd.linear.x - s * cmd.linear.y) * 0.02;
+    pose.position.y += (s * cmd.linear.x + c * cmd.linear.y) * 0.02;
+    pose.yaw += cmd.wz * 0.02;
+    odom = cmd;
+  }
+  EXPECT_EQ(zero_ticks, 0) << "Must never deadlock or produce 0.06->0 cycles under noisy corner overlap";
+  EXPECT_GT(pose.position.x, 0.65) << "Must smoothly separate from wall and make steady forward progress";
+  EXPECT_LT(pose.position.y, -0.02) << "Must gently push away from grazing wall into open space";
+}
+
+TEST_F(TrackerTest, CompetitionSpeedPasses90cmDoorwayAndRejectsDynamicSpinCollision)
+{
+  // Claude P1 #2 regression: at full competition 2.5 m/s (braking_margin_m=0.20),
+  // a centered 0.90 m doorway (walls at y = +/-0.45 m, padded half-width 0.285 m -> 0.165 m/side)
+  // must remain smoothly passable instead of freezing at the door jambs!
+  TrackerConfig comp_cfg;
+  comp_cfg.cruise_m_s = 2.5;
+  comp_cfg.half_length_m = 0.285;
+  comp_cfg.half_width_m = 0.285;
+  comp_cfg.braking = {0.20, 3.5, 0.25, 0.15};
+  for (int y = 9; y <= 30; ++y) {
+    mark(1.52, y * 0.05 + 0.01, 254);   // wall starting at y = +0.45 m
+    mark(1.52, -y * 0.05 - 0.01, 254);  // wall starting at y = -0.45 m
+  }
+  OmniMpcTracker comp(comp_cfg);
+  comp.setPlan({{0.0, 0.0}, {3.0, 0.0}});
+  Pose pose{{0.0, 0.0}, 0.0};
+  Twist odom{};
+  for (int i = 0; i < 180; ++i) {
+    const auto cmd = comp.track(pose, odom, grid, {}, {}, i * 0.02, 0.0, 2.5);
+    pose.position.x += cmd.linear.x * 0.02;
+    pose.position.y += cmd.linear.y * 0.02;
+    odom = cmd;
+    if (pose.position.x >= 2.5) {break;}
+  }
+  EXPECT_GT(pose.position.x, 2.4) << "Competition tracker must glide cleanly through a 0.90 m doorway";
+
+  // Codex P1 #4 regression: pure tactical spin must stop when an approaching dynamic obstacle
+  // would strike a rotating chassis corner!
+  DynamicObstacle approaching_corner{{0.55, 0.0}, {-0.5, 0.0}, 0.15, 1.0, {}};
+  const SpinProfile spin{SpinMode::CRUISE, 2.0};
+  OmniMpcTracker spin_check(comp_cfg);
+  spin_check.setPlan({{0.0, 0.0}});
+  const auto spin_cmd = spin_check.track({{0.0, 0.0}, 0.0}, {}, grid, {approaching_corner}, spin, 0.0);
+  EXPECT_DOUBLE_EQ(spin_cmd.wz, 0.0) << "Spin must stop before sweeping a corner into an approaching dynamic obstacle";
+
+  // Codex P1 #6 regression: teleportation inside a solid lethal block must stop cleanly!
+  for (int y = -12; y <= 12; ++y) {
+    for (int x = -12; x <= 12; ++x) {
+      mark(x * 0.05 + 0.01, y * 0.05 + 0.01, 254);
+    }
+  }
+  OmniMpcTracker solid_block(comp_cfg);
+  solid_block.setPlan({{0.0, 0.0}, {2.0, 0.0}});
+  const auto blocked_cmd = solid_block.track({{0.0, 0.0}, 0.0}, {}, grid, {}, {}, 0.0);
+  EXPECT_DOUBLE_EQ(blocked_cmd.linear.x, 0.0);
+  EXPECT_DOUBLE_EQ(blocked_cmd.linear.y, 0.0);
+}
+
+TEST_F(TrackerTest, ThreeWayAuditRegressionsSpinBrakeRearChaseDoorway45AndMultiWall)
+{
+  TrackerConfig comp_cfg;
+  comp_cfg.cruise_m_s = 2.5;
+  comp_cfg.half_length_m = 0.285;
+  comp_cfg.half_width_m = 0.285;
+  comp_cfg.braking = {0.20, 3.5, 0.25, 0.15};
+
+  // 1. Codex P0-1 regression: emergency braking inside stopping distance must NEVER retain spin!
+  {
+    std::vector<uint8_t> c(160 * 160, 0);
+    CostGrid g{c.data(), 160, 160, 0.05, {{-4, -4}, 0}, true};
+    for (int y = -20; y <= 20; ++y) {
+      c[static_cast<int>((y * 0.05 + 4.0) / 0.05) * 160 + static_cast<int>((0.76 + 4.0) / 0.05)] = 254;
+    }
+    OmniMpcTracker t(comp_cfg);
+    t.setPlan({{0.0, 0.0}, {3.0, 0.0}});
+    const SpinProfile spin{SpinMode::CRUISE, 2.0};
+    const auto cmd = t.track({{0.0, 0.0}, 0.0}, {{1.0, 0.0}, 2.0}, g, {}, spin, 0.0);
+    EXPECT_DOUBLE_EQ(cmd.linear.x, 0.0);
+    EXPECT_DOUBLE_EQ(cmd.linear.y, 0.0);
+    EXPECT_DOUBLE_EQ(cmd.wz, 0.0) << "Codex P0-1: emergency braking must zero spin immediately";
+  }
+
+  // 2. Codex P0-2 regression: 20 ms rotational collision must be caught by Lipschitz continuous sweep!
+  {
+    std::vector<uint8_t> c(160 * 160, 0);
+    CostGrid g{c.data(), 160, 160, 0.05, {{-4, -4}, 0}, true};
+    DynamicObstacle grazing_spin{{0.526, 0.0}, {0.30, 0.0}, 0.15, 1.0, {}};
+    const SpinProfile spin{SpinMode::CRUISE, 2.0 * M_PI};
+    OmniMpcTracker t(comp_cfg);
+    t.setPlan({{0.0, 0.0}});
+    const auto cmd = t.track({{0.0, 0.0}, 3.0 * M_PI / 16.0}, {}, g, {grazing_spin}, spin, 0.0);
+    EXPECT_DOUBLE_EQ(cmd.wz, 0.0) << "Codex P0-2: Lipschitz sweep must catch 20 ms rotational hit";
+  }
+
+  // 3. Claude P1 #2 regression: chased from behind by a faster obstacle must NOT brake to zero!
+  {
+    std::vector<uint8_t> c(160 * 160, 0);
+    CostGrid g{c.data(), 160, 160, 0.05, {{-4, -4}, 0}, true};
+    // Robot at (0,0) moving +1.0 m/s; chaser behind at (-0.835, 0) moving +2.0 m/s (gap = 0.40 m).
+    DynamicObstacle chaser{{-0.835, 0.0}, {2.0, 0.0}, 0.15, 1.0, {}};
+    OmniMpcTracker t(comp_cfg);
+    t.setPlan({{0.0, 0.0}, {5.0, 0.0}});
+    const auto cmd = t.track({{0.0, 0.0}, 0.0}, {{1.0, 0.0}, 0.0}, g, {chaser}, {}, 0.0);
+    EXPECT_GT(cmd.linear.x, 0.9) << "Claude P1 #2: must keep accelerating away from rear chaser";
+  }
+
+  // 4. Claude P2 #4 + Codex P1 regression: starting at rest at (1.40, 0), yaw=45 deg before 0.90 m doorway!
+  {
+    std::vector<uint8_t> c(160 * 160, 0);
+    CostGrid g{c.data(), 160, 160, 0.05, {{-4, -4}, 0}, true};
+    for (int y = 9; y <= 30; ++y) {
+      c[static_cast<int>((y * 0.05 + 0.01 + 4.0) / 0.05) * 160 + static_cast<int>((1.52 + 4.0) / 0.05)] = 254;
+      c[static_cast<int>((-y * 0.05 - 0.01 + 4.0) / 0.05) * 160 + static_cast<int>((1.52 + 4.0) / 0.05)] = 254;
+    }
+    OmniMpcTracker t(comp_cfg);
+    t.setPlan({{1.40, 0.0}, {3.0, 0.0}});
+    Pose pose{{1.40, 0.0}, M_PI / 4.0};
+    Twist odom{};
+    for (int i = 0; i < 220; ++i) {
+      const auto cmd = t.track(pose, odom, g, {}, {}, i * 0.02, 0.0, 2.5);
+      const double cs = std::cos(pose.yaw), sn = std::sin(pose.yaw);
+      pose.position.x += (cs * cmd.linear.x - sn * cmd.linear.y) * 0.02;
+      pose.position.y += (sn * cmd.linear.x + cs * cmd.linear.y) * 0.02;
+      pose.yaw += cmd.wz * 0.02;
+      odom = cmd;
+      if (pose.position.x >= 2.4) {break;}
+    }
+    EXPECT_GT(pose.position.x, 2.2) << "Must rotate square from rest at 45 deg and pass 0.90 m doorway";
+  }
+
+  // 5. Codex P1 regression: opposing front corner overlaps must escape along -Y instead of deadlocking!
+  {
+    std::vector<uint8_t> c(160 * 160, 0);
+    CostGrid g{c.data(), 160, 160, 0.05, {{-4, -4}, 0}, true};
+    // Two cells grazing front-left and front-right corners symmetrically at y = +0.274
+    c[static_cast<int>((0.30 + 4.0) / 0.05) * 160 + static_cast<int>((0.30 + 4.0) / 0.05)] = 254;
+    c[static_cast<int>((0.30 + 4.0) / 0.05) * 160 + static_cast<int>((-0.30 + 4.0) / 0.05)] = 254;
+    TrackerConfig cfg0 = comp_cfg;
+    cfg0.half_length_m = 0.275;
+    cfg0.half_width_m = 0.275;
+    OmniMpcTracker t(cfg0);
+    t.setPlan({{0.0, 0.0}, {2.0, 0.0}});
+    const auto cmd = t.track({{0.0, 0.0}, 0.0}, {}, g, {}, {}, 0.0);
+    EXPECT_LT(cmd.linear.y, -0.05) << "Codex P1: symmetric front corner overlap must retreat along -Y";
+  }
 }

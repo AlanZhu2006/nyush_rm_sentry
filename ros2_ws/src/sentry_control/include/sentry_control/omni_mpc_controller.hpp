@@ -9,6 +9,7 @@
 
 #include <mutex>
 #include <optional>
+#include <vector>
 
 namespace sentry_control
 {
@@ -39,6 +40,7 @@ private:
   rclcpp_lifecycle::LifecyclePublisher<Flags>::SharedPtr flags_pub_;
   std::mutex mutex_;
   std::optional<OmniMpcTracker> tracker_;
+  std::vector<uint8_t> costmap_snapshot_;
   std::string plan_frame_;
   SpinProfile spin_;
   double spin_stamp_{-1.0};

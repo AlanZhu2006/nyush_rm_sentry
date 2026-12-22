@@ -84,8 +84,8 @@ struct DynamicObstacle
   Point at(double seconds) const;
 };
 
-/// Non-owning row-major Nav2 costmap, with the grid origin in the plan frame.
-/// Unknown and off-map cells block travel. The caller holds the map lock.
+/// Non-owning row-major Nav2 costmap snapshot, with the grid origin in the plan frame.
+/// Unknown and off-map cells block travel.
 struct CostGrid
 {
   const uint8_t * cells{};
@@ -113,12 +113,18 @@ class OmniMpcTracker
 {
 public:
   explicit OmniMpcTracker(TrackerConfig config = {});
-  /// Resample a plan in metres. Replanning preserves the braking latch.
+  /// Resample a plan in metres, preserving smooth motion continuity across replans.
   void setPlan(const std::vector<Point> & path);
-  /// Discard integration history on lifecycle or coordinate-frame changes.
-  void resetMotion() {have_cmd_ = false;}
+  /// Discard integration history on lifecycle, TF failure, or coordinate-frame changes.
+  void resetMotion()
+  {
+    have_cmd_ = false;
+    last_cmd_world_ = {};
+    last_cbf_delta_ = {};
+    have_align_yaw_ = false;
+  }
   double profileSpeed(double distance_m) const;
-  /// At 50 Hz, supply pose, costmap and obstacles in the plan frame.
+  /// At 50 Hz, supply pose, costmap snapshot and obstacles in the plan frame.
   /// Measured and returned twists are in base_link. Times are seconds.
   Twist track(
     Pose pose, Twist measured, const CostGrid & grid,
@@ -140,18 +146,13 @@ private:
   double progress_{};
   bool acquired_{false};
   Point last_cmd_world_{};
+  Point last_cbf_delta_{};
   Point last_position_{};
   double held_pose_s_{};
   double last_call_s_{};
   bool have_cmd_{false};
-  // Exact O(W*H) continuous 2D Euclidean Signed Distance Field (ESDF) in meters
-  // computed from lethal cells (>= 254), eliminating discrete InflationLayer sensitivity.
-  std::vector<float> esdf_m_;
-  std::vector<float> edt_tmp_;
-  std::vector<int> edt_v_;
-  std::vector<float> edt_z_;
-  unsigned esdf_w_{0};
-  unsigned esdf_h_{0};
+  double align_target_yaw_{0.0};
+  bool have_align_yaw_{false};
 };
 
 }  // namespace sentry_control

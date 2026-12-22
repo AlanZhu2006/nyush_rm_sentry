@@ -125,3 +125,75 @@ def test_optional_flags_world_and_timeout():
     node._last_twist_monotonic = time.monotonic() - 1.0
     SentryNav2Bridge._send_command(node, chassis_only=True)
     assert struct.unpack_from("<hhhB", output[-15:], 6) == (0, 0, 0, 0)
+
+
+def test_fastlio_odom_adapter_delayed_anchor_zero_yaw_lag():
+    import rclpy
+    from nav_msgs.msg import Odometry
+    from sensor_msgs.msg import Imu
+    import fastlio_odom_adapter as foa
+
+    rclpy.init(args=[
+        "--ros-args",
+        "-p", "imu_topic:=/livox/imu_test",
+        "-p", "imu_publish_rate_hz:=100.0",
+        "-p", "max_imu_extrapolation_s:=0.25",
+        "-p", "base_to_lidar_x:=0.0", "-p", "base_to_lidar_y:=0.0", "-p", "base_to_lidar_z:=0.0",
+        "-p", "base_to_lidar_roll:=0.0", "-p", "base_to_lidar_pitch:=0.0", "-p", "base_to_lidar_yaw:=0.0",
+        "-p", "body_to_lidar_x:=0.0", "-p", "body_to_lidar_y:=0.0", "-p", "body_to_lidar_z:=0.0",
+    ])
+    try:
+        adapter = foa.FastlioOdomAdapter()
+        odoms = []
+        tfs = []
+        adapter._publisher.publish = lambda m: odoms.append(m)
+        adapter._tf_broadcaster.sendTransform = lambda m: tfs.append(m)
+
+        vx_w, wz, gyro_bias_z = 1.0, 6.0, 0.05
+        t0_ns = 1_700_000_000_000_000_000
+        pending = []
+        for step in range(400):
+            t_s = step * 0.005
+            t_ns = t0_ns + step * 5_000_000
+            imu = Imu()
+            imu.header.stamp = foa.ns_to_stamp(t_ns)
+            imu.angular_velocity.z = wz + gyro_bias_z
+            adapter._imu_callback(imu)
+            if step % 20 == 0:
+                gt_x = vx_w * t_s + (0.020 if t_s >= 1.0 else 0.0)
+                q = foa.quaternion_from_rpy(0.0, 0.0, wz * t_s)
+                vb = foa.rotate_vector(foa.quaternion_conjugate(q), (vx_w, 0.0, 0.0))
+                od = Odometry()
+                od.header.stamp = foa.ns_to_stamp(t_ns)
+                od.header.frame_id = "camera_init"
+                od.child_frame_id = "body"
+                od.pose.pose.position.x = gt_x
+                (od.pose.pose.orientation.x, od.pose.pose.orientation.y,
+                 od.pose.pose.orientation.z, od.pose.pose.orientation.w) = q
+                od.twist.twist.linear.x, od.twist.twist.linear.y, od.twist.twist.linear.z = vb
+                od.twist.twist.angular.z = wz
+                od.twist.covariance[0] = 0.02
+                od.twist.covariance[35] = 0.015
+                pending.append((step + 11, od))  # +55 ms FAST-LIO latency
+            while pending and pending[0][0] <= step:
+                adapter._odom_callback(pending.pop(0)[1])
+
+        stamps = [foa.stamp_to_ns(m.header.stamp) for m in odoms]
+        dts_ms = [(stamps[i] - stamps[i - 1]) * 1e-6 for i in range(1, len(stamps))]
+        assert len(odoms) >= 185 and len(tfs) == len(odoms)
+        assert all(d > 0.0 for d in dts_ms), "Backward timestamp detected"
+        assert max(dts_ms) <= 15.0, f"IMU propagation stalled: max_dt={max(dts_ms)} ms"
+        assert max(abs(m.pose.pose.position.y) for m in odoms) < 1e-3, "Fictitious v x wz drift"
+        # Verify published yaw tracks ground truth within 1.0 deg during 6 rad/s spin (after bias settles)!
+        late_yaw_errs_deg = []
+        for m in odoms[-80:]:
+            t_s = (foa.stamp_to_ns(m.header.stamp) - t0_ns) * 1e-9
+            q = (m.pose.pose.orientation.x, m.pose.pose.orientation.y,
+                 m.pose.pose.orientation.z, m.pose.pose.orientation.w)
+            err = abs(foa.wrap_angle(foa.quaternion_yaw(q) - wz * t_s))
+            late_yaw_errs_deg.append(math.degrees(err))
+        assert max(late_yaw_errs_deg) < 1.0, f"Yaw lag too large during 6 rad/s spin: {max(late_yaw_errs_deg):.2f} deg"
+        adapter.destroy_node()
+    finally:
+        if rclpy.ok():
+            rclpy.shutdown()
