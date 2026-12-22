@@ -21,6 +21,11 @@
 
 #include "bsp_log.h"
 
+#if defined(ROBOT_TYPE_sentry_swerve) && SENTRY_STEER_NAV2_CONTROL && SENTRY_STEER_NAV2_INS_ENABLED
+#include "message_center.h"
+static Publisher_t *swerve_yaw_pub;
+#endif
+
 osThreadId insTaskHandle;
 osThreadId robotTaskHandle;
 osThreadId motorTaskHandle;
@@ -41,7 +46,14 @@ void StartMONITORTASK(void const *argument);
  */
 void OSTaskInit()
 {
-#if !defined(ROBOT_TYPE_damiao) && \
+#if defined(ROBOT_TYPE_sentry_swerve) && SENTRY_STEER_NAV2_CONTROL && SENTRY_STEER_NAV2_INS_ENABLED
+    /* Sensor detection and calibration can busy-wait indefinitely. */
+    swerve_yaw_pub = PubRegister("swerve_ins_yaw_deg", sizeof(float));
+    osThreadDef(instask, StartINSTASK, osPriorityBelowNormal, 0, 1024);
+    insTaskHandle = osThreadCreate(osThread(instask), NULL);
+    if (!insTaskHandle)
+        LOGERROR("[swerve] INS unavailable");
+#elif !defined(ROBOT_TYPE_damiao) && \
     !(defined(ROBOT_TYPE_sentry_swerve) && \
       (SENTRY_STEER_KEYBOARD_TEST || SENTRY_STEER_NAV2_CONTROL))
     osThreadDef(instask, StartINSTASK, osPriorityAboveNormal, 0, 1024);
@@ -49,7 +61,11 @@ void OSTaskInit()
     // // 后续修改为读取传感器数据准备好的中断处理,
 #endif
 
+#if defined(ROBOT_TYPE_sentry_swerve) && SENTRY_STEER_NAV2_CONTROL
+    osThreadDef(motortask, StartMOTORTASK, osPriorityNormal, 0, 512);
+#else
     osThreadDef(motortask, StartMOTORTASK, osPriorityNormal, 0, 256);
+#endif
     motorTaskHandle = osThreadCreate(osThread(motortask), NULL);
 
     osThreadDef(daemontask, StartDAEMONTASK, osPriorityNormal, 0, 128);
@@ -84,12 +100,26 @@ __attribute__((noreturn)) void StartINSTASK(void const *argument)
     static float ins_start;
     static float ins_dt;
     attitude_t *imu_data = INS_Init(); // 确保BMI088被正确初始化.
+#if defined(ROBOT_TYPE_sentry_swerve) && SENTRY_STEER_NAV2_CONTROL && SENTRY_STEER_NAV2_INS_ENABLED
+    if (imu_data)
+        osThreadSetPriority(osThreadGetId(), osPriorityAboveNormal);
+#else
+    (void)imu_data;
+#endif
     LOGINFO("[freeRTOS] INS Task Start");
     for (;;)
     {
         // 1kHz
         ins_start = DWT_GetTimeline_ms();
         INS_Task();
+#if defined(ROBOT_TYPE_sentry_swerve) && SENTRY_STEER_NAV2_CONTROL && SENTRY_STEER_NAV2_INS_ENABLED
+        if (imu_data)
+        {
+            taskENTER_CRITICAL();
+            PubPushMessage(swerve_yaw_pub, &imu_data->Yaw);
+            taskEXIT_CRITICAL();
+        }
+#endif
         ins_dt = DWT_GetTimeline_ms() - ins_start;
         if (ins_dt > 1)
             LOGERROR("[freeRTOS] INS Task is being DELAY! dt = [%f]", &ins_dt);

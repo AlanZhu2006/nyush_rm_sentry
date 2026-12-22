@@ -7,6 +7,20 @@
 
 #define SENTRY_STEER_KEYBOARD_TEST 0
 #define SENTRY_STEER_NAV2_CONTROL 1
+#define SENTRY_STEER_NAV2_INS_ENABLED 1
+#define SENTRY_STEER_NAV2_REFEREE_ENABLED 1
+#define SENTRY_STEER_NAV2_PHASE_LEAD_S 0.010f
+#define SENTRY_STEER_NAV2_INS_TIMEOUT_MS 25u
+#define SENTRY_STEER_NAV2_POWER_TIMEOUT_MS 300u
+#define SENTRY_STEER_NAV2_OFFLINE_BUDGET_W 40.0f
+
+// M3508 coefficients from the chassis model, converted from raw command and RPM.
+#define SENTRY_DRIVE_NM_PER_UNIT (1.99688994e-6f / RPM_2_RAD_PER_SEC)
+#define SENTRY_DRIVE_LOSSES {4.081f, 1.453e-7f / (SENTRY_DRIVE_NM_PER_UNIT * SENTRY_DRIVE_NM_PER_UNIT), \
+                             1.23e-7f / (RPM_2_RAD_PER_SEC * RPM_2_RAD_PER_SEC)}
+// Initial GM6020 command-to-torque and loss estimates. Fit against bus power before deployment.
+#define SENTRY_STEER_NM_PER_UNIT 0.00012f
+#define SENTRY_STEER_LOSSES {1.0f, 8.0f, 0.002f}
 
 // Head yaw uses the GM6020 on FDCAN3 (motor ID 4).
 #undef GIMBAL_YAW_MOTOR_ID
@@ -112,9 +126,9 @@
 #define CHASSIS_STEER_NAV2_TELEMETRY_TX_TIMEOUT_MS 250u
 #define CHASSIS_STEER_NAV2_TELEMETRY_RECOVERY_LOG_PERIOD_MS 2000u
 #define CHASSIS_STEER_NAV2_LOG_PERIOD_MS 500u
-#define CHASSIS_STEER_NAV2_MAX_TRANSLATION_MM_S 800.0f
-#define CHASSIS_STEER_NAV2_MAX_ANGULAR_MRAD_S 2400.0f
-#define CHASSIS_STEER_NAV2_MAX_DRIVE_RPM 2500.0f
+#define CHASSIS_STEER_NAV2_MAX_TRANSLATION_MM_S 2800.0f
+#define CHASSIS_STEER_NAV2_MAX_ANGULAR_MRAD_S 8000.0f
+#define CHASSIS_STEER_NAV2_MAX_DRIVE_RPM 7500.0f
 #define CHASSIS_STEER_NAV2_MAX_TRANSLATION_ACCEL_MM_S2 6000.0f
 #define CHASSIS_STEER_NAV2_MAX_ANGULAR_ACCEL_MRAD_S2 18000.0f
 #define CHASSIS_STEER_NAV2_STOP_TRANSLATION_MM_S 5.0f
@@ -152,14 +166,11 @@
 #define CHASSIS_STEER_NAV2_DRIVE_SPEED_PID_MAX_OUT 12000.0f
 // Actively brake only after motion, then stop the drive motors so zero-speed
 // feedback noise cannot excite a lifted wheel indefinitely.
-#define CHASSIS_STEER_NAV2_DRIVE_BRAKE_MAX_MS 200u
+#define CHASSIS_STEER_NAV2_DRIVE_BRAKE_MAX_MS 1500u
 #define CHASSIS_STEER_NAV2_DRIVE_BRAKE_SETTLE_MS 30u
 #define CHASSIS_STEER_NAV2_DRIVE_BRAKE_SETTLE_RPM 100
 
-// Preserve the four requested wheel-speed ratios while steering catches up.
-// Drive remains zero above 16.875 degrees of worst-module error and ramps to
-// full output at 5.625 degrees instead of enabling each wheel independently.
-#define CHASSIS_STEER_NAV2_DRIVE_START_ALIGNMENT_ECD 384
+// Dashboard alignment threshold. Each drive uses its own 60 degree cosine gate.
 #define CHASSIS_STEER_NAV2_DRIVE_FULL_ALIGNMENT_ECD 128
 // Keep the selected 180-degree solution stable in a +/-2.8125 degree band.
 #define CHASSIS_STEER_NAV2_FLIP_ENTER_ECD 2112

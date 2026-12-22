@@ -42,6 +42,12 @@ typedef struct
 	Communicate_ReceiveData_t ReceiveData;
 
 	uint8_t init_flag;
+#if defined(ROBOT_TYPE_sentry_swerve) && SENTRY_STEER_NAV2_REFEREE_ENABLED
+	/* Count validated packets, including repeated events in a single DMA batch. */
+	uint8_t hurt_counter;
+	uint8_t power_counter;
+	uint8_t state_counter;
+#endif
 
 } referee_info_t;
 
@@ -88,11 +94,7 @@ typedef struct
  */
 referee_info_t *RefereeInit(UART_HandleTypeDef *referee_usart_handle);
 
-/**
- * @brief 获取裁判系统在线状态
- *
- * @return uint8_t 1: online, 0: offline
- */
+/** Return 1 after a valid referee frame has arrived and while the watchdog is live. */
 uint8_t RefereeIsOnline(void);
 
 /**

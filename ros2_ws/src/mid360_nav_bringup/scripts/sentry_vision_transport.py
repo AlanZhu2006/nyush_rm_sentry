@@ -36,6 +36,7 @@ def seal(body): return body + struct.pack('<H', crc16_sp(body))
 
 
 RELEASE = seal(struct.pack('<2sB6f', b'SP', 0, *([0.] * 6)))
+NAV_TELEMETRY_KINDS = {0x81: 'nav', 0x82: 'head', 0x83: 'health', 0x84: 'referee'}
 
 
 def validate_sp(frame, command=False):
@@ -102,8 +103,8 @@ class MixedParser:
                 elif header == b'\xa5\x5a' and not self.commands:
                     if len(self.buffer) < 4: break
                     packet_type = self.buffer[3]
-                    if self.buffer[2] == 1 and packet_type in (0x81, 0x82, 0x83):
-                        size, kind = 29, {0x81: 'nav', 0x82: 'head', 0x83: 'health'}[packet_type]
+                    if self.buffer[2] == 1 and packet_type in NAV_TELEMETRY_KINDS:
+                        size, kind = 29, NAV_TELEMETRY_KINDS[packet_type]
                 if not size:
                     self._consume(1); self.discarded += 1; continue
                 if len(self.buffer) < size: break

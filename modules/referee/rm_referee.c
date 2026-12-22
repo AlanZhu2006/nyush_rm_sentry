@@ -10,112 +10,144 @@
  */
 
 #include "rm_referee.h"
-#include "string.h"
 #include "crc_ref.h"
 #include "bsp_usart.h"
-#include "task.h"
 #include "daemon.h"
 #include "bsp_log.h"
 #include "cmsis_os.h"
+#include <stddef.h>
+#include <string.h>
 
 #define RE_RX_BUFFER_SIZE 255u // 裁判系统接收缓冲区大小
 
 static USARTInstance *referee_usart_instance; // 裁判系统串口实例
 static DaemonInstance *referee_daemon;		  // 裁判系统守护进程
 static referee_info_t referee_info;			  // 裁判系统数据
+static volatile uint8_t referee_has_frame;
+/* One incomplete frame followed by one full DMA event. */
+static uint8_t referee_rx_window[2u * RE_RX_BUFFER_SIZE - 1u];
+static volatile size_t referee_pending_len; /* Cleared by the watchdog task on link loss. */
 
-/**
- * @brief  读取裁判数据,中断中读取保证速度
- * @param  buff: 读取到的裁判系统原始数据
- * @retval 是否对正误判断做处理
- * @attention  在此判断帧头和CRC校验,无误再写入数据，不重复判断帧头
- */
-static void JudgeReadData(uint8_t *buff)
+_Static_assert(sizeof(xFrameHeader) == LEN_HEADER, "referee header wire size");
+
+/* The packed destination determines exactly how many payload bytes we can copy. */
+static const struct
 {
-	uint16_t judge_length; // 统计一帧数据长度
-	if (buff == NULL)	   // 空数据包，则不作任何处理
-		return;
+	uint16_t cmd_id;
+	uint16_t size;
+	void *destination;
+} referee_fields[] = {
+#define REFEREE_FIELD(id, field) {id, sizeof(referee_info.field), &referee_info.field}
+	REFEREE_FIELD(ID_game_state, GameState),
+	REFEREE_FIELD(ID_game_result, GameResult),
+	REFEREE_FIELD(ID_game_robot_survivors, GameRobotHP),
+	REFEREE_FIELD(ID_event_data, EventData),
+	REFEREE_FIELD(ID_supply_projectile_action, SupplyProjectileAction),
+	REFEREE_FIELD(ID_game_robot_state, GameRobotState),
+	REFEREE_FIELD(ID_power_heat_data, PowerHeatData),
+	REFEREE_FIELD(ID_game_robot_pos, GameRobotPos),
+	REFEREE_FIELD(ID_buff_musk, BuffMusk),
+	REFEREE_FIELD(ID_aerial_robot_energy, AerialRobotEnergy),
+	REFEREE_FIELD(ID_robot_hurt, RobotHurt),
+	REFEREE_FIELD(ID_feed_data, FeedData),
+	REFEREE_FIELD(ID_student_interactive, ReceiveData),
+#undef REFEREE_FIELD
+};
 
-	// 写入帧头数据(5-byte),用于判断是否开始存储裁判数据
-	memcpy(&referee_info.FrameHeader, buff, LEN_HEADER);
-
-	// 判断帧头数据(0)是否为0xA5
-	if (buff[SOF] == REFEREE_SOF)
+static uint8_t StoreRefereeFrame(const uint8_t *frame, uint16_t data_len)
+{
+	const uint16_t cmd_id = (uint16_t)frame[CMD_ID_Offset] |
+							((uint16_t)frame[CMD_ID_Offset + 1] << 8);
+	for (size_t i = 0; i < sizeof(referee_fields) / sizeof(referee_fields[0]); ++i)
 	{
-		// 帧头CRC8校验
-		if (Verify_CRC8_Check_Sum(buff, LEN_HEADER) == TRUE)
-		{
-			// 统计一帧数据长度(byte),用于CR16校验
-			judge_length = buff[DATA_LENGTH] + LEN_HEADER + LEN_CMDID + LEN_TAIL;
-			// 帧尾CRC16校验
-			if (Verify_CRC16_Check_Sum(buff, judge_length) == TRUE)
-			{
-				// 2个8位拼成16位int
-				referee_info.CmdID = (buff[6] << 8 | buff[5]);
-				// 解析数据命令码,将数据拷贝到相应结构体中(注意拷贝数据的长度)
-				// 第8个字节开始才是数据 data=7
-				switch (referee_info.CmdID)
-				{
-				case ID_game_state: // 0x0001
-					memcpy(&referee_info.GameState, (buff + DATA_Offset), LEN_game_state);
-					break;
-				case ID_game_result: // 0x0002
-					memcpy(&referee_info.GameResult, (buff + DATA_Offset), LEN_game_result);
-					break;
-				case ID_game_robot_survivors: // 0x0003
-					memcpy(&referee_info.GameRobotHP, (buff + DATA_Offset), LEN_game_robot_HP);
-					break;
-				case ID_event_data: // 0x0101
-					memcpy(&referee_info.EventData, (buff + DATA_Offset), LEN_event_data);
-					break;
-				case ID_supply_projectile_action: // 0x0102
-					memcpy(&referee_info.SupplyProjectileAction, (buff + DATA_Offset), LEN_supply_projectile_action);
-					break;
-				case ID_game_robot_state: // 0x0201
-					memcpy(&referee_info.GameRobotState, (buff + DATA_Offset), LEN_game_robot_state);
-					break;
-				case ID_power_heat_data: // 0x0202
-					memcpy(&referee_info.PowerHeatData, (buff + DATA_Offset), LEN_power_heat_data);
-					break;
-				case ID_game_robot_pos: // 0x0203
-					memcpy(&referee_info.GameRobotPos, (buff + DATA_Offset), LEN_game_robot_pos);
-					break;
-				case ID_buff_musk: // 0x0204
-					memcpy(&referee_info.BuffMusk, (buff + DATA_Offset), LEN_buff_musk);
-					break;
-				case ID_aerial_robot_energy: // 0x0205
-					memcpy(&referee_info.AerialRobotEnergy, (buff + DATA_Offset), LEN_aerial_robot_energy);
-					break;
-				case ID_robot_hurt: // 0x0206
-					memcpy(&referee_info.RobotHurt, (buff + DATA_Offset), LEN_robot_hurt);
-					break;
-				case ID_feed_data: // 0x0207
-					memcpy(&referee_info.FeedData, (buff + DATA_Offset), LEN_feed_data);
-					break;
-				case ID_student_interactive: // 0x0301   syhtodo接收代码未测试
-					memcpy(&referee_info.ReceiveData, (buff + DATA_Offset), LEN_receive_data);
-					break;
-				}
-			}
-		}
-		// 首地址加帧长度,指向CRC16下一字节,用来判断是否为0xA5,从而判断一个数据包是否有多帧数据
-		if (*(buff + sizeof(xFrameHeader) + LEN_CMDID + referee_info.FrameHeader.DataLength + LEN_TAIL) == 0xA5)
-		{ // 如果一个数据包出现了多帧数据,则再次调用解析函数,直到所有数据包解析完毕
-			JudgeReadData(buff + sizeof(xFrameHeader) + LEN_CMDID + referee_info.FrameHeader.DataLength + LEN_TAIL);
-		}
+		if (referee_fields[i].cmd_id != cmd_id)
+			continue;
+		/* Interactive frames may carry extra data after the stored prefix. */
+		const uint16_t size = referee_fields[i].size;
+		if (data_len < size || (data_len != size && cmd_id != ID_student_interactive))
+			return 0u;
+		memcpy(referee_fields[i].destination, frame + DATA_Offset, size);
+#if defined(ROBOT_TYPE_sentry_swerve) && SENTRY_STEER_NAV2_REFEREE_ENABLED
+		if (cmd_id == ID_robot_hurt)
+			++referee_info.hurt_counter;
+		else if (cmd_id == ID_power_heat_data)
+			++referee_info.power_counter;
+		else if (cmd_id == ID_game_robot_state)
+			++referee_info.state_counter;
+#endif
+		break;
 	}
+	memcpy(&referee_info.FrameHeader, frame, LEN_HEADER);
+	referee_info.CmdID = cmd_id;
+	return 1u;
 }
 
-/*裁判系统串口接收回调函数,解析数据 */
-static void RefereeRxCallback()
+static uint8_t JudgeReadData(uint8_t *buff, uint16_t recv_len)
 {
-	DaemonReload(referee_daemon);
-	JudgeReadData(referee_usart_instance->recv_buff);
+	size_t offset = 0;
+	size_t max_len = recv_len;
+	uint8_t received = 0u;
+	if (buff == NULL || recv_len == 0u || recv_len > RE_RX_BUFFER_SIZE)
+		return 0u;
+
+	const size_t pending = referee_pending_len;
+	if (pending != 0u)
+	{
+		memcpy(referee_rx_window + pending, buff, recv_len);
+		max_len += pending;
+		buff = referee_rx_window;
+	}
+	while (offset + LEN_HEADER <= max_len)
+	{
+		uint8_t *frame = buff + offset;
+		if (frame[SOF] != REFEREE_SOF || !Verify_CRC8_Check_Sum(frame, LEN_HEADER))
+		{
+			++offset;
+			continue;
+		}
+		const uint16_t data_len = (uint16_t)frame[1] | ((uint16_t)frame[2] << 8);
+		const size_t frame_len = (size_t)data_len + LEN_HEADER + LEN_CMDID + LEN_TAIL;
+		if (frame_len > RE_RX_BUFFER_SIZE)
+		{
+			++offset;
+			continue;
+		}
+		if (frame_len > max_len - offset)
+			break;
+		if (!Verify_CRC16_Check_Sum(frame, frame_len))
+		{
+			++offset;
+			continue;
+		}
+		received |= StoreRefereeFrame(frame, data_len);
+		offset += frame_len;
+	}
+
+	/* Keep only a possible frame prefix. Its length is strictly less than one frame. */
+	while (offset < max_len && buff[offset] != REFEREE_SOF)
+		++offset;
+	const size_t remaining = max_len - offset;
+	if (remaining != 0u)
+		memmove(referee_rx_window, buff + offset, remaining);
+	referee_pending_len = remaining;
+	return received;
+}
+
+static void RefereeRxCallback(void)
+{
+	/* USARTRegister starts RX before RefereeInit has finished registration. */
+	if (referee_usart_instance != NULL && referee_daemon != NULL &&
+		JudgeReadData(referee_usart_instance->recv_buff, referee_usart_instance->recv_len))
+	{
+		DaemonReload(referee_daemon);
+		referee_has_frame = 1u;
+	}
 }
 // 裁判系统丢失回调函数,重新初始化裁判系统串口
 static void RefereeLostCallback(void *arg)
 {
-	USARTServiceInit(referee_usart_instance);
+	referee_pending_len = 0u;
+	USARTServiceInit((USARTInstance *)arg);
 	LOGWARNING("[rm_ref] lost referee data");
 }
 
@@ -140,7 +172,7 @@ referee_info_t *RefereeInit(UART_HandleTypeDef *referee_usart_handle)
 
 uint8_t RefereeIsOnline(void)
 {
-	if (referee_daemon == NULL)
+	if (referee_daemon == NULL || !referee_has_frame)
 		return 0u;
 
 	return DaemonIsOnline(referee_daemon);

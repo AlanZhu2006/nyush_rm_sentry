@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bridge ROS 2 body velocity commands and the sentry swerve controller over USB CDC."""
+"""Bridge ROS 2 body and INS-world velocity commands and the sentry swerve controller over USB CDC."""
 
 import json
 import math
@@ -16,6 +16,7 @@ import serial
 from serial.tools import list_ports
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from sentry_vision_transport import SharedVisionTransport, RELEASE
+from std_msgs import msg as std_msgs
 from std_msgs.msg import Bool, Float64MultiArray, String
 
 
@@ -28,11 +29,16 @@ HEAD_TELEMETRY_TYPE = 0x82
 HEALTH_TELEMETRY_TYPE = 0x83
 # See HEALTH_TELEMETRY_TYPE in application/sentry/sentry_steer_nav2.c.
 HEALTH_BODY = struct.Struct("<2sBBHBBBBBhhhhBBBB4x")
+REFEREE_BODY = struct.Struct("<2sBBHBBHHHHHBBBHHh")
+REFEREE_INS_ONLINE = 0x02
 CHASSIS_STATES = ("motor_offline", "no_command", "stabilizing", "holding", "moving")
 PITCH_STATES = ("off", "idle", "arming", "active", "fault")
 PITCH_FAULTS = ("none", "no_feedback", "out_of_range", "feedback_lost", "can_id_conflict", "register")
 WHEELS = ("LF", "RF", "LB", "RB")
 COMMAND_ENABLE = 0x01
+COMMAND_WORLD_FRAME = 0x02
+COMMAND_POWER_BOOST = 0x04
+COMMAND_SPIN_PRIORITY = 0x08
 STATUS_HEAD_YAW_ONLINE = 0x04
 STATUS_HEAD_YAW_FEEDBACK_SUPPORTED = 0x40
 STATUS_HEAD_YAW_RIGHT_LIMIT = 0x80
@@ -47,23 +53,12 @@ MOTOR_COUNT = 4
 ECD_FULL_RANGE = 8192
 WHEEL_RADIUS_M = 0.060
 WHEEL_REDUCTION_RATIO = 19.0
-WHEEL_BASE_M = 0.350
-TRACK_WIDTH_M = 0.300
 STEER_ZERO_ECD = (6141, 6814, 4081, 1358)
 STEER_DIRECTION_SIGN = (1, 1, 1, 1)
 DRIVE_FEEDBACK_SIGN = (-1, 1, -1, 1)
-MODULE_X_M = (
-    0.5 * WHEEL_BASE_M,
-    0.5 * WHEEL_BASE_M,
-    -0.5 * WHEEL_BASE_M,
-    -0.5 * WHEEL_BASE_M,
-)
-MODULE_Y_M = (
-    0.5 * TRACK_WIDTH_M,
-    -0.5 * TRACK_WIDTH_M,
-    0.5 * TRACK_WIDTH_M,
-    -0.5 * TRACK_WIDTH_M,
-)
+# Encoder order LF, RF, LR, RR, expressed in the measured W-forward frame.
+MODULE_X_M = (0.150, -0.150, 0.150, -0.150)
+MODULE_Y_M = (-0.175, -0.175, 0.175, 0.175)
 
 
 def crc16_ccitt(data: bytes) -> int:
@@ -76,29 +71,75 @@ def crc16_ccitt(data: bytes) -> int:
     return crc
 
 
+def decode_referee(body: bytes, stamp_s: float) -> dict:
+    """Decode a CRC-checked 0x84 body into the shared referee state schema."""
+    (_, _, _, _, flags, robot_id, stage_time, hp, max_hp, limit, power_dw,
+     energy, hurt, count, heat, heat_limit, yaw_cdeg) = REFEREE_BODY.unpack(body)
+    ins_online = bool(flags & REFEREE_INS_ONLINE) and -18000 <= yaw_cdeg <= 18000
+    return {
+        "stamp_s": stamp_s,
+        "referee_online": bool(flags & 1),
+        "ins_online": ins_online,
+        "power_limit_active": bool(flags & 4),
+        "team": ("blue" if flags & 8 else "red") if robot_id else "unknown",
+        "robot_id": robot_id,
+        "game_progress": flags >> 4,
+        "stage_remain_time_s": stage_time,
+        "current_hp": hp,
+        "max_hp": max_hp,
+        "chassis_power_limit_w": limit,
+        "chassis_power_w": power_dw / 10.0,
+        "buffer_energy_j": energy,
+        "hurt_armor_id": hurt & 0x0F,
+        "hurt_type": hurt >> 4,
+        "hurt_counter": count,
+        "barrel_heat": heat,
+        "barrel_heat_limit": heat_limit,
+        "mcu_yaw_rad": math.radians(yaw_cdeg * 0.01) if ins_online else 0.0,
+    }
+
+
 def wrap_angle(angle: float) -> float:
     return math.atan2(math.sin(angle), math.cos(angle))
 
 
-def choose_port(requested: str) -> str:
+def choose_port(requested: str, allow_any_acm: bool = False) -> str:
     if requested:
         return requested
 
+    udev_alias = Path("/dev/sentry-controller")
+    if udev_alias.exists():
+        return str(udev_alias)
+
+    ports = list(list_ports.comports())
     nyush_ports = [
         port.device
-        for port in list_ports.comports()
+        for port in ports
         if port.vid == 0x0483 and port.pid == 0x00CA
     ]
     if len(nyush_ports) == 1:
         return nyush_ports[0]
+    if len(nyush_ports) > 1:
+        raise RuntimeError(
+            f"Multiple NYUSH USB controllers found (0483:00ca): {', '.join(nyush_ports)}; "
+            "set the 'port' parameter."
+        )
 
-    acm_ports = [port.device for port in list_ports.comports() if "ttyACM" in port.device]
-    if len(acm_ports) == 1:
-        return acm_ports[0]
-    if not acm_ports:
-        raise RuntimeError("No USB CDC controller found; set the 'port' parameter.")
+    acm_ports = [port for port in ports if "ttyACM" in port.device]
+    if allow_any_acm and len(acm_ports) == 1:
+        return acm_ports[0].device
+    if acm_ports:
+        details = ", ".join(
+            f"{p.device} ({p.vid or 0:04x}:{p.pid or 0:04x} {p.description})"
+            for p in acm_ports
+        )
+        raise RuntimeError(
+            "No NYUSH STM32 controller (VID:PID 0483:00ca or /dev/sentry-controller) found. "
+            f"Refusing to open unrelated CDC device(s): {details}. "
+            "Pass 'port' or 'allow_any_acm:=true' to override."
+        )
     raise RuntimeError(
-        f"Multiple USB CDC devices found: {', '.join(acm_ports)}; set the 'port' parameter."
+        "No NYUSH USB CDC controller (0483:00ca) found; connect the controller or set 'port'."
     )
 
 
@@ -108,6 +149,7 @@ class SentryNav2Bridge(Node):
     def __init__(self) -> None:
         super().__init__("sentry_nav2_bridge")
         self.declare_parameter("port", "")
+        self.declare_parameter("allow_any_acm", False)
         self.declare_parameter("vision_pty", "/tmp/nyush-rm-sentry-vision")
         self.declare_parameter("command_topic", "/cmd_vel")
         self.declare_parameter("odom_topic", "/wheel/odom")
@@ -119,6 +161,7 @@ class SentryNav2Bridge(Node):
         self.declare_parameter("max_angular_rad_s", 2.40)
 
         self._requested_port = str(self.get_parameter("port").value)
+        self._allow_any_acm = bool(self.get_parameter("allow_any_acm").value)
         command_topic = str(self.get_parameter("command_topic").value)
         odom_topic = str(self.get_parameter("odom_topic").value)
         command_rate_hz = float(self.get_parameter("command_rate_hz").value)
@@ -148,6 +191,8 @@ class SentryNav2Bridge(Node):
         self._last_motor_status: int | None = None
         self._command_sequence = 0
         self._latest_twist = Twist()
+        self._world_frame = False
+        self._control_flags = 0
         self._last_twist_monotonic: float | None = None
         self._emergency_stop = False
         self._latest_gimbal = Vector3()
@@ -160,6 +205,8 @@ class SentryNav2Bridge(Node):
         self._yaw = 0.0
 
         self._odom_publisher = self.create_publisher(Odometry, odom_topic, 20)
+        self._referee_publisher = self.create_publisher(String, "/referee/state", 10)
+        self._imu_yaw_publisher = self.create_publisher(std_msgs.Float64, "/sentry/mcu_imu_yaw", 10)
         self._head_yaw_online_publisher = self.create_publisher(
             Bool, "/sentry/head_yaw_online", 10
         )
@@ -173,6 +220,10 @@ class SentryNav2Bridge(Node):
             Float64MultiArray, "/sentry/head_yaw_feedback", 10
         )
         self.create_subscription(Twist, command_topic, self._twist_callback, 20)
+        self.create_subscription(
+            Twist, "/cmd_vel_world", lambda msg: self._twist_callback(msg, world_frame=True), 20
+        )
+        self.create_subscription(std_msgs.UInt8, "/sentry/control_flags", self._flags_callback, 10)
         self.create_subscription(Bool, "/emergency_stop", self._emergency_stop_callback, 10)
         self.create_subscription(Vector3, "/sentry/gimbal_manual", self._gimbal_callback, 20)
         self.create_timer(1.0 / command_rate_hz, self._send_command)
@@ -199,7 +250,7 @@ class SentryNav2Bridge(Node):
 
         reconnect_delay = float(self.get_parameter("serial_reconnect_delay_s").value)
         try:
-            port = choose_port(self._requested_port)
+            port = choose_port(self._requested_port, self._allow_any_acm)
             connection = serial.Serial(
                 port=port,
                 baudrate=115200,
@@ -262,9 +313,13 @@ class SentryNav2Bridge(Node):
             "automatic reconnect enabled"
         )
 
-    def _twist_callback(self, message: Twist) -> None:
+    def _flags_callback(self, message) -> None:
+        self._control_flags = message.data & (COMMAND_POWER_BOOST | COMMAND_SPIN_PRIORITY)
+
+    def _twist_callback(self, message: Twist, *, world_frame: bool = False) -> None:
         if not self._emergency_stop:
             self._latest_twist = message
+            self._world_frame = world_frame
             self._last_twist_monotonic = time.monotonic()
 
     def _emergency_stop_callback(self, message: Bool) -> None:
@@ -308,6 +363,11 @@ class SentryNav2Bridge(Node):
             vy *= scale
         wz = max(-max_angular, min(max_angular, wz))
 
+        flags = 0
+        if enabled:
+            flags = COMMAND_ENABLE | getattr(self, "_control_flags", 0)
+            if getattr(self, "_world_frame", False):
+                flags |= COMMAND_WORLD_FRAME
         body = COMMAND_BODY.pack(
             MAGIC,
             PROTOCOL_VERSION,
@@ -316,7 +376,7 @@ class SentryNav2Bridge(Node):
             round(vx * 1000.0),
             round(vy * 1000.0),
             round(wz * 1000.0),
-            COMMAND_ENABLE if enabled else 0,
+            flags,
         )
         self._command_sequence = (self._command_sequence + 1) & 0xFFFF
         frame = body + CRC.pack(crc16_ccitt(body))
@@ -373,6 +433,13 @@ class SentryNav2Bridge(Node):
         self._discarded_byte_count = self._vision.parser.discarded
         for kind, frame in frames:
             body = frame[:-CRC.size]
+            if kind == "referee":
+                state = decode_referee(body, self.get_clock().now().nanoseconds * 1e-9)
+                self._valid_frame_count += 1
+                self._referee_publisher.publish(String(data=json.dumps(state, allow_nan=False)))
+                if state["ins_online"]:
+                    self._imu_yaw_publisher.publish(std_msgs.Float64(data=state["mcu_yaw_rad"]))
+                continue
             if body[3] == HEALTH_TELEMETRY_TYPE:
                 self._valid_frame_count += 1
                 self._handle_health(body)
