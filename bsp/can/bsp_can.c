@@ -1,31 +1,52 @@
 #include "bsp_can.h"
 
-#include "bsp_dwt.h"
 #include "bsp_log.h"
 
 #include <stdlib.h>
 #include <string.h>
 
-#define CAN_BUS_COUNT 3
-#define CAN_BUSOFF_RETRY_MIN_MS 50.0f
-#define CAN_STATUS_LOG_MIN_MS 200.0f
+#define CAN_BUS_COUNT 3U
+#define CAN_BUSOFF_RETRY_MIN_MS 50U
+#define CAN_BUSOFF_RETRY_MID_MS 100U
+#define CAN_BUSOFF_RETRY_HIGH_MS 250U
+#define CAN_BUSOFF_RETRY_MAX_MS 500U
+#define CAN_EP_STALL_FLUSH_MS 100U
+#define CAN_STATUS_LOG_MIN_MS 2000U
 
 static CANInstance *can_instance[CAN_MX_REGISTER_CNT];
 static uint8_t instance_count;
 
 typedef struct
 {
+    volatile uint8_t started;
+    volatile uint8_t recovering;
     volatile uint8_t recover_request;
     volatile uint8_t warning_request;
+    volatile uint8_t tx_drop_log_pending;
+    volatile uint8_t has_recovered;
+    volatile uint8_t has_logged_status;
+    volatile uint8_t has_logged_tx_drop;
+    volatile uint8_t consecutive_busoff;
     volatile uint32_t psr;
     volatile uint32_t ecr;
+    volatile uint32_t drop_psr;
+    volatile uint32_t drop_ecr;
     volatile uint32_t recover_count;
     volatile uint32_t warning_count;
-    float last_recover_ms;
-    float last_status_log_ms;
+    volatile uint32_t tx_drop_count;
+    volatile uint32_t probe_tx_mask;
+    uint32_t last_recover_ms;
+    uint32_t last_status_log_ms;
+    uint32_t last_tx_drop_log_ms;
+    uint32_t last_ep_flush_ms;
 } CANBusHealth_s;
 
 static CANBusHealth_s can_health[CAN_BUS_COUNT];
+
+static uint32_t CANNowMs(void)
+{
+    return HAL_GetTick();
+}
 
 static FDCAN_HandleTypeDef *CANHandleByIndex(uint8_t index)
 {
@@ -68,14 +89,52 @@ static uint8_t CANDlcToLength(uint32_t dlc)
     return (uint8_t)(dlc & 0x0FU);
 }
 
-static uint8_t CANBusIsOff(const FDCAN_HandleTypeDef *hfdcan)
+static uint32_t CANBusOffRetryIntervalMs(uint8_t consecutive_busoff)
+{
+    if (consecutive_busoff <= 1U)
+        return CAN_BUSOFF_RETRY_MIN_MS;
+    if (consecutive_busoff == 2U)
+        return CAN_BUSOFF_RETRY_MID_MS;
+    if (consecutive_busoff == 3U)
+        return CAN_BUSOFF_RETRY_HIGH_MS;
+    return CAN_BUSOFF_RETRY_MAX_MS;
+}
+
+static uint8_t CANBusInBusOffOrInit(const FDCAN_HandleTypeDef *hfdcan)
 {
     if (hfdcan == NULL || hfdcan->Instance == NULL)
-        return 0;
-    /* Need both: BO means the controller is bus-off, INIT means it is still
-     * waiting for software to start the 128*11 recessive-bit recovery. */
-    return ((hfdcan->Instance->PSR & FDCAN_PSR_BO) != 0U) &&
+        return 1U;
+    return ((hfdcan->Instance->PSR & FDCAN_PSR_BO) != 0U) ||
            ((hfdcan->Instance->CCCR & FDCAN_CCCR_INIT) != 0U);
+}
+
+static uint8_t CANBusNeedsRecovery(uint8_t index, const FDCAN_HandleTypeDef *hfdcan)
+{
+    if (hfdcan == NULL || hfdcan->Instance == NULL || !can_health[index].started)
+        return 0U;
+    /* H7 FDCAN sets CCCR.INIT on bus-off and stays halted until software clears it. */
+    return ((hfdcan->Instance->CCCR & FDCAN_CCCR_INIT) != 0U);
+}
+
+static void CANMarkBusHealthyIfConfirmed(uint8_t index, const FDCAN_HandleTypeDef *hfdcan)
+{
+    CANBusHealth_s *health = &can_health[index];
+    const uint32_t mask = health->probe_tx_mask;
+
+    if (mask != 0U && (hfdcan->Instance->TXBTO & mask) != 0U)
+    {
+        health->probe_tx_mask = 0U;
+        health->consecutive_busoff = 0U;
+    }
+}
+
+static void CANRecordTxDrop(uint8_t index, uint32_t psr, uint32_t ecr)
+{
+    CANBusHealth_s *health = &can_health[index];
+    health->tx_drop_count++;
+    health->drop_psr = psr;
+    health->drop_ecr = ecr;
+    health->tx_drop_log_pending = 1U;
 }
 
 static HAL_StatusTypeDef CANConfigureReceive(FDCAN_HandleTypeDef *hfdcan)
@@ -112,11 +171,17 @@ static HAL_StatusTypeDef CANEnableNotifications(FDCAN_HandleTypeDef *hfdcan)
 
 static HAL_StatusTypeDef CANStartBus(FDCAN_HandleTypeDef *hfdcan)
 {
+    const int8_t index = CANIndexByHandle(hfdcan);
+
     if (CANConfigureReceive(hfdcan) != HAL_OK)
         return HAL_ERROR;
     if (HAL_FDCAN_Start(hfdcan) != HAL_OK)
         return HAL_ERROR;
-    return CANEnableNotifications(hfdcan);
+    if (CANEnableNotifications(hfdcan) != HAL_OK)
+        return HAL_ERROR;
+    if (index >= 0)
+        can_health[index].started = 1U;
+    return HAL_OK;
 }
 
 static void CANLeaveBusOff(FDCAN_HandleTypeDef *hfdcan)
@@ -145,75 +210,131 @@ static void CANLeaveBusOff(FDCAN_HandleTypeDef *hfdcan)
     (void)CANEnableNotifications(hfdcan);
 }
 
-static void CANRecoverHandle(FDCAN_HandleTypeDef *hfdcan, uint8_t from_isr)
+static void CANRecoverHandle(FDCAN_HandleTypeDef *hfdcan)
 {
     const int8_t index = CANIndexByHandle(hfdcan);
-    const float now_ms = DWT_GetTimeline_ms();
+    const uint32_t now_ms = CANNowMs();
     CANBusHealth_s *health;
+    uint32_t retry_ms;
 
     if (index < 0)
         return;
 
     health = &can_health[index];
-    if ((now_ms - health->last_recover_ms) < CAN_BUSOFF_RETRY_MIN_MS)
-        return;
+    retry_ms = CANBusOffRetryIntervalMs(health->consecutive_busoff);
 
+    const uint32_t irq_state = __get_PRIMASK();
+    __disable_irq();
+    if (health->recovering ||
+        !CANBusNeedsRecovery((uint8_t)index, hfdcan) ||
+        (health->has_recovered &&
+         (uint32_t)(now_ms - health->last_recover_ms) < retry_ms))
+    {
+        __set_PRIMASK(irq_state);
+        return;
+    }
+
+    health->recovering = 1U;
+    health->has_recovered = 1U;
     health->last_recover_ms = now_ms;
     health->psr = hfdcan->Instance->PSR;
     health->ecr = hfdcan->Instance->ECR;
     health->recover_count++;
-    health->recover_request = 1;
-
-    if (from_isr)
-    {
-        /* Start the ISO 11898 recovery sequence immediately. */
-        CLEAR_BIT(hfdcan->Instance->CCCR, FDCAN_CCCR_INIT);
-        hfdcan->ErrorCode = HAL_FDCAN_ERROR_NONE;
-        if (hfdcan->State != HAL_FDCAN_STATE_BUSY)
-            hfdcan->State = HAL_FDCAN_STATE_BUSY;
-        return;
-    }
+    health->recover_request = 1U;
+    health->probe_tx_mask = 0U;
+    if (health->consecutive_busoff < 255U)
+        health->consecutive_busoff++;
+    __set_PRIMASK(irq_state);
 
     CANLeaveBusOff(hfdcan);
+
+    __DMB();
+    health->recovering = 0U;
+}
+
+static void CANFlushStalledErrorPassive(uint8_t index, FDCAN_HandleTypeDef *hfdcan, uint32_t now_ms)
+{
+    CANBusHealth_s *health = &can_health[index];
+    const uint32_t psr = hfdcan->Instance->PSR;
+    const uint32_t ecr = hfdcan->Instance->ECR;
+    const uint32_t pending = hfdcan->Instance->TXBRP;
+
+    if (health->recovering || CANBusInBusOffOrInit(hfdcan))
+        return;
+    if ((psr & FDCAN_PSR_EP) == 0U || (ecr & 0xFFU) < 128U || pending == 0U)
+        return;
+    if ((uint32_t)(now_ms - health->last_ep_flush_ms) < CAN_EP_STALL_FLUSH_MS)
+        return;
+
+    const uint32_t irq_state = __get_PRIMASK();
+    __disable_irq();
+    if (!health->recovering &&
+        !CANBusInBusOffOrInit(hfdcan) &&
+        (uint32_t)(now_ms - health->last_ep_flush_ms) >= CAN_EP_STALL_FLUSH_MS)
+    {
+        health->last_ep_flush_ms = now_ms;
+        hfdcan->Instance->TXBCR = hfdcan->Instance->TXBRP;
+    }
+    __set_PRIMASK(irq_state);
 }
 
 static void CANLogPendingHealth(uint8_t index)
 {
     CANBusHealth_s *health = &can_health[index];
-    const float now_ms = DWT_GetTimeline_ms();
-    const uint32_t psr = health->psr;
-    const uint32_t ecr = health->ecr;
+    const uint32_t now_ms = CANNowMs();
 
-    if (!health->recover_request && !health->warning_request)
-        return;
-    if ((now_ms - health->last_status_log_ms) < CAN_STATUS_LOG_MIN_MS)
-        return;
-
-    health->last_status_log_ms = now_ms;
-
-    if (health->recover_request)
+    if ((health->recover_request || health->warning_request) &&
+        (!health->has_logged_status ||
+         (uint32_t)(now_ms - health->last_status_log_ms) >= CAN_STATUS_LOG_MIN_MS))
     {
-        health->recover_request = 0;
-        LOGERROR("[bsp_can] FDCAN%u bus-off recover count=%lu PSR=0x%08lx ECR=0x%08lx TEC=%lu REC=%lu LEC=%lu",
-                 (unsigned)(index + 1u),
-                 (unsigned long)health->recover_count,
-                 (unsigned long)psr,
-                 (unsigned long)ecr,
-                 (unsigned long)(ecr & 0xFFu),
-                 (unsigned long)((ecr >> 8) & 0x7Fu),
-                 (unsigned long)(psr & 0x7u));
+        const uint32_t psr = health->psr;
+        const uint32_t ecr = health->ecr;
+
+        health->has_logged_status = 1U;
+        health->last_status_log_ms = now_ms;
+
+        if (health->recover_request)
+        {
+            health->recover_request = 0U;
+            LOGERROR("[bsp_can] FDCAN%u bus-off recover count=%lu PSR=0x%08lx ECR=0x%08lx TEC=%lu REC=%lu LEC=%lu",
+                     (unsigned)(index + 1U),
+                     (unsigned long)health->recover_count,
+                     (unsigned long)psr,
+                     (unsigned long)ecr,
+                     (unsigned long)(ecr & 0xFFU),
+                     (unsigned long)((ecr >> 8) & 0x7FU),
+                     (unsigned long)(psr & 0x7U));
+        }
+
+        if (health->warning_request)
+        {
+            health->warning_request = 0U;
+            LOGWARNING("[bsp_can] FDCAN%u error status count=%lu PSR=0x%08lx ECR=0x%08lx TEC=%lu REC=%lu",
+                       (unsigned)(index + 1U),
+                       (unsigned long)health->warning_count,
+                       (unsigned long)psr,
+                       (unsigned long)ecr,
+                       (unsigned long)(ecr & 0xFFU),
+                       (unsigned long)((ecr >> 8) & 0x7FU));
+        }
     }
 
-    if (health->warning_request)
+    if (health->tx_drop_log_pending &&
+        (!health->has_logged_tx_drop ||
+         (uint32_t)(now_ms - health->last_tx_drop_log_ms) >= CAN_STATUS_LOG_MIN_MS))
     {
-        health->warning_request = 0;
-        LOGWARNING("[bsp_can] FDCAN%u error status count=%lu PSR=0x%08lx ECR=0x%08lx TEC=%lu REC=%lu",
-                   (unsigned)(index + 1u),
-                   (unsigned long)health->warning_count,
+        const uint32_t psr = health->drop_psr;
+        const uint32_t ecr = health->drop_ecr;
+
+        health->tx_drop_log_pending = 0U;
+        health->has_logged_tx_drop = 1U;
+        health->last_tx_drop_log_ms = now_ms;
+        LOGWARNING("[bsp_can] FDCAN%u TX skipped count=%lu PSR=0x%08lx TEC=%lu LEC=%lu",
+                   (unsigned)(index + 1U),
+                   (unsigned long)health->tx_drop_count,
                    (unsigned long)psr,
-                   (unsigned long)ecr,
-                   (unsigned long)(ecr & 0xFFu),
-                   (unsigned long)((ecr >> 8) & 0x7Fu));
+                   (unsigned long)(ecr & 0xFFU),
+                   (unsigned long)(psr & 0x7U));
     }
 }
 
@@ -224,8 +345,12 @@ void CANPollRecover(FDCAN_HandleTypeDef *hfdcan)
     if (index < 0)
         return;
 
-    if (CANBusIsOff(hfdcan))
-        CANRecoverHandle(hfdcan, 0);
+    CANMarkBusHealthyIfConfirmed((uint8_t)index, hfdcan);
+
+    if (CANBusNeedsRecovery((uint8_t)index, hfdcan))
+        CANRecoverHandle(hfdcan);
+    else
+        CANFlushStalledErrorPassive((uint8_t)index, hfdcan, CANNowMs());
 
     CANLogPendingHealth((uint8_t)index);
 }
@@ -252,9 +377,18 @@ static void CANServiceInit(void)
 
 static void CANRestart(FDCAN_HandleTypeDef *hfdcan)
 {
+    const int8_t index = CANIndexByHandle(hfdcan);
+
+    if (index >= 0)
+        can_health[index].recovering = 1U;
     (void)HAL_FDCAN_Stop(hfdcan);
     if (HAL_FDCAN_Init(hfdcan) != HAL_OK || CANStartBus(hfdcan) != HAL_OK)
         LOGERROR("[bsp_can] FDCAN restart failed");
+    if (index >= 0)
+    {
+        __DMB();
+        can_health[index].recovering = 0U;
+    }
 }
 
 CANInstance *CANRegister(CAN_Init_Config_s *config)
@@ -313,38 +447,109 @@ CANInstance *CANRegister(CAN_Init_Config_s *config)
 
 uint8_t CANTransmit(CANInstance *instance, float timeout)
 {
-    static uint32_t busy_count;
-    float start;
+    FDCAN_HandleTypeDef *hfdcan;
+    CANBusHealth_s *health;
+    int8_t index;
+    uint32_t psr;
+    uint32_t ecr;
 
     if (instance == NULL || instance->can_handle == NULL)
         return 0;
 
-    CANPollRecover(instance->can_handle);
+    hfdcan = instance->can_handle;
+    index = CANIndexByHandle(hfdcan);
+    if (index < 0)
+        return 0;
 
-    start = DWT_GetTimeline_ms();
-    while (HAL_FDCAN_GetTxFifoFreeLevel(instance->can_handle) == 0U)
+    health = &can_health[index];
+    CANPollRecover(hfdcan);
+
+    /* Never enqueue into or busy-wait on a bus that is bus-off, halted, or mid-recovery. */
+    if (health->recovering || CANBusInBusOffOrInit(hfdcan))
     {
-        CANPollRecover(instance->can_handle);
-        if ((DWT_GetTimeline_ms() - start) > timeout)
+        CANRecordTxDrop((uint8_t)index, hfdcan->Instance->PSR, hfdcan->Instance->ECR);
+        return 0;
+    }
+
+    /*
+     * TX Error Passive (TEC >= 128, e.g. disconnected/unpowered bus with AckError):
+     * keep at most one probe frame pending on the wire (refreshed by CANPollRecover)
+     * instead of filling the 28-slot FIFO and starving healthy buses in a busy-wait.
+     */
+    psr = hfdcan->Instance->PSR;
+    ecr = hfdcan->Instance->ECR;
+    if ((psr & FDCAN_PSR_EP) != 0U && (ecr & 0xFFU) >= 128U && hfdcan->Instance->TXBRP != 0U)
+    {
+        CANRecordTxDrop((uint8_t)index, psr, ecr);
+        return 0;
+    }
+
+    if (HAL_FDCAN_GetTxFifoFreeLevel(hfdcan) == 0U)
+    {
+        if (timeout <= 0.0f || (psr & FDCAN_PSR_EP) != 0U)
         {
-            LOGWARNING("[bsp_can] FDCAN TX FIFO full, count=%lu PSR=0x%08lx",
-                       (unsigned long)busy_count++,
-                       (unsigned long)instance->can_handle->Instance->PSR);
+            CANRecordTxDrop((uint8_t)index, psr, ecr);
             return 0;
+        }
+
+        const uint8_t use_dwt =
+            ((CoreDebug->DEMCR & CoreDebug_DEMCR_TRCENA_Msk) != 0U) &&
+            ((DWT->CTRL & DWT_CTRL_CYCCNTENA_Msk) != 0U) &&
+            (SystemCoreClock >= 1000000U) &&
+            (timeout <= 100.0f);
+        const uint32_t start_cyc = use_dwt ? DWT->CYCCNT : 0U;
+        const uint32_t timeout_cyc = use_dwt ? (uint32_t)(timeout * ((float)SystemCoreClock * 0.001f)) : 0U;
+        const uint32_t start_tick = CANNowMs();
+        const uint32_t timeout_ms = (uint32_t)(timeout + 0.999f);
+
+        while (HAL_FDCAN_GetTxFifoFreeLevel(hfdcan) == 0U)
+        {
+            psr = hfdcan->Instance->PSR;
+            ecr = hfdcan->Instance->ECR;
+            if (health->recovering || CANBusInBusOffOrInit(hfdcan) || (psr & FDCAN_PSR_EP) != 0U)
+            {
+                CANPollRecover(hfdcan);
+                CANRecordTxDrop((uint8_t)index, psr, ecr);
+                return 0;
+            }
+            if (use_dwt)
+            {
+                if ((uint32_t)(DWT->CYCCNT - start_cyc) > timeout_cyc)
+                {
+                    CANRecordTxDrop((uint8_t)index, psr, ecr);
+                    return 0;
+                }
+            }
+            else if ((uint32_t)(CANNowMs() - start_tick) >= timeout_ms)
+            {
+                CANRecordTxDrop((uint8_t)index, psr, ecr);
+                return 0;
+            }
         }
     }
 
-    /* HAL selects the FIFO slot before writing it. Serialize concurrent senders. */
+    /* HAL selects the FIFO slot before writing it. Serialize concurrent senders and recovery. */
     const uint32_t irq_state = __get_PRIMASK();
     __disable_irq();
-    const HAL_StatusTypeDef status = HAL_FDCAN_AddMessageToTxFifoQ(instance->can_handle,
-                                                                 &instance->txconf,
-                                                                 instance->tx_buff);
+    if (health->recovering || CANBusInBusOffOrInit(hfdcan) ||
+        HAL_FDCAN_GetTxFifoFreeLevel(hfdcan) == 0U)
+    {
+        __set_PRIMASK(irq_state);
+        CANRecordTxDrop((uint8_t)index, hfdcan->Instance->PSR, hfdcan->Instance->ECR);
+        return 0;
+    }
+    const uint32_t put_idx = (hfdcan->Instance->TXFQS & FDCAN_TXFQS_TFQPI) >> FDCAN_TXFQS_TFQPI_Pos;
+    const HAL_StatusTypeDef status = HAL_FDCAN_AddMessageToTxFifoQ(hfdcan,
+                                                                   &instance->txconf,
+                                                                   instance->tx_buff);
+    if (status == HAL_OK && health->consecutive_busoff != 0U && health->probe_tx_mask == 0U)
+        health->probe_tx_mask = (1UL << put_idx);
     __set_PRIMASK(irq_state);
+
     if (status != HAL_OK)
     {
-        CANPollRecover(instance->can_handle);
-        LOGWARNING("[bsp_can] failed to enqueue FDCAN frame, count=%lu", (unsigned long)busy_count++);
+        CANPollRecover(hfdcan);
+        CANRecordTxDrop((uint8_t)index, hfdcan->Instance->PSR, hfdcan->Instance->ECR);
         return 0;
     }
     return 1;
@@ -400,11 +605,18 @@ static void CANFIFO0Callback(FDCAN_HandleTypeDef *hfdcan)
 {
     FDCAN_RxHeaderTypeDef rx_header;
     uint8_t rx_data[8];
+    const int8_t index = CANIndexByHandle(hfdcan);
 
     while (HAL_FDCAN_GetRxFifoFillLevel(hfdcan, FDCAN_RX_FIFO0) != 0U)
     {
         if (HAL_FDCAN_GetRxMessage(hfdcan, FDCAN_RX_FIFO0, &rx_header, rx_data) != HAL_OK)
             return;
+
+        if (index >= 0)
+        {
+            can_health[index].probe_tx_mask = 0U;
+            can_health[index].consecutive_busoff = 0U;
+        }
 
         uint8_t rx_length = CANDlcToLength(rx_header.DataLength);
         if (rx_length > sizeof(rx_data))
@@ -437,7 +649,7 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t rx_fifo0_it
             can_health[index].psr = hfdcan->Instance->PSR;
             can_health[index].ecr = hfdcan->Instance->ECR;
             can_health[index].warning_count++;
-            can_health[index].warning_request = 1;
+            can_health[index].warning_request = 1U;
         }
     }
 }
@@ -454,16 +666,18 @@ void HAL_FDCAN_ErrorStatusCallback(FDCAN_HandleTypeDef *hfdcan, uint32_t ErrorSt
     health->psr = hfdcan->Instance->PSR;
     health->ecr = hfdcan->Instance->ECR;
 
+    /*
+     * Keep ISR strictly lock-free and reentrant: defer HAL_FDCAN_Stop/Start and
+     * logging to task-context CANPollRecover() instead of mutating HAL state or
+     * calling non-reentrant timing helpers from interrupt context.
+     */
     if ((ErrorStatusITs & FDCAN_IT_BUS_OFF) != 0U &&
         (hfdcan->Instance->PSR & FDCAN_PSR_BO) != 0U)
-    {
-        CANRecoverHandle(hfdcan, 1);
         return;
-    }
 
     if ((ErrorStatusITs & (FDCAN_IT_ERROR_WARNING | FDCAN_IT_ERROR_PASSIVE)) != 0U)
     {
         health->warning_count++;
-        health->warning_request = 1;
+        health->warning_request = 1U;
     }
 }
