@@ -1,0 +1,45 @@
+# Example map-frame poses [x_m, y_m, yaw_rad]. Survey and replace before deployment.
+# Red and blue use the arena.yaml fixture. Local test uses a room-centered origin.
+red:
+  service_zone: [-4.0, -0.5, -1.571]
+  central_zone: [-4.0, -8.0, -1.571]
+  outpost_zone: [-3.5, -5.0, -1.571]
+  base_zone: [-5.5, -1.5, 0.0]
+  patrol_waypoints:
+    - [-5.8, -3.0, -1.571]
+    - [-5.5, -5.5, -1.571]
+    - [-3.5, -6.5, 1.571]
+blue:
+  service_zone: [-4.0, -15.5, 1.571]
+  central_zone: [-4.0, -8.0, 1.571]
+  outpost_zone: [-3.5, -11.0, 1.571]
+  base_zone: [-5.5, -14.5, 0.0]
+  patrol_waypoints:
+    - [-5.8, -13.0, 1.571]
+    - [-5.5, -10.5, 1.571]
+    - [-3.5, -9.5, -1.571]
+local_test:
+  service_zone: [-2.0, -1.0, 0.0]
+  central_zone: [1.0, 0.0, 0.0]
+  outpost_zone: [2.0, 1.0, 3.142]
+  base_zone: [-2.0, 1.0, 0.0]
+  patrol_waypoints:
+    - [-1.0, 1.0, 0.0]
+    - [1.0, 1.0, -1.571]
+    - [1.0, -1.0, 3.142]
+    - [-1.0, -1.0, 1.571]
+# Select arena_profile:=rmuc_2025 with a matching 29 x 16 m map and PCD.
+# Blue is rotated about (14.5, 8). Patrol pairs inherit the team's base yaw.
+rmuc_2025:
+  red:
+    service_zone: [3.4, 9.5, 0.0]
+    base_zone: [3.8, 8.0, 0.0]
+    outpost_zone: [9.5, 11.2, 0.0]
+    central_zone: [13.0, 9.5, 0.0]
+    patrol: [[6.8, 9.5], [9.5, 6.2], [11.2, 9.5], [6.8, 6.5]]
+  blue:
+    service_zone: [25.6, 6.5, 3.141592653589793]
+    base_zone: [25.2, 8.0, 3.141592653589793]
+    outpost_zone: [19.5, 4.8, 3.141592653589793]
+    central_zone: [16.0, 6.5, 3.141592653589793]
+    patrol: [[22.2, 6.5], [19.5, 9.8], [17.8, 6.5], [22.2, 9.5]]
