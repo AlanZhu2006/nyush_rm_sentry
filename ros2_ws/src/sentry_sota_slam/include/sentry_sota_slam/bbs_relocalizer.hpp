@@ -90,10 +90,10 @@ class BbsRelocalizer {
     if (pts2d.size() >= 2000) {
       constexpr double kCoarseCell = 0.50;
       constexpr double kInvCoarse = 1.0 / kCoarseCell;
-      std::unordered_map<std::int64_t, std::uint32_t> cell_counts;
+      std::unordered_map<std::uint64_t, std::uint32_t> cell_counts;
       cell_counts.reserve(pts2d.size() / 8 + 64);
-      auto pack_key = [](int cx, int cy) noexcept -> std::int64_t {
-        return (static_cast<std::int64_t>(cx) << 32) |
+      auto pack_key = [](int cx, int cy) noexcept -> std::uint64_t {
+        return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(cx)) << 32) |
                static_cast<std::uint64_t>(static_cast<std::uint32_t>(cy));
       };
       for (const auto &p : pts2d) {
@@ -588,7 +588,7 @@ class BbsRelocalizer {
       double sy = 0.0;
       std::uint32_t count = 0;
     };
-    std::unordered_map<std::int64_t, CellAccum> cells;
+    std::unordered_map<std::uint64_t, CellAccum> cells;
     cells.reserve(std::min<std::size_t>(points.size(), 2048u));
 
     for (const auto &p : points) {
@@ -597,8 +597,9 @@ class BbsRelocalizer {
       if (r2 < 0.16 || r2 > max_r2) continue;
       const int cx = static_cast<int>(std::floor(p.x() * inv_leaf));
       const int cy = static_cast<int>(std::floor(p.y() * inv_leaf));
-      const std::int64_t key = (static_cast<std::int64_t>(cx) << 32) |
-                               static_cast<std::uint64_t>(static_cast<std::uint32_t>(cy));
+      const std::uint64_t key =
+          (static_cast<std::uint64_t>(static_cast<std::uint32_t>(cx)) << 32) |
+          static_cast<std::uint64_t>(static_cast<std::uint32_t>(cy));
       auto &acc = cells[key];
       acc.sx += p.x();
       acc.sy += p.y();

@@ -177,6 +177,7 @@ struct VgicpResult {
   std::size_t total_source = 0;
   int iterations = 0;
   bool converged = false;
+  bool gn_valid = false;  // True iff at least one Gauss-Newton step had >= 10 valid correspondences
 };
 
 /**
@@ -320,11 +321,13 @@ class FastVGICP {
     }
 
     // Use 26-neighbor lookup in fine stage too to avoid diagonal voxel boundary misses (fixes M9!).
+    bool fine_gn_valid = false;
     result.converged = RunGaussNewtonStage(
         target_voxels_, config_.voxel_resolution, config_.max_correspondence_dist,
         config_.robust_cauchy_scale, config_.max_iterations, /*use_26_neighbors=*/true,
         z_prior, prior_factor, src_pts, src_covs, R, t, final_H, final_map_H,
-        final_loc, total_iters, last_trans_step, last_rot_step);
+        final_loc, total_iters, last_trans_step, last_rot_step, &fine_gn_valid);
+    result.gn_valid = fine_gn_valid;
     result.last_trans_step = last_trans_step;
     result.last_rot_step = last_rot_step;
     result.iterations = total_iters;
@@ -524,12 +527,16 @@ class FastVGICP {
                            LocalizabilityReport &final_loc,
                            int &total_iters,
                            double &last_trans_step,
-                           double &last_rot_step) const {
+                           double &last_rot_step,
+                           bool *out_gn_valid = nullptr) const {
     const double inv_res = 1.0 / voxel_res;
     const double max_dist_sq = max_corr_dist * max_corr_dist;
     const double cauchy_scale_sq = std::max(1e-4, cauchy_scale * cauchy_scale);
     const int threads = std::max(1, config_.num_threads);
     const std::size_t n_pts = src_pts.size();
+    if (out_gn_valid != nullptr) {
+      *out_gn_valid = false;
+    }
 
     for (int iter = 0; iter < max_iters; ++iter) {
       ++total_iters;
@@ -554,7 +561,11 @@ class FastVGICP {
 
 #pragma omp for schedule(static)
         for (std::int64_t idx = 0; idx < static_cast<std::int64_t>(n_pts); ++idx) {
-          const Eigen::Vector3d q = R * src_pts[idx] + t;
+          // Robot-centered tangent parameterization: R' = Exp(d_omega) * R, t' = t + d_t.
+          // Ensures exact translation-invariance of H_map, SuperLoc projection, and ESKF priors
+          // anywhere on the 28 m RMUC arena (fixes 3-way P0 far-origin lever-arm distortion!).
+          const Eigen::Vector3d q_rel = R * src_pts[idx];
+          const Eigen::Vector3d q = q_rel + t;
           const VoxelGaussian *target =
               LookupNearestVoxel(table, q, inv_res, max_dist_sq, use_26_neighbors);
           if (target == nullptr) {
@@ -571,7 +582,7 @@ class FastVGICP {
           const double weight = 1.0 / (1.0 + mahal_sq / cauchy_scale_sq);
 
           Eigen::Matrix<double, 3, 6> J;
-          J.block<3, 3>(0, 0) = SkewSymmetric(q);
+          J.block<3, 3>(0, 0) = SkewSymmetric(q_rel);
           J.block<3, 3>(0, 3) = -Eigen::Matrix3d::Identity();
 
           const Eigen::Matrix<double, 6, 3> Jt_W = (weight * J.transpose()) * omega;
@@ -591,7 +602,8 @@ class FastVGICP {
       }
 #else
       for (std::size_t idx = 0; idx < n_pts; ++idx) {
-        const Eigen::Vector3d q = R * src_pts[idx] + t;
+        const Eigen::Vector3d q_rel = R * src_pts[idx];
+        const Eigen::Vector3d q = q_rel + t;
         const VoxelGaussian *target =
             LookupNearestVoxel(table, q, inv_res, max_dist_sq, use_26_neighbors);
         if (target == nullptr) {
@@ -608,7 +620,7 @@ class FastVGICP {
         const double weight = 1.0 / (1.0 + mahal_sq / cauchy_scale_sq);
 
         Eigen::Matrix<double, 3, 6> J;
-        J.block<3, 3>(0, 0) = SkewSymmetric(q);
+        J.block<3, 3>(0, 0) = SkewSymmetric(q_rel);
         J.block<3, 3>(0, 3) = -Eigen::Matrix3d::Identity();
 
         const Eigen::Matrix<double, 6, 3> Jt_W = (weight * J.transpose()) * omega;
@@ -620,6 +632,9 @@ class FastVGICP {
 
       if (valid_corrs < 10) {
         return false;
+      }
+      if (out_gn_valid != nullptr) {
+        *out_gn_valid = true;
       }
 
       // SuperLoc (ICRA 2025) / X-ICP (T-RO 2024) directional localizability projection:
@@ -667,7 +682,7 @@ class FastVGICP {
       const Eigen::Vector3d d_t = xi.tail<3>();
       const Eigen::Matrix3d dR = ExpSO3(d_omega);
       R = dR * R;
-      t = dR * t + d_t;
+      t += d_t;
 
       Eigen::Quaterniond q_norm(R);
       q_norm.normalize();

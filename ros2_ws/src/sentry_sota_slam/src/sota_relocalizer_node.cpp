@@ -306,15 +306,15 @@ class SotaRelocalizerNode : public rclcpp::Node {
                 local_ground_z_.size(), map_ground_z_);
   }
 
-  static std::int64_t PackGroundKey(int cx, int cy) noexcept {
-    return (static_cast<std::int64_t>(cx) << 32) |
+  static std::uint64_t PackGroundKey(int cx, int cy) noexcept {
+    return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(cx)) << 32) |
            static_cast<std::uint64_t>(static_cast<std::uint32_t>(cy));
   }
 
   void BuildLocalGroundGrid(const std::vector<Eigen::Vector3d> &all_pts) {
     local_ground_z_.clear();
     constexpr double kInvCell = 1.0 / kGroundGridCellM;
-    std::unordered_map<std::int64_t, std::vector<double>> bins;
+    std::unordered_map<std::uint64_t, std::vector<double>> bins;
     bins.reserve(all_pts.size() / 16 + 64);
     const double z_min = map_ground_z_ - 0.15;
     const double z_max = map_ground_z_ + 1.50;
@@ -391,6 +391,10 @@ class SotaRelocalizerNode : public rclcpp::Node {
     const bool has_yaw = q.norm() > 1e-3 && std::isfinite(q.norm());
     const double yaw = has_yaw ? YawFromR(q.normalized().toRotationMatrix()) : 0.0;
 
+    {
+      std::lock_guard<std::mutex> sub_lock(submap_mutex_);
+      scan_buffer_.clear();
+    }
     std::lock_guard<std::mutex> lock(state_mutex_);
     manual_seed_active_ = true;
     manual_seed_x_ = p.x;
@@ -525,8 +529,9 @@ class SotaRelocalizerNode : public rclcpp::Node {
       job.current_map_to_odom = map_to_odom_;
       job.generation = generation_;
       job.force_global_bbs = !localized_ || relocalizing_;
-      job.has_prior_pose = ever_locked_;
-      if (ever_locked_) {
+      // Never enforce the old pose's 6 m jump gate during an explicit manual /initialpose!
+      job.has_prior_pose = ever_locked_ && !manual_seed_active_;
+      if (job.has_prior_pose) {
         job.prior_map_to_base = map_to_odom_ * odom_to_base;
       }
 
@@ -676,7 +681,8 @@ class SotaRelocalizerNode : public rclcpp::Node {
                                       job.prior_map_to_base.translation().head<2>())
                                          .norm()
                                    : 0.0;
-          if (job.has_prior_pose && max_recovery_jump_m_ > 0.0 && pdist > max_recovery_jump_m_) {
+          if (job.has_prior_pose && job.use_roi && max_recovery_jump_m_ > 0.0 &&
+              pdist > max_recovery_jump_m_) {
             continue;
           }
           cands.push_back({res, metric, pdist});
@@ -742,6 +748,8 @@ class SotaRelocalizerNode : public rclcpp::Node {
       sentry_sota_slam::PosePriorFactor prior_factor;
       {
         std::lock_guard<std::mutex> lock(state_mutex_);
+        // Reject stale job before mutating shared ESKF or tracking timestamp (fixes race on /initialpose).
+        if (job.generation != generation_) return;
         const double dt_s =
             (last_track_stamp_s_ > 0.0 && job.stamp_s > last_track_stamp_s_)
                 ? (job.stamp_s - last_track_stamp_s_)
@@ -802,11 +810,14 @@ class SotaRelocalizerNode : public rclcpp::Node {
         bool commit_lock = (need_consistent <= 1);
         if (!commit_lock) {
           if (pending_relock_.has_value()) {
-            const double dxy = (solved_map_to_odom.translation().head<2>() -
-                                pending_relock_->translation().head<2>())
-                                   .norm();
+            // Compare actual robot pose in map frame (NOT map->odom origin translation, which
+            // cancels rotation errors at large odom offsets; Codex P1!).
+            const Eigen::Isometry3d cur_base = solved_map_to_odom * job.odom_to_base;
+            const Eigen::Isometry3d prev_base = (*pending_relock_) * job.odom_to_base;
+            const double dxy =
+                (cur_base.translation().head<2>() - prev_base.translation().head<2>()).norm();
             const double dyaw = std::abs(NormalizeAngle(
-                YawFromIso(solved_map_to_odom) - YawFromIso(*pending_relock_)));
+                YawFromIso(cur_base) - YawFromIso(prev_base)));
             if (dxy < 0.35 && dyaw < 10.0 * M_PI / 180.0) {
               ++consistent_relock_streak_;
             } else {
@@ -857,10 +868,16 @@ class SotaRelocalizerNode : public rclcpp::Node {
       }
     } else if (use_eskf_fusion_) {
       // Exact Information-Matrix MAP/ESKF posterior commit:
+      // Require an actual valid Gauss-Newton solve with >= 15 inliers and nonzero Hessian so a
+      // failed (< 10 correspondences) solve can never refresh last_good_track_time_ (Codex P1!).
       const Eigen::Isometry3d predicted_base = map_to_odom_ * job.odom_to_base;
+      const bool vgicp_valid_solve =
+          best_res.gn_valid && best_res.inliers >= 15 &&
+          best_res.map_hessian.diagonal().tail<3>().maxCoeff() > 1.0;
+      const double eff_info_gain = vgicp_valid_solve ? best_res.normalized_info_gain : 0.0;
       eskf_out = eskf_.CommitMapSolve(
           predicted_base, best_res.pose, best_res.map_hessian,
-          best_res.normalized_info_gain, vgicp_.config().enforce_planar);
+          eff_info_gain, vgicp_.config().enforce_planar);
       if (eskf_out.accepted) {
         map_to_odom_ = SolvePlanarMapToOdom(best_res.pose, job.odom_to_base);
         consecutive_bad_frames_ = 0;
@@ -879,9 +896,9 @@ class SotaRelocalizerNode : public rclcpp::Node {
                     eskf_out.sigma_xy_m, eskf_out.sigma_yaw_rad * 180.0 / M_PI,
                     best_res.normalized_info_gain, eskf_out.mahalanobis_sq);
       } else {
-        // Transient occlusion / single outlier frame: gracefully coast on LIO prior!
+        // Transient occlusion / single outlier frame: gracefully coast on LIO prior
+        // WITHOUT refreshing last_good_track_time_ so the localization watchdog remains truthful.
         authoritative_base = predicted_base;
-        last_good_track_time_ = std::chrono::steady_clock::now();
         pose_accepted_for_pub = true;
       }
     } else {
@@ -1040,7 +1057,7 @@ class SotaRelocalizerNode : public rclcpp::Node {
   double team_roi_radius_ = 5.0;
   double map_ground_z_ = 0.0;
   double last_track_stamp_s_ = 0.0;
-  std::unordered_map<std::int64_t, double> local_ground_z_;
+  std::unordered_map<std::uint64_t, double> local_ground_z_;
 
   sentry_sota_slam::FastVGICP vgicp_;
   sentry_sota_slam::BbsRelocalizer bbs_;

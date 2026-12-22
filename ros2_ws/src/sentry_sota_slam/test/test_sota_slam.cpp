@@ -660,3 +660,71 @@ TEST(AuditRegressionTests, SuperLocLocalizabilityAndInformationMatrixEskf) {
   }
   EXPECT_TRUE(triggered) << "Prolonged null map match must inflate ESKF uncertainty to trigger relock!";
 }
+
+TEST(AuditRegressionTests, VgicpRobotCenteredJacobianIsTranslationInvariantAtRmucBlueSide) {
+  auto build_room = [](double cx, double cy) {
+    std::vector<Eigen::Vector3d> pts;
+    for (double z = 0.2; z <= 1.5; z += 0.12) {
+      for (double x = cx - 4.0; x <= cx + 4.0; x += 0.12) {
+        pts.emplace_back(x, cy - 3.5, z);
+        pts.emplace_back(x, cy + 3.5, z);
+      }
+      for (double y = cy - 3.5; y <= cy + 3.5; y += 0.12) {
+        pts.emplace_back(cx - 4.0, y, z);
+        pts.emplace_back(cx + 4.0, y, z);
+      }
+    }
+    return pts;
+  };
+
+  auto run_at = [&](double cx, double cy) {
+    const auto map_pts = build_room(cx, cy);
+    sentry_sota_slam::VgicpConfig cfg;
+    cfg.enforce_planar = true;
+    cfg.num_threads = 2;
+    sentry_sota_slam::FastVGICP vgicp(cfg);
+    vgicp.SetTargetPoints(map_pts);
+
+    Eigen::Isometry3d T_true = Eigen::Isometry3d::Identity();
+    T_true.translation() = Eigen::Vector3d(cx, cy, 0.0);
+    T_true.linear() = Eigen::AngleAxisd(0.05, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+
+    std::vector<Eigen::Vector3d> scan;
+    scan.reserve(map_pts.size());
+    for (const auto &p : map_pts) scan.push_back(T_true.inverse() * p);
+    std::vector<Eigen::Vector3d> src_pts;
+    std::vector<Eigen::Matrix3d> src_covs;
+    vgicp.PrepareSourceScan(scan, src_pts, src_covs);
+
+    Eigen::Isometry3d T_prior = Eigen::Isometry3d::Identity();
+    T_prior.translation() = Eigen::Vector3d(cx, cy, 0.0);
+
+    sentry_sota_slam::MapPoseEskf eskf;
+    eskf.Initialize(Eigen::Isometry3d::Identity(), 0.04, 0.02, 0.05);
+    const auto pf = eskf.MakePriorFactor(T_prior, true);
+    return vgicp.AlignPrepared(
+        src_pts, src_covs, T_prior, std::numeric_limits<double>::quiet_NaN(), pf);
+  };
+
+  const auto res_origin = run_at(0.0, 0.0);
+  const auto res_blue = run_at(25.6, 6.45);
+  EXPECT_TRUE(res_blue.gn_valid);
+  EXPECT_TRUE(res_blue.converged);
+  EXPECT_LE(res_blue.iterations, 8);
+  const double err_xy =
+      (res_blue.pose.translation().head<2>() - Eigen::Vector2d(25.6, 6.45)).norm();
+  const double yaw_blue = std::atan2(res_blue.pose.rotation()(1, 0), res_blue.pose.rotation()(0, 0));
+  EXPECT_LT(err_xy, 0.01);
+  EXPECT_NEAR(yaw_blue, 0.05, 0.005);
+  // Rotational curvature H_rr(2,2) MUST be translation-invariant (NOT 100x inflated by 26^2)!
+  EXPECT_NEAR(res_blue.map_hessian(2, 2), res_origin.map_hessian(2, 2),
+              0.08 * std::max(1.0, res_origin.map_hessian(2, 2)));
+
+  // Codex P1 gn_valid regression: empty/far scan (< 10 correspondences) must report gn_valid=false!
+  sentry_sota_slam::FastVGICP vgicp_far;
+  vgicp_far.SetTargetPoints(build_room(0.0, 0.0));
+  std::vector<Eigen::Vector3d> far_pts(20, Eigen::Vector3d(50.0, 50.0, 0.5));
+  std::vector<Eigen::Matrix3d> far_covs(20, Eigen::Matrix3d::Identity() * 0.25);
+  const auto res_fail = vgicp_far.AlignPrepared(far_pts, far_covs, Eigen::Isometry3d::Identity());
+  EXPECT_FALSE(res_fail.gn_valid);
+}
