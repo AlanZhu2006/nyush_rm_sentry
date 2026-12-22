@@ -42,7 +42,7 @@ def _load_secondary_mount(filename):
     return read_vector('xyz'), read_vector('rpy')
 
 
-def _sensor_pipeline(context, dual_livox_config, scan_config):
+def _sensor_pipeline(context, dual_livox_config, scan_config, self_mask_file):
     use_sim_time = LaunchConfiguration('use_sim_time')
     livox_config = LaunchConfiguration('livox_config')
     xfer_format = ParameterValue(LaunchConfiguration('xfer_format'), value_type=int)
@@ -109,6 +109,10 @@ def _sensor_pipeline(context, dual_livox_config, scan_config):
             parameters=[{
                 'fixed_frame': ParameterValue(
                     LaunchConfiguration('dual_lidar_fixed_frame'), value_type=str),
+                'imu_topic': '/livox/imu_192_168_1_182',
+                'self_mask_file': str(self_mask_file) if self_mask_file.is_file() else '',
+                'allow_single_lidar_fallback': ParameterValue(
+                    LaunchConfiguration('allow_single_lidar_fallback'), value_type=bool),
                 'use_sim_time': ParameterValue(use_sim_time, value_type=bool),
             }],
             on_exit=Shutdown(reason='dual MID-360 fusion exited'),
@@ -132,6 +136,7 @@ def generate_launch_description():
     default_livox_config = share / 'config' / 'mid360_config.json'
     dual_livox_config = share / 'config' / 'dual_mid360_config.json'
     scan_config = share / 'config' / 'pointcloud_to_laserscan.yaml'
+    self_mask_file = share / 'config' / 'lidar_self_mask.yaml'
 
     use_sim_time = LaunchConfiguration('use_sim_time')
 
@@ -163,13 +168,16 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'dual_lidar_fixed_frame', default_value='',
             description='Fixed TF frame for aligning dual LiDAR observations in motion'),
+        DeclareLaunchArgument(
+            'allow_single_lidar_fallback', default_value='false',
+            description='Allow primary-only fallback if secondary MID-360 drops out'),
         DeclareLaunchArgument('base_length', default_value='0.55'),
         DeclareLaunchArgument('base_width', default_value='0.55'),
         DeclareLaunchArgument('base_height', default_value='0.50'),
         *(DeclareLaunchArgument(name, default_value=value)
           for name, value in mount_defaults().items()),
 
-        OpaqueFunction(function=_sensor_pipeline, args=[dual_livox_config, scan_config]),
+        OpaqueFunction(function=_sensor_pipeline, args=[dual_livox_config, scan_config, self_mask_file]),
         Node(
             package='robot_state_publisher',
             executable='robot_state_publisher',

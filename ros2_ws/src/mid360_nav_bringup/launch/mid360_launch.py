@@ -27,6 +27,8 @@ def odometry_adapter(odom_frame, condition=None):
         'use_sim_time': ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool),
         'source_odom_topic': '/Odometry',
         'output_odom_topic': '/odom',
+        'imu_topic': LaunchConfiguration('mid360_primary_imu_topic'),
+        'imu_publish_rate_hz': 100.0,
         'source_world_frame': 'camera_init',
         'source_body_frame': 'body',
         'odom_frame': odom_frame,

@@ -33,6 +33,7 @@ from rclpy.qos import (
 )
 from rclpy.time import Time
 from sensor_msgs.msg import Imu, LaserScan, PointCloud2
+from std_msgs.msg import Bool, String
 from tf2_ros import Buffer, TransformListener
 
 
@@ -43,6 +44,7 @@ SINGLE_LIDAR_TOPICS = (
 DUAL_LIDAR_TOPICS = (
     ('/livox/imu_192_168_1_182', Imu, 'Primary MID-360 IMU'),
     ('/livox/imu_192_168_1_3', Imu, 'Secondary MID-360 IMU'),
+    ('/lidar/custom_fused', CustomMsg, 'Dual MID-360 FAST-LIO2 fused CustomMsg'),
     ('/lidar/points_fused', PointCloud2, 'Fused MID-360 point cloud'),
     ('/lidar/points_primary', PointCloud2, 'Primary Nav2 obstacle observations'),
     ('/lidar/points_secondary', PointCloud2, 'Secondary Nav2 obstacle observations'),
@@ -54,6 +56,11 @@ COMMON_TOPICS = (
     ('/scan', LaserScan, '2D laser scan'),
     ('/odom', Odometry, 'Nav2 FAST-LIO odometry'),
     ('/map', OccupancyGrid, 'Nav2 occupancy map'),
+    ('/icp_probe/ready', Bool, 'Localization readiness (/icp_probe/ready)'),
+)
+OPTIONAL_TOPICS = (
+    ('/sota_slam/localization_status', String, 'SOTA BBS+VGICP status telemetry'),
+    ('/perception/dynamic_obstacles', String, 'Kalman MOT dynamic obstacle tracker'),
 )
 EXPECTED_TRANSFORMS = (
     ('base_link', 'livox_frame'),
@@ -75,8 +82,13 @@ class NavigationHealthCheck(Node):
             reliability=ReliabilityPolicy.RELIABLE,
             durability=DurabilityPolicy.TRANSIENT_LOCAL,
         )
-        for topic, msg_type, _ in SINGLE_LIDAR_TOPICS + DUAL_LIDAR_TOPICS + COMMON_TOPICS:
-            qos = map_qos if topic == '/map' else qos_profile_sensor_data
+        for topic, msg_type, _ in SINGLE_LIDAR_TOPICS + DUAL_LIDAR_TOPICS + COMMON_TOPICS + OPTIONAL_TOPICS:
+            if topic in ('/map', '/icp_probe/ready'):
+                qos = map_qos
+            elif topic in ('/sota_slam/localization_status', '/perception/dynamic_obstacles'):
+                qos = 10
+            else:
+                qos = qos_profile_sensor_data
             self.create_subscription(
                 msg_type,
                 topic,
@@ -129,6 +141,12 @@ for parent, child in expected_transforms:
     else:
         print(f'[FAIL] TF {parent} -> {child}')
         failed = True
+
+for topic, _msg_type, label in OPTIONAL_TOPICS:
+    if topic in node.received:
+        print(f'[OK]   {label} ({topic})')
+    else:
+        print(f'[INFO] {label} ({topic}) not active in current mode')
 
 if '/navigate_to_pose/_action/status' in graph_topics:
     print('[OK]   Nav2 navigate_to_pose action')

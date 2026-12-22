@@ -87,8 +87,12 @@ fi
 
 map_yaml=""
 pcd_map=""
+map_free_mode="false"
 
-if [ -n "${NAV_MAP_YAML:-}" ]; then
+if [ "$#" -gt 0 ] && [[ "$1" == "map_free" || "$1" == "live_mapfree" || "$1" == "mapfree" ]]; then
+  map_free_mode="true"
+  shift
+elif [ -n "${NAV_MAP_YAML:-}" ]; then
   map_yaml="$(realpath -m "$NAV_MAP_YAML")"
   pcd_map="$(realpath -m "${NAV_PCD_MAP:-${map_yaml%.yaml}.pcd}")"
 elif [ -n "${NAV_PCD_MAP:-}" ]; then
@@ -114,26 +118,35 @@ else
   exit 2
 fi
 
+if [ "$map_free_mode" = "true" ]; then
+  echo ">>> Starting SOTA Map-Free Navigation (边建图边导航: Dual MID-360 FAST-LIO2 + Online 2.5D Mapper + 50 Hz OmniMPC)"
+  echo "    Mode: map_free (simultaneous online mapping + navigation, map == odom)"
+  echo "    Indoor speed cap: 0.80 m/s (synchronized across OmniMPC, velocity_smoother, and bridge)"
+  echo "    RViz display: ${DISPLAY:-not set}"
+  exec ros2 launch mid360_nav_bringup navigation_icp.launch.py \
+    localization_backend:=sota \
+    map_free_mode:=true \
+    "$@"
+fi
+
 if [ ! -f "$map_yaml" ]; then
   echo "Error: Nav2 map YAML not found: $map_yaml" >&2
   exit 1
 fi
 if [ ! -f "$pcd_map" ]; then
-  echo "Error: ICP PCD map not found: $pcd_map" >&2
+  echo "Error: Prior PCD map not found: $pcd_map" >&2
   echo "The YAML/PGM and PCD must come from the same mapping coordinate frame." >&2
   exit 1
 fi
 
-echo ">>> Starting MID-360 + FAST-LIO + ICP localization + Nav2"
+echo ">>> Starting SOTA Primary Navigation (Dual MID-360 FAST-LIO2 + BBS+VGICP 10 Hz Relocalizer + 50 Hz OmniMPC + MOT)"
 echo "    Nav2 map: $map_yaml"
-echo "    ICP map:  $pcd_map"
+echo "    3D PCD:   $pcd_map"
 echo "    RViz display: ${DISPLAY:-not set}"
-echo "    Pose/TF: FAST-LIO only (no wheel/IMU localization fallback)"
-echo "    Controller velocity feedback: FAST-LIO /odom"
-echo "    /wheel/odom: diagnostics only until dynamic validation passes"
-echo "    Keep the robot still while FAST-LIO initializes and full-map ICP runs."
-echo "    ICP searches 1225 coarse poses across +/-2.25 m and all headings."
-echo "    If the robot is farther away, seed it with RViz 2D Pose Estimate."
+echo "    Pose/TF: FAST-LIO2 (/lidar/custom_fused) + SOTA BBS+VGICP continuous relocalization"
+echo "    Indoor speed cap: 0.80 m/s (synchronized across OmniMPC, velocity_smoother, and bridge)"
+echo "    Full-map BBS locks automatically from any heading; Foxglove/RViz 2D Pose Estimate seeds an instant ROI relock."
+echo "    Legacy fallback: just nav-legacy <map>"
 
 exec ros2 launch mid360_nav_bringup navigation_icp.launch.py \
   map:="$map_yaml" \

@@ -285,7 +285,7 @@ sensors:
   source "$ros_setup"
   source "$workspace/install/setup.bash"
   ulimit -c 0
-  command=(ros2 launch mid360_nav_bringup sensors.launch.py "dual_lidar_mount_file:=$mount_file" use_scan:=false)
+  command=(ros2 launch mid360_nav_bringup sensors.launch.py "dual_lidar_mount_file:=$mount_file" use_scan:=false allow_single_lidar_fallback:=true)
   inherited="${MID360_STACK_LOCK_FD:-}"
   if [[ -n "$inherited" ]]; then
     if [[ ! "$inherited" =~ ^[0-9]+$ || ! "$stack_lock" -ef "/proc/$$/fd/$inherited" ]] ||
@@ -309,13 +309,36 @@ map-save *args:
   fi; \
   exec "${launcher}" {{args}}
 
-# Start MID-360 + ICP localization + Nav2. Example: just nav arena
+# Start SOTA primary navigation (Dual MID-360 FAST-LIO2 + BBS+VGICP + 50Hz OmniMPC + MOT). Example: just nav arena_1
 nav *args:
   @source "{{justfile_directory()}}/ros2_ws/system/ros_env.sh"; launcher="${ROBOT_WS}/src/mid360_nav_bringup/scripts/start_navigation.sh"; \
   if [[ ! -x "${launcher}" ]]; then \
     echo "Navigation launcher not found: ${launcher}" >&2; exit 2; \
   fi; \
   exec "${launcher}" {{args}}
+
+# Start true Map-Free simultaneous mapping + navigation (边建图边导航, zero prior map).
+nav-mapfree *args:
+  @source "{{justfile_directory()}}/ros2_ws/system/ros_env.sh"; launcher="${ROBOT_WS}/src/mid360_nav_bringup/scripts/start_mapfree_navigation.sh"; \
+  if [[ ! -x "${launcher}" ]]; then \
+    echo "Map-free navigation launcher not found: ${launcher}" >&2; exit 2; \
+  fi; \
+  exec "${launcher}" {{args}}
+
+# Legacy fallback navigation (direct_icp_probe + 20 Hz MPPI). Example: just nav-legacy arena_1
+nav-legacy map *args:
+  @source "{{justfile_directory()}}/ros2_ws/system/ros_env.sh"; launcher="${ROBOT_WS}/src/mid360_nav_bringup/scripts/start_navigation.sh"; \
+  exec "${launcher}" "{{map}}" localization_backend:=legacy use_dual_custom_fastlio:=false enable_dynamic_tracker:=false \
+    "params_file:=${ROBOT_WS}/install/mid360_nav_bringup/share/mid360_nav_bringup/config/nav2_params.yaml" {{args}}
+
+# Start full RMUC competition stack (SOTA BBS+VGICP + 50Hz OmniMPC + MOT + BT Decision). Example: just comp arena_1
+comp map *args:
+  @source "{{justfile_directory()}}/ros2_ws/system/ros_env.sh"; \
+  set +u; source "${ROS_SETUP:-/opt/ros/${ROS_DISTRO:-humble}/setup.bash}"; source "${ROBOT_WS}/install/setup.bash"; set -u; \
+  maps_dir="${MID360_MAPS_DIR:-${ROBOT_WS}/src/mid360_nav_bringup/maps}"; \
+  map_yaml="${maps_dir}/{{map}}.yaml"; pcd_map="${maps_dir}/{{map}}.pcd"; \
+  if [[ "{{map}}" == *.yaml || "{{map}}" == */* ]]; then map_yaml="$(realpath -m "{{map}}")"; pcd_map="${map_yaml%.yaml}.pcd"; fi; \
+  exec ros2 launch mid360_nav_bringup competition.launch.py launch_navigation:=true "map:=${map_yaml}" "pcd_map:=${pcd_map}" {{args}}
 
 # Build one ROS 2 package from the robot workspace. Example: just ros-build fast_lio
 ros-build package="fast_lio":
@@ -409,7 +432,7 @@ map-converter-check:
   @source "{{justfile_directory()}}/ros2_ws/system/ros_env.sh"; workspace="${ROBOT_WS}"; \
   test_dir="$(mktemp -d /tmp/nyush-sentry-map-check.XXXXXX)"; \
   "${workspace}/install/icp_probe/lib/icp_probe/pcd_to_pgm" \
-    --input ros2_ws/src/mid360_nav_bringup/maps/arena.pcd --output "${test_dir}/arena"
+    --input ros2_ws/src/mid360_nav_bringup/maps/arena.pcd --output "${test_dir}/arena" --mark-unreachable-unknown
 
 # Audit dual-LiDAR mounting geometry against Nav2 footprint and self-filter bounds.
 geometry-check *args:
@@ -530,3 +553,18 @@ head-yaw-check:
 # Do not run alongside another navigation bridge owning the same USB device.
 vision-bridge *args:
   @source /opt/ros/humble/setup.bash; exec /usr/bin/python3 "{{justfile_directory()}}/ros2_ws/src/mid360_nav_bringup/scripts/sentry_nav2_bridge.py" {{args}}
+
+# Run closed-loop RMUC 2025 3D full-stack digital-twin simulation (prior-map BBS+VGICP).
+sim-rmuc *args:
+  @source "{{justfile_directory()}}/ros2_ws/system/ros_env.sh"; \
+  set +u; source /opt/ros/humble/setup.bash; source "${ROBOT_WS}/install/setup.bash"; set -u; \
+  export ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=184; \
+  /usr/bin/python3 "{{justfile_directory()}}/ros2_ws/src/rmuc_sim/scripts/run_rmuc_live_sim_test.py" {{args}}
+
+# Run closed-loop RMUC 2025 map-free (simultaneous mapping + navigation) simulation.
+sim-rmuc-mapfree *args:
+  just sim-rmuc --map-free {{args}}
+
+# Record a bounded zstd-compressed competition blackbox bag.
+blackbox *args:
+  @exec bash "{{justfile_directory()}}/ros2_ws/src/mid360_nav_bringup/scripts/record_blackbox.sh" {{args}}

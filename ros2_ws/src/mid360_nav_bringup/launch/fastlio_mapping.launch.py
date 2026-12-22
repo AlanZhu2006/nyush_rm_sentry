@@ -20,11 +20,16 @@ from mid360_launch import body_to_lidar_arguments, odometry_adapter, primary_lid
 
 def _configure_mapping_inputs(context, dual_rviz, primary_rviz):
     dual_lidar = bool(LaunchConfiguration('dual_lidar_mount_file').perform(context))
+    use_dual_custom = (
+        LaunchConfiguration('use_dual_custom_fastlio').perform(context).lower() == 'true'
+    )
     lidar_topic, imu_topic = primary_lidar_topics(dual_lidar)
+    fastlio_lidar_topic = '/lidar/custom_fused' if (dual_lidar and use_dual_custom) else lidar_topic
     rviz_config = LaunchConfiguration('rviz_config').perform(context)
     return [
         SetLaunchConfiguration('mid360_dual_lidar', str(dual_lidar).lower()),
         SetLaunchConfiguration('mid360_primary_lidar_topic', lidar_topic),
+        SetLaunchConfiguration('mid360_fastlio_lidar_topic', fastlio_lidar_topic),
         SetLaunchConfiguration('mid360_primary_imu_topic', imu_topic),
         SetLaunchConfiguration('mid360_primary_map_enabled', str(not dual_lidar).lower()),
         SetLaunchConfiguration('mid360_fastlio_tf', '/fastlio/tf_internal' if dual_lidar else '/tf'),
@@ -61,6 +66,9 @@ def generate_launch_description():
             'dual_lidar_mount_file',
             default_value=str(share / 'config' / 'secondary_mount_candidate.yaml'),
             description='Secondary MID-360 mount YAML. Empty uses single LiDAR.'),
+        DeclareLaunchArgument(
+            'use_dual_custom_fastlio', default_value='true', choices=['true', 'false'],
+            description='Feed non-overlapping dual-MID-360 /lidar/custom_fused into FAST-LIO2 when dual LiDAR is enabled.'),
         DeclareLaunchArgument('wheel_odom_topic', default_value='/wheel/odom'),
         DeclareLaunchArgument(
             'fastlio_config',
@@ -99,7 +107,7 @@ def generate_launch_description():
                     'use_sim_time': ParameterValue(
                         LaunchConfiguration('use_sim_time'), value_type=bool),
                     'map_file_path': LaunchConfiguration('pcd_path'),
-                    'common.lid_topic': LaunchConfiguration('mid360_primary_lidar_topic'),
+                    'common.lid_topic': LaunchConfiguration('mid360_fastlio_lidar_topic'),
                     'common.imu_topic': LaunchConfiguration('mid360_primary_imu_topic'),
                     'preprocess.lidar_type': 1,
                     'preprocess.timestamp_unit': 3,

@@ -8,7 +8,7 @@ workspace_src="$workspace_root/src"
 manifest="$script_dir/dependencies.repos"
 fast_lio_patch="$script_dir/patches/fast_lio_mid360.patch"
 dependencies=(FAST_LIO_ROS2 Livox-SDK2 livox_ros_driver2 pcd2pgm)
-project_packages=(mid360_nav_bringup icp_probe)
+project_packages=(mid360_nav_bringup icp_probe sentry_control sentry_decision sentry_sota_slam rmuc_sim)
 
 for command_name in git vcs; do
   if ! command -v "$command_name" >/dev/null 2>&1; then

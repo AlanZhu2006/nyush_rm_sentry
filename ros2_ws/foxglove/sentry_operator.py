@@ -169,6 +169,8 @@ class Operator(Node):
         self.motion_stop_release_retry_at = 0.0
         self.samples = {}
         self.localized = False
+        self.sota_localization = None
+        self.sota_localization_at = 0.0
         self.goal_candidate = None
         self.active_goal_pose = None
         self.goal_pending = False
@@ -231,6 +233,9 @@ class Operator(Node):
             PointCloud2, FUSED_LIDAR, self.observe_raw_lidar, qos_profile_sensor_data, raw=True,
         )
         self.create_subscription(Bool, '/icp_probe/ready', self.observe_localized, latched_qos)
+        self.create_subscription(
+            String, '/sota_slam/localization_status', self.observe_sota_localization, 10,
+        )
 
         self.create_timer(0.25, self.tick)
         self.telemetry_timer = self.create_timer(0.05, self.publish_telemetry)
@@ -303,6 +308,21 @@ class Operator(Node):
             if changed:
                 self.publish_status_locked()
 
+    def observe_sota_localization(self, msg):
+        data = decode(msg)
+        if not data:
+            return
+        with self.lock:
+            self.sota_localization = {
+                'localized': bool(data.get('localized', False)),
+                'relocalizing': bool(data.get('relocalizing', False)),
+                'overlap': data.get('overlap'),
+                'plane_rmse_m': data.get('plane_rmse_m'),
+                'vgicp_ms': data.get('vgicp_ms'),
+                'bbs_ms': data.get('bbs_ms'),
+            }
+            self.sota_localization_at = time.monotonic()
+
     def observe_estop(self, msg):
         with self.lock:
             self.external_estop = bool(msg.data)
@@ -356,8 +376,11 @@ class Operator(Node):
         return map_files_exist(self.maps_dir, name)
 
     def _scan_maps(self):
-        return sorted(path.stem for path in self.maps_dir.glob('*.yaml')
+        maps = sorted(path.stem for path in self.maps_dir.glob('*.yaml')
                       if MAP_NAME.fullmatch(path.stem) and self.map_exists(path.stem))
+        if 'map_free' not in maps:
+            maps.append('map_free')
+        return maps
 
     def available_maps(self, cached=True):
         if cached:
@@ -727,6 +750,7 @@ class Operator(Node):
                 'sensors_stop': self.stop_sensors,
                 'map_start': lambda: self.start_stack('map', data.get('name')),
                 'nav_start': lambda: self.start_stack('nav', data.get('name')),
+                'nav_mapfree_start': lambda: self.start_stack('nav', 'map_free'),
                 'map_save': self.save_map,
                 'stop': self.stop_stack,
                 'discard': self.discard_map,
@@ -820,7 +844,9 @@ class Operator(Node):
             raise ValueError('Use a map name with letters, numbers, dots, dashes or underscores')
         if self.mode != 'idle' or self.processes.running('stack'):
             raise RuntimeError('Stop the current mapping or navigation session first')
-        if mode == 'nav' and not self.map_exists(name):
+        if mode == 'map' and name == 'map_free':
+            raise ValueError('Use a regular map name for mapping; map_free is for live map-free navigation')
+        if mode == 'nav' and name != 'map_free' and not self.map_exists(name):
             raise ValueError('The saved map requires matching PCD, PGM and YAML files')
         if self.processes.running('teleop_base') or self.owner:
             self.stop_manual()
@@ -844,13 +870,40 @@ class Operator(Node):
                 self.phase_override = 'starting'
                 self.samples.clear()
                 self.localized = False
+                self.sota_localization = None
+                self.sota_localization_at = 0.0
                 self.started = time.monotonic()
                 self.goal = 'idle'
                 self.goal_reason = None
                 self.goal_candidate = None
                 self.active_goal_pose = None
                 self.publish_goal_marker_locked(None, 'delete')
-                self.processes.start('stack', [mode, name, 'use_rviz:=false'], environment)
+                launch_args = [mode, name, 'use_rviz:=false']
+                nav_label = None
+                if mode == 'nav':
+                    nav_backend = os.environ.get('SENTRY_NAV_BACKEND', 'sota').strip() or 'sota'
+                    nav_controller = os.environ.get('SENTRY_NAV_CONTROLLER', 'mpc').strip() or 'mpc'
+                    nav_max_speed = os.environ.get('SENTRY_NAV_MAX_SPEED', '0.80').strip() or '0.80'
+                    effective_backend = 'sota' if name == 'map_free' else nav_backend
+                    launch_args.extend([
+                        f'localization_backend:={effective_backend}',
+                        'match_mode:=true',
+                        f'max_translation_m_s:={nav_max_speed}',
+                    ])
+                    cfg_name = (
+                        'nav2_params_competition.yaml'
+                        if nav_controller == 'mpc'
+                        else 'nav2_params.yaml'
+                    )
+                    nav_cfg = Path(__file__).resolve().parents[2] / 'ros2_ws/src/mid360_nav_bringup/config' / cfg_name
+                    if nav_cfg.is_file():
+                        launch_args.append(f'params_file:={nav_cfg}')
+                    ctrl_tag = '50Hz OmniMPC' if nav_controller == 'mpc' else '20Hz MPPI'
+                    loc_tag = 'SOTA online SLAM' if name == 'map_free' else (
+                        'SOTA BBS+VGICP' if effective_backend == 'sota' else 'legacy ICP'
+                    )
+                    nav_label = f'{loc_tag} + {ctrl_tag}, {nav_max_speed} m/s cap'
+                self.processes.start('stack', launch_args, environment)
                 self.mode, self.map_name = mode, name
         except (OSError, RuntimeError):
             self.clear_map_stage()
@@ -863,6 +916,8 @@ class Operator(Node):
         self.invalidate_caches()
         if self.map_stage is not None:
             return f'Mapping with {name}; saving will replace the previous map'
+        if nav_label:
+            return f'nav starting with {name} ({nav_label}); waiting for live ROS data'
         return f'{mode} starting with {name}; waiting for live ROS data'
 
     def clear_map_stage(self):
@@ -1130,13 +1185,17 @@ class Operator(Node):
 
     def seed_pose(self, msg):
         with self.lock:
+            if self.mode == 'nav' and self.map_name == 'map_free':
+                self.message = 'Map-free navigation uses live odometry; no prior map pose estimate needed'
+                self.publish_status_locked()
+                return
             if (self.valid_pose(msg, msg.pose.pose) and self.phase() in {'starting', 'ready'}
                     and all(math.isfinite(value) for value in msg.pose.covariance)):
                 self.cancel_goal()
                 self.localized = False
                 msg.header.stamp = self.get_clock().now().to_msg()
                 self.initialpose_pub.publish(msg)
-                self.message = 'Initial pose sent to ICP; waiting for localization'
+                self.message = 'Initial pose sent to SOTA BBS+VGICP; waiting for localization'
                 self.publish_status_locked()
 
     def send_goal(self):
@@ -1259,6 +1318,12 @@ class Operator(Node):
             logger_attached=self.rtt.connected,
             serial=self.fresh('/wheel/odom'),
             localized=bool(self.localized),
+            sota_localization=(
+                self.sota_localization
+                if time.monotonic() - self.sota_localization_at <= 3.0
+                else None
+            ),
+            map_free_supported=True,
             lidar_live=self.fresh(FUSED_LIDAR),
             lidar_age_ms=self.sample_age_ms(FUSED_LIDAR),
             odom_live=self.fresh('/odom'),
