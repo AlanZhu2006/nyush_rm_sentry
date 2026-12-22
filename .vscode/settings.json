@@ -1,6 +1,6 @@
 {
     "files.associations": {
-        "stm32f4xx_hal_def.h": "c",
+        "stm32h7xx_hal_def.h": "c",
         "bsp_usb.h": "c",
         "usb_device.h": "c",
         "usbd_cdc.h": "c",
@@ -16,7 +16,7 @@
     "makefile.makePath": "/usr/bin/make",
 
     // ==================== C/C++ 配置 ====================
-    "C_Cpp.default.compilerPath": "/opt/homebrew/bin/arm-none-eabi-gcc",
+    "C_Cpp.default.compilerPath": "arm-none-eabi-gcc",
     "C_Cpp.default.intelliSenseMode": "gcc-arm",
 
     // ==================== 编辑器配置 ====================

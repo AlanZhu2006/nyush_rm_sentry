@@ -1,3 +1,4 @@
 dist/
 node_modules/
 *.foxe
+nyush-sentry-console-demo.html

@@ -8,3 +8,5 @@
 !arena.pcd
 !arena.pgm
 !arena.yaml
+.foxglove-map-backups/
+.pre-floor-grid/
