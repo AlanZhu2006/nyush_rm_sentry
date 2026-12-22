@@ -18,6 +18,18 @@ export type PitchHealth = {
   softLower: number;
 };
 
+export type FeedRuntimeHealth = {
+  usbSupported: boolean;
+  active: boolean;
+  rollersOn: boolean;
+  indexerOn: boolean;
+  stalled: boolean;
+  inhibited: boolean;
+  mode: string;
+  stepsDone: number;
+  rollerRpm: number;
+};
+
 export type Health = {
   usb: {
     connected: boolean;
@@ -31,6 +43,7 @@ export type Health = {
     drive: Record<Wheel, boolean>;
     chassisState: string;
     feed: Record<"indexer" | "roller_left" | "roller_right", boolean | null>;
+    feedState?: FeedRuntimeHealth;
     pitch: PitchHealth;
     can: { bus: number; tec: number; busOff: boolean; errorPassive: boolean }[];
   };
@@ -67,6 +80,7 @@ export function parseHealth(value: unknown): Health | undefined {
   const pitch = obj(mcu?.pitch);
   if (mcu && pitch) {
     const feed = obj(mcu.feed) ?? {};
+    const feedState = obj(mcu.feed_state);
     const feedBit = (key: string) =>
       typeof feed[key] === "boolean" ? (feed[key] as boolean) : null;
     health.mcu = {
@@ -78,6 +92,19 @@ export function parseHealth(value: unknown): Health | undefined {
         roller_left: feedBit("roller_left"),
         roller_right: feedBit("roller_right"),
       },
+      feedState: feedState
+        ? {
+            usbSupported: feedState.usb_supported === true,
+            active: feedState.active === true,
+            rollersOn: feedState.rollers_on === true,
+            indexerOn: feedState.indexer_on === true,
+            stalled: feedState.stalled === true,
+            inhibited: feedState.inhibited === true,
+            mode: String(feedState.mode ?? "stop"),
+            stepsDone: num(feedState.steps_done),
+            rollerRpm: num(feedState.roller_rpm),
+          }
+        : undefined,
       pitch: {
         state: String(pitch.state ?? "unknown"),
         fault: String(pitch.fault ?? "none"),
@@ -201,9 +228,28 @@ function feedSummary(mcu: Health["mcu"]): Summary | undefined {
   const parts = Object.entries(mcu.feed).filter(([, v]) => v !== null) as [string, boolean][];
   if (parts.length === 0) return undefined;
   const off = parts.filter(([, v]) => !v).map(([k]) => k.replace("_", " "));
-  return off.length === 0
-    ? { level: "ready", text: `${parts.length}/${parts.length}`, detail: "Indexer and feed rollers online." }
-    : { level: "offline", text: `${off.length} off`, detail: `Feed offline: ${off.join(", ")}.` };
+  if (off.length > 0) {
+    return { level: "offline", text: `${off.length} off`, detail: `Feed offline: ${off.join(", ")}.` };
+  }
+  const fs = mcu.feedState;
+  if (fs?.stalled) {
+    return { level: "warning", text: "Stalled", detail: "Indexer hard-jam latched. Hold Unjam to clear." };
+  }
+  if (fs?.inhibited) {
+    return {
+      level: "warning",
+      text: "Inhibited",
+      detail: `Forward feed inhibited (rollers warming up, heat limit, or PMM power off; ${fs.rollerRpm} rpm).`,
+    };
+  }
+  if (fs?.rollersOn) {
+    return {
+      level: "ready",
+      text: `${fs.rollerRpm} rpm`,
+      detail: `Rollers active (${fs.rollerRpm} rpm), indexer ${fs.indexerOn ? fs.mode : "idle"}.`,
+    };
+  }
+  return { level: "ready", text: `${parts.length}/${parts.length}`, detail: "Indexer and feed rollers online." };
 }
 
 function canSummary(mcu: Health["mcu"]): Summary {
@@ -371,14 +417,21 @@ export function createHealthView(chips: HTMLElement, drawer: HTMLElement): Healt
         ["Target", `${deg(p.softLower - p.target)}°`],
         ["Stops", p.upperLimit ? "top" : p.lowerLimit ? "bottom" : "clear"],
       ]);
-      dl(
-        q("[data-feed]"),
-        Object.entries(mcu.feed).map(([k, v]) => [
-          k.replace("_", " "),
-          v === null ? "not built" : v ? "online" : "offline",
-          v === false,
-        ]),
-      );
+      const feedRows: [string, string, boolean?][] = Object.entries(mcu.feed).map(([k, v]) => [
+        k.replace("_", " "),
+        v === null ? "not built" : v ? "online" : "offline",
+        v === false,
+      ]);
+      if (mcu.feedState) {
+        const fs = mcu.feedState;
+        feedRows.push(
+          ["USB ctrl", fs.usbSupported ? "ready" : "old firmware", !fs.usbSupported],
+          ["Rollers", fs.rollersOn ? `on (${fs.rollerRpm} rpm)` : `off (${fs.rollerRpm} rpm)`],
+          ["Indexer", fs.stalled ? "STALLED" : fs.indexerOn ? fs.mode : "idle", fs.stalled],
+          ["Steps", String(fs.stepsDone)],
+        );
+      }
+      dl(q("[data-feed]"), feedRows);
       setHTML(
         q("[data-can]"),
         `<tr><th>Bus</th><th>TEC</th><th>State</th></tr>` +

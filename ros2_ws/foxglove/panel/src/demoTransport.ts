@@ -57,10 +57,16 @@ export function createDemoTransport(panelElement: HTMLElement) {
   let goalReason: string | null = null;
   let motorFault = false;
   let logger = true;
+  let cameraRunning = false;
   let manualOwner: string | null = null;
   let drive = idleMove;
   let speedScale = 0.5;
   let pitchRad = -0.18;
+  let feedRollers = false;
+  let feedRollerRpm = 1500;
+  let feedMode = "stop";
+  let feedStepSeen = 0;
+  let feedStepsDone = 0;
   const notes: MessageEvent[] = [];
   const receipts: { id: string; ok: boolean; message: string }[] = [];
 
@@ -149,6 +155,13 @@ export function createDemoTransport(panelElement: HTMLElement) {
           if (drive.pitch !== 0) {
             pitchRad = Math.max(-0.42, Math.min(0.05, pitchRad - drive.pitch * 0.015));
           }
+          feedRollers = request.feed_rollers === true;
+          feedRollerRpm = typeof request.feed_roller_rpm === "number" ? request.feed_roller_rpm : 1500;
+          feedMode = typeof request.feed_mode === "string" ? request.feed_mode : "stop";
+          if (typeof request.feed_step === "number" && request.feed_step > feedStepSeen) {
+            if (feedRollers) feedStepsDone += request.feed_step - feedStepSeen;
+            feedStepSeen = request.feed_step;
+          }
         }
         return;
       }
@@ -206,6 +219,8 @@ export function createDemoTransport(panelElement: HTMLElement) {
           motionStopActive = true;
           manualOwner = null;
           drive = idleMove;
+          feedRollers = false;
+          feedMode = "stop";
           reply = "Software motion stop asserted";
           break;
         case "robot_resume":
@@ -219,12 +234,19 @@ export function createDemoTransport(panelElement: HTMLElement) {
         case "manual_stop":
           manualOwner = null;
           drive = idleMove;
+          feedRollers = false;
+          feedMode = "stop";
           reply = "Manual control released";
           break;
         case "logger_start":
         case "logger_stop":
           logger = request.action === "logger_start";
           reply = logger ? "RTT started" : "RTT stopped";
+          break;
+        case "camera_start":
+        case "camera_stop":
+          cameraRunning = request.action === "camera_start";
+          reply = cameraRunning ? "Hikrobot camera started" : "Hikrobot camera stopped";
           break;
         default:
           return;
@@ -264,6 +286,16 @@ export function createDemoTransport(panelElement: HTMLElement) {
         drive_online: { LF: true, RF: true, LB: true, RB: true },
         chassis_state: motorFault ? "motor_offline" : manualOwner ? "moving" : "holding",
         feed: { indexer: true, roller_left: true, roller_right: true },
+        feed_state: {
+          usb_supported: true,
+          active: feedRollers || feedMode !== "stop",
+          rollers_on: feedRollers,
+          indexer_on: feedMode !== "stop",
+          stalled: false,
+          mode: feedMode === "fire" || feedMode === "unjam" ? "speed" : "stop",
+          steps_done: feedStepsDone,
+          roller_rpm: feedRollers ? feedRollerRpm : 0,
+        },
         pitch: {
           state: manualOwner ? "active" : "idle",
           fault: "none",
@@ -307,6 +339,30 @@ export function createDemoTransport(panelElement: HTMLElement) {
       head_pitch_supported: true,
       camera_pan_supported: true,
       camera_pan_inhibited: false,
+      feed_control_supported: true,
+      camera_supported: true,
+      camera_running: cameraRunning,
+      camera: {
+        state: cameraRunning ? "streaming" : "stopped",
+        backend: "aravis",
+        usb_detected: true,
+        usb_model: "Hikrobot MV-CA013-A0UC",
+        usb_serial: "DEMO001",
+        usb_vid_pid: "2bdf:0001",
+        usb_writable: true,
+        vision_owner: null,
+        output_width: 640,
+        output_height: 512,
+        fps: cameraRunning ? 20.0 : 0.0,
+        bitrate_kbps: cameraRunning ? 740.0 : 0.0,
+        exposure_mode: "auto",
+        exposure_ms: 12.0,
+        gain_db: 8.0,
+        profile: "smooth",
+        message: cameraRunning ? "Streaming 640×512 @ 20.0 fps" : "Hikrobot MV-CA013-A0UC ready (ARAVIS)",
+        hint: null,
+        setup_cmd: null,
+      },
       sensors_supported: true,
       standalone_parallel_supported: true,
       sensors_running: sensorsRunning,

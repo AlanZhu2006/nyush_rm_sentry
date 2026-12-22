@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.3
+
+- Added dedicated **NYUSH Hikrobot Camera** Foxglove panel (`sentry-operator.NYUSH Hikrobot Camera`) with live JPEG stream rendering, aiming crosshair reticle, `Low 480p / Smooth 640p / HD 1280p` bandwidth presets, `Auto / Armor 3ms / Manual` exposure & gain controls, PNG snapshot export, and actionable USB/driver diagnostics.
+- Added on-demand `Cam` Start/Stop toggle in **NYUSH Sentry Console** so USB3 Vision (`2bdf:0001`) stays free for `nyush-rm-vision` whenever preview is stopped.
+- Updated `nyush-sentry-console.foxglove-layout.json` to dock 3D Nav + Hikrobot Camera + Sentry Console together.
+
+## 0.3.2
+
+- Add end-to-end **Feed / Fire** controls inside the Drive card (`Rollers ON/OFF` [`R`], `1× Shot` [`F`], `Hold Fire` [`G`], `↺ Unjam` [`V`], and `1500 / 2500 / 3500` RPM presets) backed by the MCU USB `0x03` feed command and `0x83` live feed runtime telemetry (`roller_rpm`, `stalled`, `steps_done`, `usb_supported`).
+- Enforce roller spin-up safety interlock before single-shot or burst fire, plus immediate cutoff on E-Stop, Release, window blur, or 300 ms heartbeat timeout.
+- Surface live feed runtime telemetry and stall alerts in the Feed header chip and Hardware diagnostics drawer.
+
 ## 0.3.1
 
 - Fix WebSocket reconnect hygiene: reset advertised publisher channels and subscription cache in `invalidateOperator()` so panel commands and subscriptions automatically re-register cleanly after a NUC power cycle or `nyush-foxglove.service` restart.

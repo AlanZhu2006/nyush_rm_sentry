@@ -6,6 +6,7 @@ import { createDemoTransport, type DemoScenario } from "./demoTransport";
 import { detectLoggerSeverity, loggerWorkspaceMarkup, mountLoggerWorkspace } from "./loggerWorkspace";
 import { createHeadYawView, headYawHealthTopics } from "./headYaw";
 import { createHealthView, createPitchGauge, parseHealth, type Health } from "./health";
+import { initHikCameraPanel } from "./hikCameraPanel";
 import { createTelemetryView, rttTopics } from "./telemetry";
 
 /* A hexagonal turret housing around a sighting reticle. */
@@ -56,7 +57,9 @@ type Action =
   | "manual_start"
   | "manual_stop"
   | "logger_start"
-  | "logger_stop";
+  | "logger_stop"
+  | "camera_start"
+  | "camera_stop";
 
 type MoveKey =
   | "KeyW"
@@ -95,6 +98,11 @@ type Status = {
   headPitchSupported: boolean;
   cameraPanSupported: boolean;
   cameraPanInhibited: boolean;
+  feedControlSupported: boolean;
+  cameraSupported: boolean;
+  cameraRunning: boolean;
+  cameraState: string | undefined;
+  cameraUsbModel: string | null;
   logger: boolean;
   loggerAttached: boolean;
   sensorsSupported: boolean;
@@ -113,11 +121,16 @@ type Status = {
 
 type Drive = { forward: number; left: number; turn: number; pitch: number };
 type CameraDirection = -1 | 0 | 1;
+type FeedHoldMode = "stop" | "fire" | "unjam";
 
 const zeroDrive: Drive = { forward: 0, left: 0, turn: 0, pitch: 0 };
 const driveSpeedScales = [0.2, 0.35, 0.5] as const;
 type DriveSpeedScale = (typeof driveSpeedScales)[number];
 const defaultDriveSpeedScale: DriveSpeedScale = 0.5;
+const feedRollerRpms = [1500, 2500, 3500] as const;
+type FeedRollerRpm = (typeof feedRollerRpms)[number];
+const defaultFeedRollerRpm: FeedRollerRpm = 1500;
+const feedKeys = new Set<string>(["KeyR", "KeyF", "KeyG", "KeyV"]);
 const moveKeys = new Set<string>([
   "KeyW",
   "KeyA",
@@ -147,6 +160,8 @@ const actionLabels: Record<Action, string> = {
   manual_stop: "Release control",
   logger_start: "Start RTT",
   logger_stop: "Stop RTT",
+  camera_start: "Start camera",
+  camera_stop: "Stop camera",
 };
 
 const sensorsPhaseSet = new Set<string>(["idle", "starting", "ready", "stopping", "fault", "external"]);
@@ -247,6 +262,11 @@ function readStatus(message: Record<string, unknown>): Status | undefined {
     headPitchSupported: message.head_pitch_supported === true,
     cameraPanSupported: message.camera_pan_supported === true,
     cameraPanInhibited: message.camera_pan_inhibited === true,
+    feedControlSupported: message.feed_control_supported === true,
+    cameraSupported: message.camera_supported === true,
+    cameraRunning: message.camera_running === true,
+    cameraState: asText(record(message.camera)?.state) ?? undefined,
+    cameraUsbModel: asText(record(message.camera)?.usb_model),
     logger,
     loggerAttached: message.logger_attached === true,
     sensorsSupported: message.sensors_supported === true,
@@ -286,7 +306,7 @@ function initPanel(
       <div class="ops-top">
         <div class="ops-brand">
           <span class="brand-mark" aria-hidden="true">${brandMark}</span>
-          <div class="brand-text"><h1>NYUSH Sentry</h1><span class="brand-ver">0.3.1</span></div>
+          <div class="brand-text"><h1>NYUSH Sentry</h1><span class="brand-ver">0.3.3</span></div>
         </div>
         <div class="robot-stop-control">
           <span class="stop-feedback" data-ref="stop-feedback" role="status" hidden></span>
@@ -331,6 +351,9 @@ function initPanel(
             <span class="state-chip" data-ref="mode">—</span>
           </div>
           <div class="card-head-right">
+            <button type="button" class="lidar-toggle" data-ref="camera-toggle" hidden>
+              <i class="led"></i><span data-ref="camera-toggle-label">Cam</span>
+            </button>
             <button type="button" class="lidar-toggle" data-ref="lidar-toggle" hidden>
               <i class="led"></i><span data-ref="lidar-toggle-label">LiDAR</span>
             </button>
@@ -461,6 +484,35 @@ function initPanel(
 
           <div data-ref="pitch-gauge" hidden></div>
 
+          <div class="feed-strip" data-ref="feed-strip" hidden>
+            <div class="feed-head">
+              <span class="feed-title">Feed <span class="feed-badge" data-ref="feed-badge" data-level="idle">Idle</span></span>
+              <div class="segmented feed-rpm" role="radiogroup" aria-label="Roller speed RPM">
+                <button type="button" role="radio" data-feed-rpm="1500" aria-checked="true">1500</button>
+                <button type="button" role="radio" data-feed-rpm="2500" aria-checked="false">2500</button>
+                <button type="button" role="radio" data-feed-rpm="3500" aria-checked="false">3500</button>
+              </div>
+            </div>
+            <div class="feed-actions">
+              <button class="feed-btn" data-ref="feed-rollers" data-active="false" type="button"
+                title="Toggle friction rollers (shortcut R). Required before firing.">
+                <strong data-ref="feed-rollers-label">Rollers OFF</strong><small>R · spin</small>
+              </button>
+              <button class="feed-btn" data-ref="feed-step" data-fire="true" type="button"
+                title="Advance indexer one piece (shortcut F). Requires Rollers ON.">
+                <strong>1× Shot</strong><small>F · step</small>
+              </button>
+              <button class="feed-btn" data-ref="feed-fire" data-fire="true" data-held="false" type="button"
+                title="Hold to continuously feed indexer (shortcut G). Requires Rollers ON.">
+                <strong>Hold Fire</strong><small>G · burst</small>
+              </button>
+              <button class="feed-btn" data-ref="feed-unjam" data-unjam="true" data-held="false" type="button"
+                title="Hold to clear stall latch and reverse indexer (shortcut V).">
+                <strong>↺ Unjam</strong><small>V · rev</small>
+              </button>
+            </div>
+          </div>
+
           <button class="arm-keyboard" data-ref="keyboard" type="button">
             <i class="led"></i><span data-ref="keyboard-label">Click panel to arm keyboard</span>
           </button>
@@ -512,6 +564,8 @@ function initPanel(
   const modeElement = element("mode");
   const lidarToggle = element<HTMLButtonElement>("lidar-toggle");
   const lidarToggleLabel = element("lidar-toggle-label");
+  const cameraToggle = element<HTMLButtonElement>("camera-toggle");
+  const cameraToggleLabel = element("camera-toggle-label");
   const stopInline = element<HTMLButtonElement>("stop-inline");
   const sessionBanner = element("session-banner");
 
@@ -562,6 +616,14 @@ function initPanel(
   const movement = Array.from(root.querySelectorAll<HTMLButtonElement>("[data-key]"));
   const pitchButtons = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-head="pitch"]'));
   const panButtons = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-head="pan"]'));
+  const feedStrip = element("feed-strip");
+  const feedBadge = element("feed-badge");
+  const feedRollersBtn = element<HTMLButtonElement>("feed-rollers");
+  const feedRollersLabel = element("feed-rollers-label");
+  const feedStepBtn = element<HTMLButtonElement>("feed-step");
+  const feedFireBtn = element<HTMLButtonElement>("feed-fire");
+  const feedUnjamBtn = element<HTMLButtonElement>("feed-unjam");
+  const feedRpmButtons = Array.from(root.querySelectorAll<HTMLButtonElement>("[data-feed-rpm]"));
 
   const runtimeDetails = element<HTMLDetailsElement>("runtime-details");
   const diagSource = element("diag-source");
@@ -715,6 +777,17 @@ function initPanel(
   }
 
   let manualSpeedScale: DriveSpeedScale = defaultDriveSpeedScale;
+  let feedRollers = false;
+  let feedRollerRpm: FeedRollerRpm = defaultFeedRollerRpm;
+  let feedStepCounter = 0;
+  const feedHoldPointers = new Map<number, "fire" | "unjam">();
+
+  function activeFeedMode(): FeedHoldMode {
+    const pointerModes = Array.from(feedHoldPointers.values());
+    if (keys.has("KeyV") || pointerModes.includes("unjam")) return "unjam";
+    if (feedRollers && (keys.has("KeyG") || pointerModes.includes("fire"))) return "fire";
+    return "stop";
+  }
 
   function sendDrive(drive: Drive, pan: CameraDirection = 0): boolean {
     const speed = status?.manualSpeedSupported === true ? { speed_scale: manualSpeedScale } : {};
@@ -728,6 +801,12 @@ function initPanel(
     };
     if (status?.headPitchSupported === true) body.pitch = drive.pitch;
     if (status?.cameraPanSupported === true) body.camera_pan = pan;
+    if (status?.feedControlSupported === true) {
+      body.feed_rollers = feedRollers;
+      body.feed_roller_rpm = feedRollerRpm;
+      body.feed_mode = activeFeedMode();
+      body.feed_step = feedStepCounter;
+    }
     if (write(topics.drive, body)) {
       lastDriveAt = performance.now();
       return true;
@@ -735,13 +814,15 @@ function initPanel(
     return false;
   }
 
-  function clearInput(): void {
+  function clearInput(stopRollers = false): void {
     keys.clear();
     pointers.clear();
+    feedHoldPointers.clear();
+    if (stopRollers) feedRollers = false;
   }
 
-  function release(): void {
-    clearInput();
+  function release(stopRollers = true): void {
+    clearInput(stopRollers);
     moving = false;
     if (ownsManual() && advertised) sendDrive(zeroDrive, 0);
   }
@@ -786,7 +867,9 @@ function initPanel(
 
   function sendCurrentDrive(): void {
     if (!driveAllowed()) {
-      if (moving || keys.size > 0 || pointers.size > 0) release();
+      if (moving || keys.size > 0 || pointers.size > 0 || feedHoldPointers.size > 0 || feedRollers) {
+        release(true);
+      }
       if (keepaliveAllowed() && performance.now() - lastDriveAt >= keepaliveMs) {
         sendDrive(zeroDrive, 0);
       }
@@ -799,8 +882,10 @@ function initPanel(
     const rawPan = (Number(held("KeyL")) - Number(held("KeyJ"))) as CameraDirection;
     const pan: CameraDirection =
       rawPan !== 0 && forward === 0 && left === 0 && turn === 0 && panAllowed(rawPan) ? rawPan : 0;
+    const feedMode = activeFeedMode();
+    const feedActive = status?.feedControlSupported === true && (feedRollers || feedMode !== "stop");
 
-    if (forward === 0 && left === 0 && turn === 0 && pitch === 0 && pan === 0) {
+    if (forward === 0 && left === 0 && turn === 0 && pitch === 0 && pan === 0 && !feedActive) {
       if (moving || performance.now() - lastDriveAt >= keepaliveMs) {
         sendDrive(zeroDrive, 0);
         moving = false;
@@ -810,7 +895,7 @@ function initPanel(
     if (sendDrive({ forward, left, turn, pitch }, pan)) {
       moving = true;
     } else {
-      clearInput();
+      clearInput(true);
       moving = false;
     }
   }
@@ -1003,6 +1088,48 @@ function initPanel(
               ? "Stop LiDAR"
               : "LiDAR preview",
       );
+    }
+
+    const showCamToggle = online && state?.cameraSupported === true;
+    cameraToggle.hidden = !showCamToggle;
+    if (showCamToggle) {
+      const camState = state?.cameraState;
+      const camRunning = state?.cameraRunning === true || camState === "streaming" || camState === "starting";
+      const camPending = hasPending("camera_start") || hasPending("camera_stop");
+      const camNeedsSetup = camState === "permission_denied" || camState === "missing_driver";
+      const camBusy = camState === "busy";
+      const camNoDev = camState === "no_device";
+      cameraToggle.disabled = !writable || camPending || (!camRunning && (camNeedsSetup || camBusy || camNoDev));
+      cameraToggle.dataset.active = String(camRunning);
+      cameraToggle.dataset.level =
+        camState === "streaming"
+          ? "ready"
+          : camRunning || camNeedsSetup || camBusy
+            ? "warning"
+            : camNoDev || camState === "error"
+              ? "offline"
+              : "idle";
+      textIfChanged(
+        cameraToggleLabel,
+        camPending
+          ? camRunning
+            ? "Stopping Cam…"
+            : "Starting Cam…"
+          : camState === "streaming"
+            ? "Stop Cam"
+            : camRunning
+              ? "Cam starting…"
+              : camNeedsSetup
+                ? "Cam setup"
+                : camBusy
+                  ? "Cam busy"
+                  : camNoDev
+                    ? "No Cam"
+                    : "Cam",
+      );
+      cameraToggle.title = state?.cameraUsbModel
+        ? `${state.cameraUsbModel} (${camState ?? "idle"})`
+        : "Hikrobot USB3 Vision camera";
     }
 
     // Inline Stop nav button in header during active nav
@@ -1284,6 +1411,70 @@ function initPanel(
       button.dataset.held = String(held(key));
     }
 
+    const showFeed = online && state?.feedControlSupported === true;
+    feedStrip.hidden = !showFeed;
+    if (showFeed) {
+      const mcu = state?.health?.usb.fresh ? state.health.mcu : undefined;
+      const fs = mcu?.feedState;
+      const healthKnown = mcu !== undefined && fs !== undefined;
+      const feedOnline = mcu
+        ? mcu.feed.indexer === true && mcu.feed.roller_left === true && mcu.feed.roller_right === true
+        : false;
+      const mcuUsbSupported = fs ? fs.usbSupported : false;
+      const stalled = fs?.stalled === true;
+      const inhibitedFeed = fs?.inhibited === true;
+      const canFeed = allowChassis && healthKnown && mcuUsbSupported && feedOnline;
+      if (!canFeed && feedRollers) feedRollers = false;
+
+      let badgeText = "Idle";
+      let badgeLevel = "idle";
+      if (!healthKnown) {
+        badgeText = "No health";
+        badgeLevel = "offline";
+      } else if (!mcuUsbSupported) {
+        badgeText = "Flash MCU";
+        badgeLevel = "warning";
+      } else if (!feedOnline) {
+        badgeText = "Motor off";
+        badgeLevel = "offline";
+      } else if (stalled) {
+        badgeText = "Stalled · Unjam";
+        badgeLevel = "warning";
+      } else if (activeFeedMode() === "unjam") {
+        badgeText = "Unjamming";
+        badgeLevel = "warning";
+      } else if (inhibitedFeed) {
+        badgeText = `Inhibited · ${fs?.rollerRpm ?? 0} rpm`;
+        badgeLevel = "warning";
+      } else if (activeFeedMode() === "fire" || (fs?.indexerOn && fs.mode === "speed")) {
+        badgeText = `Firing · ${fs?.rollerRpm ?? feedRollerRpm} rpm`;
+        badgeLevel = "active";
+      } else if (fs?.rollersOn || feedRollers) {
+        badgeText = `Rollers ${fs?.rollerRpm ?? feedRollerRpm} rpm`;
+        badgeLevel = "ready";
+      } else if (fs && fs.stepsDone > 0) {
+        badgeText = `Idle · ${fs.stepsDone} steps`;
+      }
+      textIfChanged(feedBadge, badgeText);
+      feedBadge.dataset.level = badgeLevel;
+
+      for (const button of feedRpmButtons) {
+        const checked = Number(button.dataset.feedRpm) === feedRollerRpm;
+        button.setAttribute("aria-checked", String(checked));
+        button.tabIndex = checked ? 0 : -1;
+        button.disabled = !manualDockActive() || !writable;
+      }
+
+      feedRollersBtn.disabled = !canFeed;
+      feedRollersBtn.dataset.active = String(feedRollers);
+      textIfChanged(feedRollersLabel, feedRollers ? `Rollers ON` : "Rollers OFF");
+      feedStepBtn.disabled = !canFeed || !feedRollers || stalled;
+      feedFireBtn.disabled = !canFeed || !feedRollers || stalled;
+      feedFireBtn.dataset.held = String(activeFeedMode() === "fire");
+      feedUnjamBtn.disabled = !canFeed;
+      feedUnjamBtn.dataset.held = String(activeFeedMode() === "unjam");
+    }
+
     keyboard.disabled = !allowChassis;
     const armed = allowChassis && document.hasFocus() && root.contains(root.ownerDocument.activeElement);
     keyboard.dataset.armed = String(armed);
@@ -1292,7 +1483,9 @@ function initPanel(
       !allowChassis
         ? "Acquire control to arm keyboard"
         : armed
-          ? "Keyboard armed · hold W A S D / Q E / J L / I K"
+          ? showFeed
+            ? "Keyboard armed · W A S D / Q E / J L / I K · R rollers · F shot · G fire"
+            : "Keyboard armed · hold W A S D / Q E / J L / I K"
           : "Click panel to arm keyboard",
     );
 
@@ -1589,6 +1782,12 @@ function initPanel(
     draw();
   });
 
+  cameraToggle.addEventListener("click", () => {
+    if (cameraToggle.disabled) return;
+    sendCommand(status?.cameraRunning ? "camera_stop" : "camera_start");
+    draw();
+  });
+
   robotStop.addEventListener("click", () => {
     if (robotStop.disabled) return;
     stopRequested = true;
@@ -1698,6 +1897,56 @@ function initPanel(
     button.addEventListener("lostpointercapture", endPointer);
   }
 
+  for (const button of feedRpmButtons) {
+    button.addEventListener("click", () => {
+      const rpm = feedRollerRpms.find((value) => value === Number(button.dataset.feedRpm));
+      if (!button.disabled && rpm) {
+        feedRollerRpm = rpm;
+        if (feedRollers && driveAllowed()) sendDrive(zeroDrive, 0);
+      }
+      draw();
+    });
+  }
+
+  feedRollersBtn.addEventListener("click", () => {
+    if (feedRollersBtn.disabled || !driveAllowed()) return;
+    root.focus({ preventScroll: true });
+    feedRollers = !feedRollers;
+    tick();
+  });
+
+  feedStepBtn.addEventListener("click", () => {
+    if (feedStepBtn.disabled || !driveAllowed() || !feedRollers) return;
+    root.focus({ preventScroll: true });
+    feedStepCounter += 1;
+    sendDrive(zeroDrive, 0);
+    draw();
+  });
+
+  for (const [button, mode] of [
+    [feedFireBtn, "fire"],
+    [feedUnjamBtn, "unjam"],
+  ] as const) {
+    button.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0 || button.disabled) return;
+      event.preventDefault();
+      root.focus({ preventScroll: true });
+      try {
+        button.setPointerCapture(event.pointerId);
+      } catch {
+        // Ignore capture rejection
+      }
+      feedHoldPointers.set(event.pointerId, mode);
+      tick();
+    });
+    const endFeedPointer = (event: PointerEvent) => {
+      if (feedHoldPointers.delete(event.pointerId)) tick();
+    };
+    button.addEventListener("pointerup", endFeedPointer);
+    button.addEventListener("pointercancel", endFeedPointer);
+    button.addEventListener("lostpointercapture", endFeedPointer);
+  }
+
   keyboard.addEventListener("click", () => {
     root.focus({ preventScroll: true });
     draw();
@@ -1719,7 +1968,7 @@ function initPanel(
       return;
     }
     if (
-      (!moveKeys.has(event.code) && event.code !== "Space") ||
+      (!moveKeys.has(event.code) && !feedKeys.has(event.code) && event.code !== "Space") ||
       typing(event.target) ||
       event.altKey ||
       event.ctrlKey ||
@@ -1730,15 +1979,32 @@ function initPanel(
     event.preventDefault();
     event.stopPropagation();
     if (event.repeat || !driveAllowed()) return;
+    if (event.code === "KeyR") {
+      if (status?.feedControlSupported && !feedRollersBtn.disabled) {
+        feedRollers = !feedRollers;
+        tick();
+      }
+      return;
+    }
+    if (event.code === "KeyF") {
+      if (status?.feedControlSupported && !feedStepBtn.disabled && feedRollers) {
+        feedStepCounter += 1;
+        sendDrive(zeroDrive, 0);
+        draw();
+      }
+      return;
+    }
     if (event.code !== "Space") keys.add(event.code);
     tick();
   });
 
   root.addEventListener("keyup", (event) => {
-    if ((!moveKeys.has(event.code) && event.code !== "Space") || typing(event.target)) return;
+    if ((!moveKeys.has(event.code) && !feedKeys.has(event.code) && event.code !== "Space") || typing(event.target)) {
+      return;
+    }
     event.preventDefault();
     event.stopPropagation();
-    if (event.code === "Space") release();
+    if (event.code === "Space") release(true);
     else keys.delete(event.code);
     tick();
   });
@@ -1746,13 +2012,15 @@ function initPanel(
   root.addEventListener("focusin", draw);
   root.addEventListener("focusout", (event) => {
     if (!(event.relatedTarget instanceof Node && root.contains(event.relatedTarget))) {
-      release();
+      // Stop movement & hold-to-fire on panel blur; keep rollers while window/lease active.
+      release(false);
       draw();
     }
   });
-  window.addEventListener("blur", release);
+  const onBlur = () => release(true);
+  window.addEventListener("blur", onBlur);
   const onVisibility = () => {
-    if (!visible()) release();
+    if (!visible()) release(true);
   };
   document.addEventListener("visibilitychange", onVisibility);
 
@@ -1842,7 +2110,7 @@ function initPanel(
     release();
     headYaw.destroy();
     if (manualRequested || ownsManual()) sendCommand("manual_stop");
-    window.removeEventListener("blur", release);
+    window.removeEventListener("blur", onBlur);
     document.removeEventListener("visibilitychange", onVisibility);
     schemeQuery?.removeEventListener?.("change", applyTheme);
     context.onRender = undefined;
@@ -1860,6 +2128,7 @@ export function activate(context: ExtensionContext): void {
   context.registerPanel({ name: "NYUSH Sentry Console", initPanel });
   // Preserve the type ID used by existing layouts.
   context.registerPanel({ name: "NYUSH Sentry 操作台", initPanel });
+  context.registerPanel({ name: "NYUSH Hikrobot Camera", initPanel: initHikCameraPanel });
 }
 
 export function mountOfflineDemo(panelElement: HTMLElement): () => void {

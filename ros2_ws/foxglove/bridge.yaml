@@ -19,11 +19,13 @@ foxglove_bridge:
       - '^/sentry/operator/(status|log|staged_goal)$'
       - '^/sentry/(health|head_yaw_(online|left_limit|right_limit|feedback))$'
       - '^/sentry/operator/rtt/(chassis_power_w|chassis_voltage_v|wheel_rpm|wheel_target_rpm)$'
+      - '^/hik_camera/(image_raw/compressed|camera_info|status)$'
     best_effort_qos_topic_whitelist:
       - '^/lidar/.*'
       - '^/livox/.*'
       - '^/perception/(ground|non_ground|dynamic_cloud)$'
       - '^/scan$'
+      - '^/hik_camera/(image_raw/compressed|camera_info)$'
     service_whitelist: ['(?!)']
     use_compression: false
     send_buffer_limit: 4000000

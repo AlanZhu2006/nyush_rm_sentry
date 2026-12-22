@@ -36,7 +36,7 @@ HEAD_YAW_RATE_RAD_S = 0.60
 HEAD_PITCH_RATE_RAD_S = 0.20  # the USB bridge clamps pitch to +/-0.20 rad/s
 CONTROLLER_STATUS_TIMEOUT_S = 0.25
 # Nominal chassis spin rate before applying the manual yaw limit.
-BEYBLADE_SPIN_RATE_RAD_S = 0.50
+BEYBLADE_SPIN_RATE_RAD_S = 1.50
 
 
 class SharedControlState:
