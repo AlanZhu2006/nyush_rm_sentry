@@ -4,12 +4,14 @@
 
 #if defined(ROBOT_TYPE_sentry_swerve) && SENTRY_STEER_NAV2_CONTROL
 
+#include "FreeRTOS.h"
 #include "bsp_log.h"
 #include "controller.h"
 #include "daemon.h"
 #include "dji_motor.h"
 #include "general_def.h"
 #include "stm32h7xx.h"
+#include "task.h"
 
 #include <math.h>
 #include <stddef.h>
@@ -133,6 +135,10 @@ static float indexer_target_deg;      /* logical rotor degrees, STEP mode */
 static uint32_t stall_since_ms;
 static uint8_t stall_latched;
 static uint32_t last_feed_cnt[SENTRY_FEED_MOTOR_COUNT];
+static SentryFeedCommand_s usb_cmd;
+static uint32_t usb_cmd_ms;
+static uint8_t usb_cmd_seen;
+static uint8_t usb_cmd_enabled;
 
 static uint8_t BusIndex(const FDCAN_HandleTypeDef *bus)
 {
@@ -178,12 +184,15 @@ static void StopMotor(DJIMotorInstance *motor)
 {
     if (motor == NULL)
         return;
+    taskENTER_CRITICAL();
     DJIMotorStop(motor);
     DJIMotorSetRef(motor, 0.0f);
     /* The driver keeps integrating while stopped; clear it so re-enable does not jump. */
     ResetPid(&motor->motor_controller.angle_PID);
     ResetPid(&motor->motor_controller.speed_PID);
     ResetPid(&motor->motor_controller.current_PID);
+    motor->motor_controller.pre_current_ref = 0.0f;
+    taskEXIT_CRITICAL();
 }
 
 static void StopAll(void)
@@ -327,13 +336,13 @@ static uint8_t CommandFresh(uint32_t now_ms)
     return (now_ms - last_heartbeat_ms) <= SENTRY_FEED_CMD_TIMEOUT_MS && STATUS.heartbeat_seen > 0u;
 }
 
-static void UpdateIndexer(uint32_t now_ms)
+static void UpdateIndexer(uint32_t now_ms, const SentryFeedCommand_s *cmd)
 {
     DJIMotorInstance *m = feed_motors[SENTRY_FEED_INDEXER];
     if (m == NULL)
         return;
 
-    const uint8_t mode = CMD.indexer_mode;
+    const uint8_t mode = cmd->indexer_mode;
     if (stall_latched)
     {
         /* Stay stopped until the host acknowledges with indexer_mode = STOP. */
@@ -355,7 +364,7 @@ static void UpdateIndexer(uint32_t now_ms)
         stall_since_ms = 0u;
         indexer_mode = mode;
         indexer_target_deg = logical_angle;
-        last_step_request = CMD.step_request;
+        last_step_request = cmd->step_request;
         if (mode == SENTRY_FEED_INDEXER_SPEED)
             DJIMotorOuterLoop(m, SPEED_LOOP);
         else if (mode == SENTRY_FEED_INDEXER_STEP)
@@ -364,7 +373,7 @@ static void UpdateIndexer(uint32_t now_ms)
 
     if (mode == SENTRY_FEED_INDEXER_SPEED)
     {
-        float rpm = CMD.indexer_rpm;
+        float rpm = cmd->indexer_rpm;
         if (!isfinite(rpm))
             rpm = 0.0f;
         rpm = fmaxf(-SENTRY_FEED_INDEXER_MAX_RPM, fminf(SENTRY_FEED_INDEXER_MAX_RPM, rpm));
@@ -373,9 +382,9 @@ static void UpdateIndexer(uint32_t now_ms)
     }
     else if (mode == SENTRY_FEED_INDEXER_STEP)
     {
-        if (CMD.step_request != last_step_request)
+        if (cmd->step_request != last_step_request)
         {
-            last_step_request = CMD.step_request;
+            last_step_request = cmd->step_request;
             indexer_target_deg += piece_rotor_deg;
             STATUS.steps_done++;
         }
@@ -414,10 +423,10 @@ static void UpdateIndexer(uint32_t now_ms)
     }
 }
 
-static void UpdateRollers(void)
+static void UpdateRollers(const SentryFeedCommand_s *cmd)
 {
-    float rpm = CMD.roller_rpm;
-    if (!isfinite(rpm) || !CMD.rollers_on)
+    float rpm = cmd->roller_rpm;
+    if (!isfinite(rpm) || !cmd->rollers_on)
         rpm = 0.0f;
     rpm = fmaxf(-SENTRY_FEED_ROLLER_MAX_RPM, fminf(SENTRY_FEED_ROLLER_MAX_RPM, rpm));
 
@@ -426,15 +435,17 @@ static void UpdateRollers(void)
         DJIMotorInstance *m = feed_motors[i];
         if (m == NULL)
             continue;
-        if (!CMD.rollers_on)
+        if (!cmd->rollers_on)
         {
             StopMotor(m);
             continue;
         }
         if (m->stop_flag != MOTOR_ENALBED)
         {
+            taskENTER_CRITICAL();
             ResetPid(&m->motor_controller.speed_PID);
             DJIMotorEnable(m);
+            taskEXIT_CRITICAL();
         }
         DJIMotorSetRef(m, rpm * RPM_2_ANGLE_PER_SEC);
     }
@@ -471,12 +482,84 @@ static void PublishStatus(void)
 
 #endif /* SENTRY_FEED_ENABLED: control helpers */
 
+void SentryFeedSetUsbCommand(uint32_t now_ms, uint8_t enable, uint8_t mode,
+                             uint8_t step_request, uint8_t rollers_on,
+                             float indexer_rpm, float roller_rpm)
+{
+#if SENTRY_FEED_ENABLED
+    usb_cmd.magic = SENTRY_FEED_CMD_MAGIC;
+    usb_cmd.indexer_mode = mode;
+    usb_cmd.step_request = step_request;
+    usb_cmd.rollers_on = rollers_on ? 1u : 0u;
+    usb_cmd.indexer_rpm = isfinite(indexer_rpm) ? indexer_rpm : 0.0f;
+    usb_cmd.roller_rpm = isfinite(roller_rpm) ? roller_rpm : 0.0f;
+    usb_cmd_enabled = enable ? 1u : 0u;
+    usb_cmd_ms = now_ms;
+    usb_cmd_seen = 1u;
+#else
+    (void)now_ms; (void)enable; (void)mode; (void)step_request;
+    (void)rollers_on; (void)indexer_rpm; (void)roller_rpm;
+#endif
+}
+
+void SentryFeedGetRuntimeStatus(uint8_t *flags_out, uint16_t *steps_out,
+                                uint8_t *roller_rpm_25_out)
+{
+    uint8_t flags = 0x80u; /* USB 0x03/0x83 feed control supported */
+    uint16_t steps = 0u;
+    uint8_t rpm25 = 0u;
+#if SENTRY_FEED_ENABLED
+    const DJIMotorInstance *idx_m = feed_motors[SENTRY_FEED_INDEXER];
+    const DJIMotorInstance *rl = feed_motors[SENTRY_FEED_ROLLER_L];
+    const DJIMotorInstance *rr = feed_motors[SENTRY_FEED_ROLLER_R];
+    const uint8_t rollers_on =
+        (rl != NULL && rl->stop_flag == MOTOR_ENALBED) ||
+        (rr != NULL && rr->stop_flag == MOTOR_ENALBED);
+    const uint8_t indexer_on = idx_m != NULL && idx_m->stop_flag == MOTOR_ENALBED;
+    if (active)
+        flags |= 0x01u;
+    if (rollers_on)
+        flags |= 0x02u;
+    if (indexer_on)
+        flags |= 0x04u;
+    if (stall_latched)
+        flags |= 0x08u;
+    flags |= (uint8_t)((indexer_mode & 0x03u) << 4);
+    steps = (uint16_t)(STATUS.steps_done & 0xffffu);
+    float sum_rpm = 0.0f;
+    uint8_t cnt = 0u;
+    if (rl != NULL && MotorOnline(rl))
+    {
+        sum_rpm += fabsf(rl->measure.speed_aps) / RPM_2_ANGLE_PER_SEC;
+        cnt++;
+    }
+    if (rr != NULL && MotorOnline(rr))
+    {
+        sum_rpm += fabsf(rr->measure.speed_aps) / RPM_2_ANGLE_PER_SEC;
+        cnt++;
+    }
+    if (cnt > 0u)
+    {
+        const float scaled = (sum_rpm / (float)cnt) / 25.0f;
+        rpm25 = scaled >= 255.0f ? 255u : (uint8_t)lroundf(scaled);
+    }
+#endif
+    if (flags_out != NULL)
+        *flags_out = flags;
+    if (steps_out != NULL)
+        *steps_out = steps;
+    if (roller_rpm_25_out != NULL)
+        *roller_rpm_25_out = rpm25;
+}
+
 void SentryFeedTask(uint32_t now_ms)
 {
 #if SENTRY_FEED_ENABLED
     FetchCommand();
-    const uint8_t fresh = CommandFresh(now_ms);
-    if (!fresh)
+    const uint8_t jlink_fresh = CommandFresh(now_ms);
+    const uint8_t usb_fresh = !jlink_fresh && usb_cmd_seen && usb_cmd_enabled &&
+                              (now_ms - usb_cmd_ms) <= SENTRY_FEED_CMD_TIMEOUT_MS;
+    if (!jlink_fresh && !usb_fresh)
     {
         if (active)
             LOGINFO("[feed] command stale; feed motors stopped");
@@ -485,9 +568,10 @@ void SentryFeedTask(uint32_t now_ms)
     }
     else
     {
+        const SentryFeedCommand_s cmd_copy = jlink_fresh ? CMD : usb_cmd;
         active = 1u;
-        UpdateIndexer(now_ms);
-        UpdateRollers();
+        UpdateIndexer(now_ms, &cmd_copy);
+        UpdateRollers(&cmd_copy);
     }
     STATUS.command_active = active;
     PublishStatus();
@@ -501,6 +585,20 @@ void SentryFeedTask(uint32_t now_ms)
 
 void SentryFeedInit(SentryFeedRxIdTakenFn rx_id_taken) { (void)rx_id_taken; }
 void SentryFeedTask(uint32_t now_ms) { (void)now_ms; }
+void SentryFeedSetUsbCommand(uint32_t now_ms, uint8_t enable, uint8_t mode,
+                             uint8_t step_request, uint8_t rollers_on,
+                             float indexer_rpm, float roller_rpm)
+{
+    (void)now_ms; (void)enable; (void)mode; (void)step_request;
+    (void)rollers_on; (void)indexer_rpm; (void)roller_rpm;
+}
+void SentryFeedGetRuntimeStatus(uint8_t *flags_out, uint16_t *steps_out,
+                                uint8_t *roller_rpm_25_out)
+{
+    if (flags_out != NULL) *flags_out = 0u;
+    if (steps_out != NULL) *steps_out = 0u;
+    if (roller_rpm_25_out != NULL) *roller_rpm_25_out = 0u;
+}
 
 #endif
 

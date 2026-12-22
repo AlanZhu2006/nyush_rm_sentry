@@ -37,7 +37,7 @@ static void f_Changing_Integration_Rate(PIDInstance *pid)
 
 static void f_Integral_Limit(PIDInstance *pid)
 {
-    static float temp_Output, temp_Iout;
+    float temp_Output, temp_Iout;
     temp_Iout = pid->Iout + pid->ITerm;
     temp_Output = pid->Pout + pid->Iout + pid->Dout;
     if (fabsf(temp_Output) > pid->MaxOut)
@@ -151,6 +151,10 @@ float PIDCalculate(PIDInstance *pid, float measure, float ref)
         f_PID_ErrorHandle(pid);
 
     pid->dt = DWT_GetDeltaT(&pid->DWT_CNT); // 获取两次pid计算的时间间隔,用于积分和微分
+    if (!isfinite(pid->dt) || pid->dt <= 1e-6f)
+        pid->dt = 0.001f;
+    else if (pid->dt > 0.05f)
+        pid->dt = 0.05f;
 
     // 保存上次的测量值和误差,计算当前error
     pid->Measure = measure;
@@ -183,19 +187,19 @@ float PIDCalculate(PIDInstance *pid, float measure, float ref)
 
         pid->Iout += pid->ITerm;                         // 累加积分
         pid->Output = pid->Pout + pid->Iout + pid->Dout; // 计算输出
-
-        // 输出滤波
-        if (pid->Improve & PID_OutputFilter)
-            f_Output_Filter(pid);
-
-        // 输出限幅
-        f_Output_Limit(pid);
     }
-    else // 进入死区, 则清空积分和输出
+    else // 进入死区: 冻结积分并保持 Iout，避免带载/摩擦稳态输出突归零导致抖动
     {
-        pid->Output = 0;
-        pid->ITerm = 0;
+        pid->Pout = 0.0f;
+        pid->ITerm = 0.0f;
+        pid->Dout = 0.0f;
+        pid->Output = pid->Iout;
     }
+
+    // 输出滤波与限幅对死区内外保持连续
+    if (pid->Improve & PID_OutputFilter)
+        f_Output_Filter(pid);
+    f_Output_Limit(pid);
 
     // 保存当前数据,用于下次计算
     pid->Last_Measure = pid->Measure;

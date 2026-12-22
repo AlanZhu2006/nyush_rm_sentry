@@ -48,6 +48,9 @@ typedef enum
 #define NAV2_PROTOCOL_VERSION 1u
 #define NAV2_COMMAND_TYPE 0x01u
 #define HEAD_COMMAND_TYPE 0x02u
+#define FEED_COMMAND_TYPE 0x03u
+#define FEED_FLAG_ENABLE 0x01u
+#define FEED_FLAG_ROLLERS_ON 0x08u
 #define NAV2_TELEMETRY_TYPE 0x81u
 #define HEAD_TELEMETRY_TYPE 0x82u
 /* 0x83 health frame, 29 bytes, CRC like 0x81:
@@ -188,6 +191,12 @@ static volatile int16_t rx_vy_mm_s;
 static volatile int16_t rx_wz_mrad_s;
 static volatile uint8_t rx_enable;
 static volatile uint16_t rx_sequence;
+static volatile int16_t rx_feed_indexer_rpm_x10;
+static volatile int16_t rx_feed_roller_rpm;
+static volatile uint8_t rx_feed_step_request;
+static volatile uint8_t rx_feed_flags;
+static volatile uint16_t rx_feed_sequence;
+static uint16_t handled_feed_sequence;
 static uint16_t handled_rx_sequence;
 static uint16_t telemetry_sequence;
 static uint32_t last_command_ms;
@@ -433,7 +442,7 @@ static void PublishDashboardTelemetry(uint8_t command_fresh)
         dashboard_telemetry.steer_current[i] = steer_motors[i]->measure.real_current;
         dashboard_telemetry.drive_output[i] =
             drive_enabled
-                ? LogicalDriveValue(i, drive_motors[i]->motor_controller.current_PID.Output)
+                ? LogicalDriveValue(i, drive_motors[i]->motor_controller.pre_current_ref)
                 : 0;
         dashboard_telemetry.drive_current[i] =
             LogicalDriveValue(i, (float)drive_motors[i]->measure.real_current);
@@ -659,6 +668,15 @@ static void DecodeCommandFrame(const uint8_t *frame)
         rx_head_sequence = (uint16_t)(rx_head_sequence + 1u);
         return;
     }
+    if (frame[3] == FEED_COMMAND_TYPE)
+    {
+        rx_feed_indexer_rpm_x10 = ReadI16Le(&frame[6]);
+        rx_feed_roller_rpm = ReadI16Le(&frame[8]);
+        rx_feed_step_request = frame[10];
+        rx_feed_flags = frame[12];
+        rx_feed_sequence = (uint16_t)(rx_feed_sequence + 1u);
+        return;
+    }
     if (frame[3] != NAV2_COMMAND_TYPE)
         return;
 
@@ -750,7 +768,7 @@ static void UpdateHeadYawMotor(float dt_s, uint8_t enabled)
         if (!SentryVisionYawRate(&vision_state, &vision_feedback, relative,
                                 -HEAD_YAW_LEFT_TRAVEL_DEG, -HEAD_YAW_RIGHT_GUARD_DEG,
                                 HEAD_YAW_SP_COMMAND_SIGN,
-                                SENTRY_HEAD_YAW_MAX_RATE_MRAD_S * .001f,
+                                SENTRY_HEAD_YAW_VISION_MAX_RATE_MRAD_S * .001f,
                                 vision_now, &requested_rate))
         {
             vision_state.active = 0u;
@@ -762,20 +780,27 @@ static void UpdateHeadYawMotor(float dt_s, uint8_t enabled)
         }
         motor_rate = requested_rate * 1000.0f;
     }
+    const float max_rate_mrad_s = vision_state.active ? SENTRY_HEAD_YAW_VISION_MAX_RATE_MRAD_S
+                                                      : SENTRY_HEAD_YAW_MAX_RATE_MRAD_S;
+    const float accel_rad_s2 = vision_state.active ? SENTRY_HEAD_YAW_VISION_ACCEL_RAD_S2
+                                                   : SENTRY_HEAD_YAW_ACCEL_RAD_S2;
+    const float brake_rad_s2 = vision_state.active ? SENTRY_HEAD_YAW_VISION_BRAKE_RAD_S2
+                                                   : SENTRY_HEAD_YAW_BRAKE_RAD_S2;
     const SentryYawProfileResult_s profile = SentryYawProfileStep(
         motor_rate * 0.001f * RAD_2_DEGREE, head_yaw_profile_rate_deg_s,
         relative, previous_target - head_yaw_origin_deg,
         HEAD_YAW_LEFT_TRAVEL_DEG, HEAD_YAW_RIGHT_GUARD_DEG,
-        SENTRY_HEAD_YAW_MAX_RATE_MRAD_S * 0.001f * RAD_2_DEGREE,
-        SENTRY_HEAD_YAW_ACCEL_RAD_S2 * RAD_2_DEGREE,
-        SENTRY_HEAD_YAW_BRAKE_RAD_S2 * RAD_2_DEGREE, dt_s,
+        max_rate_mrad_s * 0.001f * RAD_2_DEGREE,
+        accel_rad_s2 * RAD_2_DEGREE,
+        brake_rad_s2 * RAD_2_DEGREE, dt_s,
         head_yaw_limit_flags.at_left_limit, head_yaw_limit_flags.at_right_limit);
     const float logical_rate = profile.rate_deg_s * DEGREE_2_RAD * 1000.0f *
                                (float)SENTRY_HEAD_YAW_COMMAND_SIGN;
-    const SentryYawLimitResult_s limited = SentryYawLimitStep(
+    const SentryYawLimitResult_s limited = SentryYawLimitStepBounded(
         ecd, SENTRY_HEAD_YAW_RIGHT_LIMIT_ECD, current, head_yaw_target_deg,
         logical_rate, SENTRY_HEAD_YAW_COMMAND_SIGN,
-        HEAD_YAW_LEFT_TRAVEL_DEG, HEAD_YAW_RIGHT_GUARD_DEG, dt_s, head_yaw_active);
+        HEAD_YAW_LEFT_TRAVEL_DEG, HEAD_YAW_RIGHT_GUARD_DEG, dt_s, head_yaw_active,
+        max_rate_mrad_s);
     const uint8_t blocked =
         (head_yaw_limit_flags.at_left_limit && motor_rate <= 0.0f) ||
         (head_yaw_limit_flags.at_right_limit && motor_rate >= 0.0f);
@@ -795,7 +820,7 @@ static void UpdateHeadYawMotor(float dt_s, uint8_t enabled)
     }
     /* Feed the velocity of the actual limited target, including edge clipping,
        rather than a raw key rate. Publish it with the target before motorTask. */
-    const float max_target_rate = SENTRY_HEAD_YAW_MAX_RATE_MRAD_S * 0.001f * RAD_2_DEGREE;
+    const float max_target_rate = max_rate_mrad_s * 0.001f * RAD_2_DEGREE;
     const float feedforward = ClampFloat((limited.target_deg - previous_target) / dt_s,
                                         -max_target_rate, max_target_rate) *
                               SENTRY_HEAD_YAW_SPEED_FEEDFORWARD_GAIN;
@@ -1361,6 +1386,13 @@ static void EncodeHealthFrame(uint8_t *f)
         if (psr & FDCAN_PSR_EP)
             f[22] |= (uint8_t)(1u << (3u + i));
     }
+    uint8_t feed_flags = 0u;
+    uint16_t feed_steps = 0u;
+    uint8_t roller_rpm_25 = 0u;
+    SentryFeedGetRuntimeStatus(&feed_flags, &feed_steps, &roller_rpm_25);
+    f[23] = feed_flags;
+    WriteU16Le(&f[24], feed_steps);
+    f[26] = roller_rpm_25;
     WriteU16Le(&f[27], ProtocolCrc16(f, NAV2_TELEMETRY_FRAME_SIZE - 2u));
 }
 
@@ -1545,16 +1577,17 @@ void SentrySteerNav2Init(void)
         .can_init_config.tx_id = SENTRY_HEAD_YAW_MOTOR_ID,
         .controller_param_init_config = {
             .angle_PID = {
-                .Kp = GIMBAL_YAW_ANGLE_PID_KP,
+                .Kp = SENTRY_HEAD_YAW_ANGLE_PID_KP,
                 .DeadBand = SENTRY_HEAD_YAW_ANGLE_DEADBAND_DEG,
-                .MaxOut = 120.0f,
+                .MaxOut = SENTRY_HEAD_YAW_ANGLE_PID_MAX_OUT,
             },
             .speed_PID = {
                 .Kp = SENTRY_HEAD_YAW_SPEED_PID_KP,
                 .Ki = SENTRY_HEAD_YAW_SPEED_PID_KI,
                 .IntegralLimit = SENTRY_HEAD_YAW_SPEED_PID_INT_LIMIT,
-                .MaxOut = 6000.0f,
-                .Improve = PID_Integral_Limit,
+                .Output_LPF_RC = SENTRY_HEAD_YAW_SPEED_PID_OUTPUT_LPF_RC,
+                .MaxOut = SENTRY_HEAD_YAW_SPEED_PID_MAX_OUT,
+                .Improve = PID_Integral_Limit | PID_Trapezoid_Intergral | PID_OutputFilter,
             },
             .speed_feedforward_ptr = &head_yaw_speed_feedforward_deg_s,
         },
@@ -1584,8 +1617,9 @@ void SentrySteerNav2Init(void)
                 .Kp = CHASSIS_STEER_NAV2_SPEED_PID_KP,
                 .Ki = CHASSIS_STEER_NAV2_SPEED_PID_KI,
                 .Kd = CHASSIS_STEER_NAV2_SPEED_PID_KD,
+                .IntegralLimit = CHASSIS_STEER_NAV2_SPEED_PID_INT_LIMIT,
                 .DeadBand = CHASSIS_STEER_NAV2_SPEED_PID_DEADBAND,
-                .Improve = PID_OutputFilter,
+                .Improve = PID_Integral_Limit | PID_Trapezoid_Intergral | PID_OutputFilter,
                 .Output_LPF_RC = CHASSIS_STEER_NAV2_SPEED_PID_OUTPUT_LPF_RC,
                 .MaxOut = CHASSIS_STEER_NAV2_MAX_STEER_CURRENT,
             },
@@ -1607,8 +1641,9 @@ void SentrySteerNav2Init(void)
                 .Kp = CHASSIS_STEER_NAV2_DRIVE_SPEED_PID_KP,
                 .Ki = CHASSIS_STEER_NAV2_DRIVE_SPEED_PID_KI,
                 .Kd = CHASSIS_STEER_NAV2_DRIVE_SPEED_PID_KD,
+                .IntegralLimit = CHASSIS_STEER_NAV2_DRIVE_SPEED_PID_INT_LIMIT,
                 .DeadBand = CHASSIS_STEER_NAV2_DRIVE_SPEED_PID_DEADBAND,
-                .Improve = PID_IMPROVE_NONE,
+                .Improve = PID_Integral_Limit | PID_Trapezoid_Intergral,
                 .MaxOut = CHASSIS_STEER_NAV2_DRIVE_SPEED_PID_MAX_OUT,
             },
             .current_PID = {
@@ -1623,7 +1658,7 @@ void SentrySteerNav2Init(void)
             .angle_feedback_source = MOTOR_FEED,
             .speed_feedback_source = MOTOR_FEED,
             .outer_loop_type = SPEED_LOOP,
-            .close_loop_type = SPEED_LOOP | CURRENT_LOOP,
+            .close_loop_type = SPEED_LOOP,
             .feedback_reverse_flag = FEEDBACK_DIRECTION_NORMAL,
         },
         .motor_type = M3508,
@@ -1787,6 +1822,25 @@ void SentrySteerNav2Task(void)
     float wz_mrad_s;
 
     UpdateManualHead(now_ms);
+    taskENTER_CRITICAL();
+    if (handled_feed_sequence != rx_feed_sequence)
+    {
+        handled_feed_sequence = rx_feed_sequence;
+        const uint8_t ff = rx_feed_flags;
+        const uint8_t feed_en = (ff & FEED_FLAG_ENABLE) != 0u ? 1u : 0u;
+        const uint8_t feed_mode = (uint8_t)((ff >> 1) & 0x03u);
+        const uint8_t rollers_on = (ff & FEED_FLAG_ROLLERS_ON) != 0u ? 1u : 0u;
+        const uint8_t feed_step = rx_feed_step_request;
+        const float feed_irpm = (float)rx_feed_indexer_rpm_x10 * 0.1f;
+        const float feed_rrpm = (float)rx_feed_roller_rpm;
+        taskEXIT_CRITICAL();
+        SentryFeedSetUsbCommand(now_ms, feed_en, feed_mode, feed_step, rollers_on,
+                                feed_irpm, feed_rrpm);
+    }
+    else
+    {
+        taskEXIT_CRITICAL();
+    }
     SentryFeedTask(now_ms);
 
     if (handled_rx_sequence != rx_sequence)

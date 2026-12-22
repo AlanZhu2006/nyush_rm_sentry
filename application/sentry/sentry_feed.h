@@ -101,6 +101,12 @@ typedef uint8_t (*SentryFeedRxIdTakenFn)(const FDCAN_HandleTypeDef *bus, uint32_
 
 void SentryFeedInit(SentryFeedRxIdTakenFn rx_id_taken);
 void SentryFeedTask(uint32_t now_ms);
+void SentryFeedSetUsbCommand(uint32_t now_ms, uint8_t enable, uint8_t indexer_mode,
+                             uint8_t step_request, uint8_t rollers_on,
+                             float indexer_rpm, float roller_rpm);
+/* Populate 0x83 health bytes 23..26 for USB/Foxglove telemetry. */
+void SentryFeedGetRuntimeStatus(uint8_t *flags_out, uint16_t *steps_out,
+                                uint8_t *roller_rpm_25_out);
 /* 1 if a registered feed motor sends feedback on rx_id on this bus. */
 uint8_t SentryFeedUsesRxId(const FDCAN_HandleTypeDef *bus, uint32_t rx_id);
 /* Bits 0..2: indexer, left roller, right roller online. Bits 4..6: registered. */
