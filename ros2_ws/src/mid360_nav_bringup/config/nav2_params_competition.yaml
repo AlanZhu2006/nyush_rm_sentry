@@ -179,12 +179,12 @@ local_costmap:
         plugin: nav2_costmap_2d::VoxelLayer
         enabled: true
         publish_voxel_map: false
-        # Cover [-0.60, +1.00] m in FAST-LIO odom so ramps, highlands and Z drift
-        # do not push obstacles above the voxel grid ceiling.
-        origin_z: -0.60
-        z_resolution: 0.10
+        # Cover [-1.20, +1.20] m in FAST-LIO odom so 0.4 m+ ramp descents and Z drift
+        # never push low obstacles below the voxel grid floor (fixes Claude P2-8).
+        origin_z: -1.20
+        z_resolution: 0.15
         z_voxels: 16
-        max_obstacle_height: 1.00
+        max_obstacle_height: 1.20
         # Humble VoxelGrid marks a column iff marked_bits > mark_threshold; 0 means >= 1 voxel
         # so thin obstacles and single-LiDAR /scan rays are never dropped (fixes Codex P1).
         mark_threshold: 0
@@ -192,8 +192,8 @@ local_costmap:
         scan:
           topic: /scan
           # Scan points lie on the base_link plane, below z=0 in FAST-LIO odom.
-          min_obstacle_height: -0.60
-          max_obstacle_height: 1.00
+          min_obstacle_height: -1.20
+          max_obstacle_height: 1.20
           # Worst allowed interval in seconds for the nominal 10 Hz scan.
           expected_update_rate: 1.0
           clearing: true
@@ -206,8 +206,8 @@ local_costmap:
         lidar_primary:
           topic: /lidar/points_primary
           sensor_frame: livox_frame
-          min_obstacle_height: -0.60
-          max_obstacle_height: 1.00
+          min_obstacle_height: -1.20
+          max_obstacle_height: 1.20
           expected_update_rate: 1.0
           clearing: true
           marking: true
@@ -219,8 +219,8 @@ local_costmap:
         lidar_secondary:
           topic: /lidar/points_secondary
           sensor_frame: livox_secondary_frame
-          min_obstacle_height: -0.60
-          max_obstacle_height: 1.00
+          min_obstacle_height: -1.20
+          max_obstacle_height: 1.20
           expected_update_rate: 0.0  # Optional during primary-only fallback.
           clearing: true
           marking: true
@@ -458,7 +458,8 @@ velocity_smoother:
   ros__parameters:
     use_sim_time: false
     smoothing_frequency: 50.0
-    scale_velocities: true
+    # Independent axis limits so angular deceleration never delays linear braking (Codex P0-3).
+    scale_velocities: false
     feedback: OPEN_LOOP
     max_velocity: [2.5, 2.5, 8.0]
     min_velocity: [-2.5, -2.5, -8.0]
@@ -467,4 +468,5 @@ velocity_smoother:
     odom_topic: /odom
     odom_duration: 0.1
     deadband_velocity: [0.0, 0.0, 0.0]
-    velocity_timeout: 0.30
+    # 5 missed 50 Hz ticks (0.10 s) immediately ramps down on controller hang (Codex P0-3).
+    velocity_timeout: 0.10

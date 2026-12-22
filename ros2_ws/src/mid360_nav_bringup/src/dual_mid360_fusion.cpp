@@ -373,9 +373,17 @@ private:
 
     tf2::Quaternion q = tf2::Quaternion::getIdentity();
     std::int64_t cursor = start;
-    constexpr std::int64_t kMaxImuGapNs = 50000000;  // 50 ms internal IMU dropout guard
+    constexpr std::int64_t kMaxImuGapNs = 50000000;  // 50 ms raw IMU sample gap guard
+    // Check raw sample boundary gap before clamping so a wide dropout spanning `start` is never masked (Codex P1!).
+    if (std::abs(start - it->stamp) > kMaxImuGapNs) {
+      return false;
+    }
     while (it != imu_buffer_.end() && cursor < end) {
       auto next = std::next(it);
+      // Reject wide raw spacing between adjacent IMU samples (not merely the clamped sub-segment!).
+      if (next != imu_buffer_.end() && (next->stamp - it->stamp) > kMaxImuGapNs) {
+        return false;
+      }
       const std::int64_t seg_end = next == imu_buffer_.end() ? end : std::min(end, next->stamp);
       if (seg_end > cursor) {
         if (seg_end - cursor > kMaxImuGapNs) {
@@ -643,10 +651,15 @@ private:
           const auto fixed_from_base_sample = Lookup(fixed_frame_, base_frame_, t_sample);
           base_ref_from_base_sample = base_from_fixed * fixed_from_base_sample;
         } catch (const tf2::TransformException &) {
-          // If TF history starts after frame.first (e.g. startup), use IMU + constant velocity.
+          // If TF history starts after frame.first (e.g. startup), require valid IMU rotation
+          // instead of silently keeping Identity during high-speed spin (Codex P1!).
           const double dt = static_cast<double>(t_sample - reference) * 1e-9;
           tf2::Quaternion dq;
-          if (IntegrateImuRotation(reference, t_sample, dq)) {
+          if (!IntegrateImuRotation(reference, t_sample, dq)) {
+            if (std::abs(t_sample - reference) > 5000000) {
+              throw tf2::ExtrapolationException("Neither TF nor IMU covers scan start");
+            }
+          } else {
             base_ref_from_base_sample.setRotation(dq);
           }
           if (have_linear_vel) {
@@ -660,8 +673,8 @@ private:
         }
       } else {
         // Tail slightly ahead of reference (e.g., unsynchronized secondary scan by 1..60 ms):
-        // prefer exact TF when 100 Hz adapter already covers t_sample, otherwise extrapolate
-        // smoothly using 200 Hz IMU rotation + recent TF linear velocity (Codex P1!).
+        // prefer 200 Hz IMU rotation + linear velocity, fall back to exact TF, and never silently
+        // publish Identity rotation over > 5 ms gaps when BOTH IMU and TF fail (Codex P1!).
         const double dt = static_cast<double>(t_sample - reference) * 1e-9;
         tf2::Quaternion dq_imu;
         if (IntegrateImuRotation(reference, t_sample, dq_imu)) {
@@ -674,6 +687,9 @@ private:
             const auto fixed_from_base_sample = Lookup(fixed_frame_, base_frame_, t_sample);
             base_ref_from_base_sample = base_from_fixed * fixed_from_base_sample;
           } catch (const tf2::TransformException &) {
+            if (std::abs(t_sample - reference) > 5000000) {
+              throw tf2::ExtrapolationException("Neither IMU nor TF covers secondary scan tail");
+            }
             if (have_linear_vel) {
               base_ref_from_base_sample.setOrigin(linear_vel_base_at_ref * dt);
             }

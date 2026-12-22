@@ -401,6 +401,7 @@ class SotaRelocalizerNode : public rclcpp::Node {
     manual_seed_y_ = p.y;
     manual_seed_has_yaw_ = has_yaw;
     manual_seed_yaw_ = yaw;
+    manual_seed_failures_ = 0;
     localized_ = false;
     relocalizing_ = true;
     consecutive_bad_frames_ = 0;
@@ -499,6 +500,18 @@ class SotaRelocalizerNode : public rclcpp::Node {
     const double stamp_s =
         static_cast<double>(msg->header.stamp.sec) +
         static_cast<double>(msg->header.stamp.nanosec) * 1e-9;
+    // Reject non-increasing scan timestamps so duplicate clouds can never falsely accumulate
+    // consistent_relock_streak_ (Codex P1!).
+    if (stamp_s <= 0.0) return;
+    if (last_cloud_stamp_s_ > 0.0 && stamp_s <= last_cloud_stamp_s_) {
+      if (last_cloud_stamp_s_ - stamp_s > 1.0) {
+        last_cloud_stamp_s_ = stamp_s;
+      } else {
+        return;
+      }
+    } else {
+      last_cloud_stamp_s_ = stamp_s;
+    }
 
     // Maintain a 0.5 s motion-compensated rolling scan buffer for dense multi-frame global relocalization.
     {
@@ -540,7 +553,9 @@ class SotaRelocalizerNode : public rclcpp::Node {
         job.roi_cx = manual_seed_x_;
         job.roi_cy = manual_seed_y_;
         job.roi_radius = 3.0;
-        if (manual_seed_has_yaw_) {
+        // Start with +/-35 deg yaw window; after 2 failed attempts (e.g. un-dragged click in
+        // Foxglove), widen to 360 deg inside the 3 m ROI (which already breaks 180-deg symmetry!).
+        if (manual_seed_has_yaw_ && manual_seed_failures_ < 2) {
           job.use_yaw_window = true;
           job.yaw_center = manual_seed_yaw_;
           job.yaw_half_window = 35.0 * M_PI / 180.0;
@@ -779,9 +794,10 @@ class SotaRelocalizerNode : public rclcpp::Node {
 
     const bool vgicp_settled =
         best_res.converged || (best_res.last_trans_step < 0.03 && best_res.last_rot_step < 0.03);
+    // Reject any incomplete unconstrained global search so an unsearched symmetric half of the
+    // arena can never be silently ignored (Codex P1!).
     const bool incomplete_bbs_rejected =
-        used_global_bbs && !bbs_complete && !job.use_roi &&
-        !(best_res.normalized_info_gain >= std::max(min_info_gain_lock_, 0.65));
+        used_global_bbs && !bbs_complete && !job.use_roi;
     if (used_global_bbs && !bbs_complete) {
       RCLCPP_WARN_THROTTLE(
           get_logger(), *get_clock(), 2000,
@@ -859,6 +875,9 @@ class SotaRelocalizerNode : public rclcpp::Node {
                       YawFromIso(authoritative_base) * 180.0 / M_PI);
         }
       } else {
+        if (manual_seed_active_) {
+          ++manual_seed_failures_;
+        }
         RecordBadFrameLocked(ambiguous_symmetry
                                  ? "distinct symmetric modes tie"
                                  : (incomplete_bbs_rejected
@@ -868,23 +887,17 @@ class SotaRelocalizerNode : public rclcpp::Node {
       }
     } else if (use_eskf_fusion_) {
       // Exact Information-Matrix MAP/ESKF posterior commit:
-      // Require an actual valid Gauss-Newton solve with >= 15 inliers and nonzero Hessian so a
-      // failed (< 10 correspondences) solve can never refresh last_good_track_time_ (Codex P1!).
+      // Require an actual valid, settled Gauss-Newton solve with >= 15 inliers and nonzero Hessian
+      // AND bounded posterior uncertainty before refreshing last_good_track_time_ (Codex P1!).
       const Eigen::Isometry3d predicted_base = map_to_odom_ * job.odom_to_base;
       const bool vgicp_valid_solve =
-          best_res.gn_valid && best_res.inliers >= 15 &&
+          best_res.gn_valid && vgicp_settled && best_res.inliers >= 15 &&
           best_res.map_hessian.diagonal().tail<3>().maxCoeff() > 1.0;
       const double eff_info_gain = vgicp_valid_solve ? best_res.normalized_info_gain : 0.0;
       eskf_out = eskf_.CommitMapSolve(
           predicted_base, best_res.pose, best_res.map_hessian,
           eff_info_gain, vgicp_.config().enforce_planar);
-      if (eskf_out.accepted) {
-        map_to_odom_ = SolvePlanarMapToOdom(best_res.pose, job.odom_to_base);
-        consecutive_bad_frames_ = 0;
-        last_good_track_time_ = std::chrono::steady_clock::now();
-        pose_accepted_for_pub = true;
-        authoritative_base = map_to_odom_ * job.odom_to_base;
-      } else if (eskf_out.uncertainty_exceeded) {
+      if (eskf_out.uncertainty_exceeded) {
         // Genuine prolonged loss of observability / kidnapped robot -> trigger clean global relock!
         relocalizing_ = true;
         consistent_relock_streak_ = 0;
@@ -895,6 +908,12 @@ class SotaRelocalizerNode : public rclcpp::Node {
                     "eta=%.2f, chi2=%.1f): triggering autonomous BBS relocalization!",
                     eskf_out.sigma_xy_m, eskf_out.sigma_yaw_rad * 180.0 / M_PI,
                     best_res.normalized_info_gain, eskf_out.mahalanobis_sq);
+      } else if (eskf_out.accepted) {
+        map_to_odom_ = SolvePlanarMapToOdom(best_res.pose, job.odom_to_base);
+        consecutive_bad_frames_ = 0;
+        last_good_track_time_ = std::chrono::steady_clock::now();
+        pose_accepted_for_pub = true;
+        authoritative_base = map_to_odom_ * job.odom_to_base;
       } else {
         // Transient occlusion / single outlier frame: gracefully coast on LIO prior
         // WITHOUT refreshing last_good_track_time_ so the localization watchdog remains truthful.
@@ -1057,6 +1076,7 @@ class SotaRelocalizerNode : public rclcpp::Node {
   double team_roi_radius_ = 5.0;
   double map_ground_z_ = 0.0;
   double last_track_stamp_s_ = 0.0;
+  double last_cloud_stamp_s_ = 0.0;
   std::unordered_map<std::uint64_t, double> local_ground_z_;
 
   sentry_sota_slam::FastVGICP vgicp_;
@@ -1071,6 +1091,7 @@ class SotaRelocalizerNode : public rclcpp::Node {
   bool localized_ = false, ever_locked_ = false, relocalizing_ = false;
   bool manual_seed_active_ = false, manual_seed_has_yaw_ = false;
   double manual_seed_x_ = 0.0, manual_seed_y_ = 0.0, manual_seed_yaw_ = 0.0;
+  int manual_seed_failures_ = 0;
   std::string detected_team_ = "unknown";
   int consecutive_bad_frames_ = 0;
   int consistent_relock_streak_ = 0;

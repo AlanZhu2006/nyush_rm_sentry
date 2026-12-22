@@ -42,13 +42,21 @@ class NavigationGuard(Node):
         cmd_vel_in = str(
             self.declare_parameter('cmd_vel_in_topic', '/cmd_vel_nav_smoothed').value
         )
+        raw_cmd_topic = str(
+            self.declare_parameter('raw_cmd_vel_topic', '/cmd_vel_nav').value
+        )
+        self._raw_cmd_timeout_s = float(
+            self.declare_parameter('raw_cmd_timeout_s', 0.15).value
+        )
+        self._check_raw_cmd = bool(raw_cmd_topic) and raw_cmd_topic != cmd_vel_in
+        self._last_raw_cmd_at = 0.0
         require_dual = bool(self.declare_parameter('require_dual_lidar', False).value)
         self._freshness = {'odometry': (0, 0.0)} if require_dual else {'odometry': (0, 0.0), 'scan': (0, 0.0)}
         if require_dual:
             dual_topics = (
-                ('/lidar/points_fused', '/lidar/points_primary')
+                ('/lidar/points_fused', '/lidar/points_primary', '/perception/non_ground')
                 if allow_fallback
-                else ('/lidar/points_fused', '/lidar/points_primary', '/lidar/points_secondary')
+                else ('/lidar/points_fused', '/lidar/points_primary', '/lidar/points_secondary', '/perception/non_ground')
             )
             for topic in dual_topics:
                 self._freshness[topic] = (0, 0.0)
@@ -77,9 +85,9 @@ class NavigationGuard(Node):
         self.create_subscription(
             Bool, '/navigation_manual_override', self._on_manual, persistent_state,
         )
-        # Keep VOLATILE durability so both VOLATILE publishers (CLI / tests) and
-        # TRANSIENT_LOCAL publishers (operator) are guaranteed to match.
+        # Subscribe with BOTH VOLATILE (CLI/tests) and TRANSIENT_LOCAL (late-joiner latched operator E-Stop).
         self.create_subscription(Bool, '/emergency_stop', self._on_stop, 10)
+        self.create_subscription(Bool, '/emergency_stop', self._on_stop, persistent_state)
         self.create_subscription(
             Odometry, '/odom', lambda msg: self._observe('odometry', msg.header.stamp),
             qos_profile_sensor_data,
@@ -89,6 +97,8 @@ class NavigationGuard(Node):
                 LaserScan, '/scan', lambda msg: self._observe('scan', msg.header.stamp),
                 qos_profile_sensor_data,
             )
+        if self._check_raw_cmd:
+            self.create_subscription(Twist, raw_cmd_topic, self._on_raw_velocity, 1)
         self.create_subscription(Twist, cmd_vel_in, self._on_velocity, 1)
         self.create_timer(0.05, self._check_motion, clock=Clock(clock_type=ClockType.STEADY_TIME))
         self.create_timer(0.5, self._cancel_goals, clock=Clock(clock_type=ClockType.STEADY_TIME))
@@ -97,6 +107,9 @@ class NavigationGuard(Node):
             f'monitored={sorted(self._freshness.keys())}, '
             f'single_lidar_fallback={allow_fallback}'
         )
+
+    def _on_raw_velocity(self, _message):
+        self._last_raw_cmd_at = time.monotonic()
 
     def _observe(self, name, stamp):
         stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
@@ -125,6 +138,12 @@ class NavigationGuard(Node):
         if not self._has_executing_goal():
             return 'no executing navigation goal'
         now = time.monotonic()
+        # Catch controller_server hangs BEFORE velocity_smoother finishes coasting (Codex P0-3!).
+        if self._check_raw_cmd and (
+            self._last_raw_cmd_at <= 0.0 or (now - self._last_raw_cmd_at) > self._raw_cmd_timeout_s
+        ):
+            age_ms = (now - self._last_raw_cmd_at) * 1000.0 if self._last_raw_cmd_at > 0.0 else -1.0
+            return f'raw /cmd_vel_nav stale (age={age_ms:.0f}ms > {self._raw_cmd_timeout_s * 1000.0:.0f}ms)'
         ros_now = self.get_clock().now().nanoseconds
         for name, (stamp, received) in self._freshness.items():
             if received <= 0.0:
@@ -202,9 +221,15 @@ class NavigationGuard(Node):
         states = {bytes(goal.goal_info.goal_id.uuid): goal.status for goal in message.status_list}
         previous_states = self._goal_states[name]
         self._goal_states[name] = states
-        finished = {goal for goal, state in states.items() if state in TERMINAL_GOAL_STATES}
-        self._canceling[name].difference_update(finished)
-        if not any(state in ACTIVE_GOAL_STATES for state in states.values()):
+        # Intersect with still-live (active or canceling) UUIDs so goals pruned from status_list
+        # never leave stale UUIDs wedging _canceling or _interrupted_goals forever!
+        still_live = {
+            goal for goal, state in states.items()
+            if state in ACTIVE_GOAL_STATES or state == GoalStatus.STATUS_CANCELING
+        }
+        self._canceling[name].intersection_update(still_live)
+        self._interrupted_goals[name].intersection_update(still_live)
+        if not still_live:
             self._pending_cancel.discard(name)
             self._canceling[name].clear()
         if self._manual_override or self._emergency_stop:
@@ -215,14 +240,17 @@ class NavigationGuard(Node):
                    for goal, state in states.items()):
                 self._pending_cancel.add(name)
                 self._cancel_attempts[name] = 0
-        self._interrupted_goals[name].difference_update(finished)
 
     def _cancel_goals(self):
         now = time.monotonic()
         for name in list(self._pending_cancel):
+            # Cancel ONLY goals explicitly marked in _interrupted_goals so a delayed retry can
+            # never kill a newly accepted goal after takeover cleared (Codex P1!).
             active_ids = [
                 goal_id for goal_id, state in self._goal_states[name].items()
-                if state in ACTIVE_GOAL_STATES and goal_id not in self._canceling[name]
+                if state in ACTIVE_GOAL_STATES
+                and goal_id in self._interrupted_goals[name]
+                and goal_id not in self._canceling[name]
             ]
             if not active_ids:
                 self._pending_cancel.discard(name)

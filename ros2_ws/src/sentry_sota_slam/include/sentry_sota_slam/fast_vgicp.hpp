@@ -631,10 +631,10 @@ class FastVGICP {
 #endif
 
       if (valid_corrs < 10) {
+        if (out_gn_valid != nullptr) {
+          *out_gn_valid = false;
+        }
         return false;
-      }
-      if (out_gn_valid != nullptr) {
-        *out_gn_valid = true;
       }
 
       // SuperLoc (ICRA 2025) / X-ICP (T-RO 2024) directional localizability projection:
@@ -668,14 +668,23 @@ class FastVGICP {
         const Eigen::Matrix<double, 4, 1> b4 = b.tail<4>();
         const Eigen::Matrix<double, 4, 1> xi4 = H4.ldlt().solve(b4);
         if (!xi4.allFinite()) {
+          if (out_gn_valid != nullptr) {
+            *out_gn_valid = false;
+          }
           return false;
         }
         xi.tail<4>() = xi4;
       } else {
         xi = H.ldlt().solve(b);
         if (!xi.allFinite()) {
+          if (out_gn_valid != nullptr) {
+            *out_gn_valid = false;
+          }
           return false;
         }
+      }
+      if (out_gn_valid != nullptr) {
+        *out_gn_valid = true;
       }
 
       const Eigen::Vector3d d_omega = xi.head<3>();

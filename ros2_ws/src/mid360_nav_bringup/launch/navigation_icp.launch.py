@@ -43,6 +43,14 @@ def _configure_nav_params(context, params_file, dual_lidar, bt_xml_path,
             .setdefault('GridBased', {})
         )
         grid_based['allow_unknown'] = True
+        # Preserve UNKNOWN pits/unobserved floor in local_costmap so OmniMpcController stops
+        # cleanly at unknown ground instead of StaticLayer mapping -1 to FREE (Codex P0-4 + Claude P2-5!).
+        local_cm = (
+            config.setdefault('local_costmap', {})
+            .setdefault('local_costmap', {})
+            .setdefault('ros__parameters', {})
+        )
+        local_cm['track_unknown_space'] = True
 
     # Keep controller, velocity_smoother, and chassis bridge speed caps strictly synchronized.
     max_lin = float(max_translation_m_s)
@@ -202,6 +210,8 @@ def _configure_lidar_topics(context, bt_xml_path, collision_monitor_config):
             executable='dynamic_obstacle_node',
             name='dynamic_obstacle_node',
             output='screen',
+            respawn=True,
+            respawn_delay=1.0,
             parameters=[{
                 'use_sim_time': use_sim_time,
                 'map_path': LaunchConfiguration('pcd_map'),
@@ -242,6 +252,7 @@ def _configure_lidar_topics(context, bt_xml_path, collision_monitor_config):
                     'observation_sources': [cm_source],
                 },
             ],
+            on_exit=Shutdown(reason='collision_monitor exited'),
         ))
         actions.append(Node(
             package='nav2_lifecycle_manager',
@@ -308,9 +319,9 @@ def generate_launch_description():
             'enable_dynamic_tracker', default_value='true', choices=['true', 'false'],
             description='Run static-map subtraction + Kalman MOT (/perception/dynamic_obstacles) in prior-map mode.'),
         DeclareLaunchArgument(
-            'map', default_value=str(share / 'maps' / 'fastlio_map.yaml')),
+            'map', default_value=str(share / 'maps' / 'arena.yaml')),
         DeclareLaunchArgument(
-            'pcd_map', default_value=str(share / 'maps' / 'fastlio_map.pcd')),
+            'pcd_map', default_value=str(share / 'maps' / 'arena.pcd')),
         DeclareLaunchArgument(
             'icp_cloud_mode', default_value='auto', choices=['auto', 'primary', 'dual'],
             description='Auto uses /lidar/points_fused when dual LiDAR is enabled.'),
@@ -391,6 +402,8 @@ def generate_launch_description():
             executable='pointcloud_to_laserscan_node',
             name='pointcloud_to_laserscan',
             output='screen',
+            respawn=True,
+            respawn_delay=1.0,
             parameters=[
                 str(share / 'config' / 'pointcloud_to_laserscan.yaml'),
                 {
@@ -515,6 +528,7 @@ def generate_launch_description():
                     {'autostart': ParameterValue(LaunchConfiguration('autostart'), value_type=bool)},
                 ],
                 output='screen',
+                on_exit=Shutdown(reason='Nav2 component container exited'),
             ),
             IncludeLaunchDescription(
                 PythonLaunchDescriptionSource(

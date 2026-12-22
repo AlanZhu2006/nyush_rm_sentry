@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -162,7 +163,12 @@ public:
       "/perception/dynamic_cloud", rclcpp::SensorDataQoS());
     cloud_sub_ = create_subscription<PointCloud>(
       input_topic_, rclcpp::SensorDataQoS(),
-      [this](PointCloud::ConstSharedPtr message) { latest_ = std::move(message); });
+      [this](PointCloud::ConstSharedPtr message) {
+        queue_.push_back(std::move(message));
+        while (queue_.size() > 4u) {
+          queue_.pop_front();
+        }
+      });
     timer_ = create_wall_timer(
       std::chrono::duration<double>(1.0 / rate_hz), [this]() { Tick(); });
 
@@ -216,28 +222,35 @@ private:
     }
   }
 
-  // Runs one tracking cycle on the newest unprocessed cloud and publishes it.
+  // Runs one tracking cycle on the newest queued cloud whose TF is ready,
+  // avoiding starvation when 10 Hz clouds arrive faster than 70 ms TF latency (Codex P2!).
   bool ProcessLatest()
   {
-    if (!latest_ || latest_ == processed_) {
-      return false;
-    }
-    const auto message = latest_;
-    std::vector<Eigen::Vector3f> points;
-    if (!TransformToMap(*message, points)) {
-      // Retry on the next tick while the cloud is fresh (TF may lag slightly behind the cloud),
-      // and only retire it once older than 0.30 s (fixes Codex P2!).
-      const double age_s = (get_clock()->now() - rclcpp::Time(message->header.stamp)).seconds();
+    const auto now = get_clock()->now();
+    while (!queue_.empty()) {
+      const double age_s = (now - rclcpp::Time(queue_.front()->header.stamp)).seconds();
       if (age_s > 0.30) {
-        processed_ = message;
+        queue_.pop_front();
+      } else {
+        break;
       }
+    }
+    if (queue_.empty()) {
       return false;
     }
-    processed_ = message;
-    const rclcpp::Time stamp(message->header.stamp);
-    tracker_->Process(points, stamp.seconds());
-    Publish(stamp);
-    return true;
+    for (std::size_t idx = queue_.size(); idx-- > 0;) {
+      const auto message = queue_[idx];
+      std::vector<Eigen::Vector3f> points;
+      if (!TransformToMap(*message, points)) {
+        continue;
+      }
+      queue_.erase(queue_.begin(), queue_.begin() + static_cast<std::ptrdiff_t>(idx + 1));
+      const rclcpp::Time stamp(message->header.stamp);
+      tracker_->Process(points, stamp.seconds());
+      Publish(stamp);
+      return true;
+    }
+    return false;
   }
 
   // Finite map-frame points of `cloud`; an empty cloud is a valid empty scan.
@@ -416,8 +429,7 @@ private:
   double min_publish_speed_ = 0.0;
   std::size_t static_points_ = 0;
   std::unique_ptr<DynamicObstacleTracker> tracker_;
-  PointCloud::ConstSharedPtr latest_;
-  PointCloud::ConstSharedPtr processed_;
+  std::deque<PointCloud::ConstSharedPtr> queue_;
   tf2_ros::Buffer tf_buffer_;
   tf2_ros::TransformListener tf_listener_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr obstacles_pub_;

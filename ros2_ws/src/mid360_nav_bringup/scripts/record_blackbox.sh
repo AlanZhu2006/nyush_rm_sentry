@@ -51,13 +51,13 @@ else
     echo "rosbag2 requires an installed MCAP or sqlite3 storage plugin" >&2
     exit 1
 fi
-options=(--storage "$storage" --output "$output" --max-bag-size 256000000)
+options=(--storage "$storage" --output "$output" --max-bag-size 256000000 --include-hidden-topics)
 compressors=$(ros2 bag list compressor)
 if grep -Fxq zstd <<<"$compressors"; then
     options+=(--compression-mode file --compression-format zstd --compression-threads 1)
 fi
 topics=(
-    /Odometry /odom /wheel/odom /tf /tf_static
+    /Odometry /odom /wheel/odom /tf /tf_static /livox/imu_192_168_1_182
     /cmd_vel /cmd_vel_nav /cmd_vel_nav_smoothed /cmd_vel_nav_monitored /cmd_vel_nav_ready
     /scan /icp_probe/pose /icp_probe/ready /sota_slam/localization_status /initialpose
     /referee/state /sentry/health /sentry/control_flags

@@ -122,6 +122,7 @@ public:
     last_cmd_world_ = {};
     last_cbf_delta_ = {};
     have_align_yaw_ = false;
+    align_until_s_ = -1e9;
   }
   double profileSpeed(double distance_m) const;
   /// At 50 Hz, supply pose, costmap snapshot and obstacles in the plan frame.
@@ -153,6 +154,7 @@ private:
   bool have_cmd_{false};
   double align_target_yaw_{0.0};
   bool have_align_yaw_{false};
+  double align_until_s_{-1e9};
 };
 
 }  // namespace sentry_control

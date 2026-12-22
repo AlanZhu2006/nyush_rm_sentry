@@ -126,7 +126,8 @@ inline LocalizabilityReport ApplySuperLocProjection(
 
   H = P * H * P;
   H = 0.5 * (H + H.transpose());
-  b = P * b;
+  // Scale b by P^2 = V * diag(s) * V^T to match H = P * H * P (fixes Claude P2-2 & Codex P2!).
+  b = P * (P * b);
   return rep;
 }
 

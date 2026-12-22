@@ -43,6 +43,7 @@ def generate_launch_description():
 
     return LaunchDescription([
         DeclareLaunchArgument("use_sim_time", default_value="false"),
+        DeclareLaunchArgument("mid360_primary_imu_topic", default_value="/livox/imu_192_168_1_182"),
         *[DeclareLaunchArgument(k, default_value=v) for k, v in mounts.items()],
         *body_to_lidar_arguments(),
         DeclareLaunchArgument(
@@ -252,7 +253,10 @@ def generate_launch_description():
             name="dynamic_obstacle_node",
             output="screen",
             condition=IfCondition(LaunchConfiguration("enable_dynamic_tracker")),
-            parameters=[{"map_path": LaunchConfiguration("pcd_map")}],
+            parameters=[{
+                "map_path": LaunchConfiguration("pcd_map"),
+                "min_publish_speed": 0.25,
+            }],
         ),
         Node(
             package="sentry_decision",

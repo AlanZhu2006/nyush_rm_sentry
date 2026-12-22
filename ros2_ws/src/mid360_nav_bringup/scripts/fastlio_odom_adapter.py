@@ -272,7 +272,7 @@ class FastlioOdomAdapter(Node):
             f"{translation[2]:.5f})"
         )
 
-    def _reset_estimator_state(self) -> None:
+    def _reset_estimator_state(self, *, preserve_watermark: bool = False) -> None:
         self._previous_stamp_ns: int | None = None
         self._previous_translation: tuple[float, float, float] | None = None
         self._previous_rotation: tuple[float, float, float, float] | None = None
@@ -293,10 +293,12 @@ class FastlioOdomAdapter(Node):
         # Continuously blended published state (eliminates step velocity spikes on anchor updates)
         self._pub_translation: tuple[float, float, float] | None = None
         self._pub_rotation: tuple[float, float, float, float] | None = None
-        self._last_pub_stamp_ns: int = 0
+        if not preserve_watermark:
+            self._last_pub_stamp_ns: int = 0
         self._next_pub_target_ns: int = 0
         self._gyro_bias_lidar = [0.0, 0.0, 0.0]
         self._prev_anchor_omega_lidar: tuple[float, float, float] | None = None
+        self._backward_odom_streak: int = 0
 
     def _translation_parameter(self, prefix: str) -> tuple[float, float, float]:
         return tuple(
@@ -435,18 +437,18 @@ class FastlioOdomAdapter(Node):
                 + (target_pos[1] - pred_pos[1]) ** 2
                 + (target_pos[2] - pred_pos[2]) ** 2
             )
-            if err > 0.25 or dt_pub_s > 0.20:
+            if err > 1.0 or dt_pub_s > 0.25:
                 pub_pos = target_pos
                 pub_rot = target_rot
             else:
                 alpha = 1.0 - math.exp(-dt_pub_s / self._correction_blend_tau_s)
-                # Slew-limit residual correction speed (<= 0.50 m/s) so a 0.20 m anchor residual
-                # never causes a multi-m/s apparent TF velocity spike (Codex P1!).
+                # Slew-limit residual correction speed across all normal residuals (<= 1.0 m) so
+                # even a 0.26-0.50 m anchor residual never creates a 26 m/s TF velocity spike (Codex P1!).
                 corr_x = alpha * (target_pos[0] - pred_pos[0])
                 corr_y = alpha * (target_pos[1] - pred_pos[1])
                 corr_z = alpha * (target_pos[2] - pred_pos[2])
                 corr_norm = math.sqrt(corr_x * corr_x + corr_y * corr_y + corr_z * corr_z)
-                max_corr = 0.50 * dt_pub_s
+                max_corr = (0.80 if err > 0.25 else 0.50) * dt_pub_s
                 if corr_norm > max_corr and corr_norm > 1.0e-9:
                     scale = max_corr / corr_norm
                     corr_x *= scale
@@ -523,17 +525,28 @@ class FastlioOdomAdapter(Node):
             return
         if self._previous_stamp_ns is not None and stamp_ns <= self._previous_stamp_ns:
             if self._previous_stamp_ns - stamp_ns > NS_PER_SEC:
+                # Require 2 consecutive backward /Odometry packets before confirming a real clock/bag
+                # reset so one delayed stale packet can never wipe the monotonic TF watermark (Codex P1!).
+                self._backward_odom_streak += 1
+                if self._backward_odom_streak < 2:
+                    self.get_logger().warning(
+                        "Ignoring isolated late FAST-LIO odometry packet (>1s behind)",
+                        throttle_duration_sec=2.0,
+                    )
+                    return
                 self.get_logger().warning(
-                    "FAST-LIO timestamp stepped backward; resetting full estimator state",
+                    "Confirmed FAST-LIO clock reset; resetting estimator state",
                     throttle_duration_sec=2.0,
                 )
-                self._reset_estimator_state()
+                self._reset_estimator_state(preserve_watermark=False)
             else:
                 self.get_logger().warning(
                     "Ignoring FAST-LIO odometry with a non-increasing timestamp",
                     throttle_duration_sec=2.0,
                 )
                 return
+        else:
+            self._backward_odom_streak = 0
 
         source_translation = (
             source.pose.pose.position.x,
@@ -758,8 +771,11 @@ class FastlioOdomAdapter(Node):
         if self._last_source_at is None:
             timeout = float(self.get_parameter("startup_timeout_s").value)
             if now - self._started_at > timeout:
-                raise RuntimeError(
-                    f"No FAST-LIO odometry received within {timeout:.1f} seconds"
+                # Warn and keep waiting on slow LiDAR boot instead of killing the entire launch
+                # stack via on_exit=Shutdown; navigation_guard blocks motion until /odom is fresh (Claude P2-7!).
+                self.get_logger().warning(
+                    f"Waiting for initial FAST-LIO odometry ({now - self._started_at:.1f} s > {timeout:.1f} s)",
+                    throttle_duration_sec=5.0,
                 )
             return
         timeout = float(self.get_parameter("stale_timeout_s").value)

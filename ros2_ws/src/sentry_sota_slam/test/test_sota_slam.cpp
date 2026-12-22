@@ -727,4 +727,39 @@ TEST(AuditRegressionTests, VgicpRobotCenteredJacobianIsTranslationInvariantAtRmu
   std::vector<Eigen::Matrix3d> far_covs(20, Eigen::Matrix3d::Identity() * 0.25);
   const auto res_fail = vgicp_far.AlignPrepared(far_pts, far_covs, Eigen::Isometry3d::Identity());
   EXPECT_FALSE(res_fail.gn_valid);
+
+  // Claude P2-2 + Codex P2 regression: ApplySuperLocProjection must scale H and b consistently
+  // (b_eff = P^2 b matching H_eff = P H P) so weak directions NEVER amplify step by 1/sqrt(s)!
+  Eigen::Matrix<double, 6, 6> H = Eigen::Matrix<double, 6, 6>::Zero();
+  H.diagonal() << 1000.0, 1000.0, 1000.0, 1000.0, 1000.0, 10.0;  // Z is weak (1% of XY)
+  Eigen::Matrix<double, 6, 1> b;
+  b << 0.0, 0.0, 0.0, 100.0, 100.0, 1.0;  // Unprojected step dx = 0.1, dy = 0.1, dz = 0.1
+  sentry_sota_slam::ApplySuperLocProjection(H, b, 0.04, 40.0, 40.0);
+  const double dz_step = b(5) / std::max(1e-12, H(5, 5));
+  EXPECT_NEAR(dz_step, 0.1, 1e-4)
+      << "SuperLoc projection must NEVER amplify weak-axis step by 1/sqrt(s)!";
+
+  // Claude P2-6 + Codex P0-4 regression: isolated 0.80 m box seen before floor must NOT be marked FREE!
+  sentry_sota_slam::OnlineMapperConfig mcfg;
+  mcfg.mode = sentry_sota_slam::MappingMode::MAP_FREE;
+  mcfg.resolution = 0.10;
+  mcfg.width_m = 10.0;
+  mcfg.height_m = 6.0;
+  mcfg.origin_x = -1.0;
+  mcfg.origin_y = -3.0;
+  sentry_sota_slam::OnlineTraversabilityMapper box_mapper(mcfg);
+  const Eigen::Vector3d sensor_orig(0.0, 0.0, 0.40);
+  std::vector<Eigen::Vector3d> box_only;
+  for (double x = 1.4; x <= 1.8; x += 0.05) {
+    for (double y = -0.2; y <= 0.2; y += 0.05) {
+      box_only.emplace_back(x, y, 0.80);
+    }
+  }
+  for (int i = 0; i < 4; ++i) box_mapper.IntegrateScan(sensor_orig, box_only);
+  std::vector<std::int8_t> bocc;
+  box_mapper.BuildOccupancyGrid(bocc);
+  int bgx = 0, bgy = 0;
+  ASSERT_TRUE(box_mapper.WorldToGrid(1.6, 0.0, bgx, bgy));
+  EXPECT_NE(bocc[static_cast<std::size_t>(bgy) * box_mapper.width() + bgx], 0)
+      << "Isolated 0.80 m box top seen before floor must NEVER be marked FREE ground!";
 }

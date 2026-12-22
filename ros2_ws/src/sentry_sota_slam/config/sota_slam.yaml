@@ -66,10 +66,10 @@ online_traversability_node:
     publish_rate_hz: 2.0
     compute_esdf: false
     resolution: 0.10
-    width_m: 36.0
-    height_m: 24.0
-    origin_x: -18.0
-    origin_y: -12.0
+    width_m: 64.0
+    height_m: 40.0
+    origin_x: -32.0
+    origin_y: -20.0
     max_slope_deg: 24.0
     max_step_m: 0.10
     obstacle_min_h: 0.08

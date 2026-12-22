@@ -324,10 +324,25 @@ class OnlineTraversabilityMapper {
         }
       }
 
-      // Guard against obstacle-only high returns initializing fake ground (fixes C2!).
+      // Guard against obstacle-only high returns initializing fake ground (fixes Claude P2-6 & Codex P0-4!):
+      // without a neighbor ground reference, an isolated box top above sensor height (minus margin)
+      // cannot seed ground unless consistent with a traversable ramp rising from distance > 1.5 m.
+      const double r_horiz = std::sqrt(r2);
+      const double max_unanchored_ground_z =
+          origin_adj.z() + std::min(
+                               0.35,
+                               std::tan(config_.max_slope_deg * M_PI / 180.0) *
+                                       std::max(0.0, r_horiz - 1.5) -
+                                   0.05);
+      // Pass 1 already computed frame_min_z across the whole scan: if this cell contains a valid
+      // floor point in the current scan, anchor ground_ref immediately regardless of cloud point order!
+      if (!has_ground_ref && adj_frame_min_z <= max_unanchored_ground_z) {
+        has_ground_ref = true;
+        local_ground = adj_frame_min_z;
+      }
       const bool plausible_ground_z =
           has_ground_ref ? (p.z() <= local_ground + config_.obstacle_min_h)
-                         : (p.z() <= origin_adj.z() + 0.65);
+                         : (p.z() <= max_unanchored_ground_z);
 
       const double h_above_ground = has_ground_ref ? (p.z() - local_ground) : 0.0;
 

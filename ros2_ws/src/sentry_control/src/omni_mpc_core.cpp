@@ -605,10 +605,135 @@ ContactInfo dynamicContact(
   return out;
 }
 
+// Exact closed-form continuous ray-vs-rounded-rectangle intersection in robot body frame:
+// finds earliest u in [0, dur] where q(u) = q0 + v_rel * u hits Minkowski([-hx,hx]x[-hy,hy], B(0,r)).
+// Eliminates all 20 ms sampling tunneling against fast dynamic obstacles (Codex P1!).
+bool rayHitsRoundedBox(
+  Point q0, Point v_rel, double dur, double hx, double hy, double r, double & u_enter_out)
+{
+  double best_u = std::numeric_limits<double>::infinity();
+  auto checkBox = [&](double bx, double by) {
+      double tmin = 0.0, tmax = dur;
+      auto slab = [&](double p0, double dp, double lim) -> bool {
+          if (std::abs(dp) < 1e-12) {
+            return std::abs(p0) <= lim;
+          }
+          double t1 = (-lim - p0) / dp;
+          double t2 = (lim - p0) / dp;
+          if (t1 > t2) {std::swap(t1, t2);}
+          tmin = std::max(tmin, t1);
+          tmax = std::min(tmax, t2);
+          return tmin <= tmax + 1e-12;
+        };
+      if (slab(q0.x, v_rel.x, bx) && slab(q0.y, v_rel.y, by)) {
+        best_u = std::min(best_u, std::max(0.0, tmin));
+      }
+    };
+  checkBox(hx + r, hy);
+  checkBox(hx, hy + r);
+
+  const double a = dot(v_rel, v_rel);
+  const double r2 = r * r;
+  const Point corners[4] = {{hx, hy}, {hx, -hy}, {-hx, hy}, {-hx, -hy}};
+  for (const auto & c : corners) {
+    const Point d0 = q0 - c;
+    const double c_term = dot(d0, d0) - r2;
+    if (c_term <= 0.0) {
+      best_u = 0.0;
+      break;
+    }
+    if (a < 1e-12) {continue;}
+    const double b_half = dot(d0, v_rel);
+    const double disc = b_half * b_half - a * c_term;
+    if (disc < 0.0) {continue;}
+    const double sq = std::sqrt(disc);
+    const double u1 = (-b_half - sq) / a;
+    const double u2 = (-b_half + sq) / a;
+    if (u2 >= 0.0 && u1 <= dur) {
+      best_u = std::min(best_u, std::max(0.0, u1));
+    }
+  }
+  if (best_u <= dur + 1e-12) {
+    u_enter_out = std::clamp(best_u, 0.0, dur);
+    return true;
+  }
+  return false;
+}
+
+// Exact continuous earliest collision time t in [0, max_t] between a fixed-yaw robot translating
+// at `v_world` and piecewise-linear dynamic obstacle `obs`, returning +inf if collision-free.
+// Respects separation from initial overlap and rear-chasing exemption (Claude P1 #2 + Codex P1).
+double exactDynamicHitTime(
+  Pose pose, Point v_world, double max_t, const TrackerConfig & cfg,
+  const DynamicObstacle & obs, double age)
+{
+  const auto dc0 = dynamicContact(pose, cfg, obs, age);
+  const bool already_in = dc0.h <= 0.0;
+  const bool sep_init = already_in && dot(v_world - dc0.obs_vel, dc0.normal) > 1e-3;
+  if (already_in && !sep_init) {
+    return 0.0;
+  }
+
+  // Collect piecewise-linear knot times in [0, max_t] from obs.predictions.
+  std::vector<double> knots;
+  knots.reserve(obs.predictions.size() + 2);
+  knots.push_back(0.0);
+  double last_dt = 0.0;
+  for (const auto & pred : obs.predictions) {
+    if (pred.dt <= last_dt) {continue;}
+    last_dt = pred.dt;
+    const double t_rel = pred.dt - age;
+    if (t_rel > 1e-12 && t_rel < max_t - 1e-12) {
+      knots.push_back(t_rel);
+    }
+  }
+  knots.push_back(max_t);
+
+  bool still_exiting = already_in;
+  double prev_gap = dc0.h;
+  for (size_t k = 0; k + 1 < knots.size(); ++k) {
+    const double t_a = knots[k];
+    const double t_b = knots[k + 1];
+    const double dur = t_b - t_a;
+    if (dur <= 1e-12) {continue;}
+    const Point p_a = obs.at(age + t_a);
+    const Point p_b = obs.at(age + t_b);
+    const Point v_obs = (p_b - p_a) * (1.0 / dur);
+    const Point q0 = rotate(p_a - (pose.position + v_world * t_a), -pose.yaw);
+    const Point v_rel = rotate(v_obs - v_world, -pose.yaw);
+    if (still_exiting) {
+      // Rounded box is convex: a ray starting inside that is initially separating exits monotonically
+      // on a linear segment iff end gap > start gap. If it stops improving, treat as collision.
+      const Point q1 = q0 + v_rel * dur;
+      const double g1 = boxGap(q1, cfg.half_length_m, cfg.half_width_m) - obs.radius;
+      if (g1 > 0.0) {
+        still_exiting = false;
+        prev_gap = g1;
+        continue;
+      }
+      if (g1 > prev_gap + 1e-6) {
+        prev_gap = g1;
+        continue;
+      }
+      return t_a;
+    }
+    double u_hit = 0.0;
+    if (rayHitsRoundedBox(q0, v_rel, dur, cfg.half_length_m, cfg.half_width_m, obs.radius, u_hit)) {
+      const double t_hit = t_a + u_hit;
+      if (!already_in) {
+        const Pose future{pose.position + v_world * t_hit, pose.yaw};
+        const auto dc_hit = dynamicContact(future, cfg, obs, age + t_hit);
+        if (dot(v_world, dc_hit.normal) > 1e-3) {
+          return std::numeric_limits<double>::infinity();  // Moving away from rear-chasing obstacle.
+        }
+      }
+      return t_hit;
+    }
+  }
+  return std::numeric_limits<double>::infinity();
+}
+
 // Continuous dynamic obstacle collision check along constant linear velocity `v_world`.
-// Ignores already-overlapping obstacles from which `v_world` is strictly separating, AND
-// ignores rear-chase hits where `v_world` is already moving away from the obstacle
-// (fixes Claude P1 #2: braking to zero when chased from behind makes the rear-ender hit sooner!).
 double sweptDynamicDistance(
   Pose pose, Point v_world, double max_t, const TrackerConfig & cfg,
   const std::vector<DynamicObstacle> & obstacles, double age)
@@ -616,30 +741,9 @@ double sweptDynamicDistance(
   const double speed = length(v_world);
   double min_dist = 1e9;
   for (const auto & obs : obstacles) {
-    const auto dc0 = dynamicContact(pose, cfg, obs, age);
-    const bool already_in = dc0.h <= 0.0;
-    const bool sep_init = already_in && dot(v_world - dc0.obs_vel, dc0.normal) > 1e-3;
-    const double step = 0.02;
-    double prev_gap = dc0.h;
-    for (double t = (already_in ? step : 0.0); t <= max_t + 1e-9; t += step) {
-      const Pose future{pose.position + v_world * t, pose.yaw};
-      const Point rel = rotate(obs.at(age + t) - future.position, -future.yaw);
-      const double g = boxGap(rel, cfg.half_length_m, cfg.half_width_m) - obs.radius;
-      if (g <= 0.0) {
-        if (sep_init && g > prev_gap + 1e-6) {
-          prev_gap = g;
-          continue;
-        }
-        if (!already_in) {
-          const auto dc_hit = dynamicContact(future, cfg, obs, age + t);
-          if (dot(v_world, dc_hit.normal) > 1e-3) {
-            break;  // Robot's own velocity is opening the gap (chased from behind).
-          }
-        }
-        min_dist = std::min(min_dist, std::max(0.0, speed * (t - step)));
-        break;
-      }
-      prev_gap = g;
+    const double t_hit = exactDynamicHitTime(pose, v_world, max_t, cfg, obs, age);
+    if (std::isfinite(t_hit)) {
+      min_dist = std::min(min_dist, speed * t_hit);
     }
   }
   return min_dist;
@@ -693,6 +797,7 @@ struct HalfSpace
 {
   Point n;   // Unit normal (obstacle -> robot)
   double b;  // Constraint: n . v >= b
+  bool is_dynamic{false};
 };
 
 // Exact closed-form 2D Euclidean projection of `v_unc` onto:
@@ -1156,7 +1261,7 @@ Twist OmniMpcTracker::track(
     Point prev_p = obs.position;
     double prev_t = 0.0;
     for (const auto & pred : obs.predictions) {
-      if (pred.dt > prev_t + 1e-6) {
+      if (pred.dt > prev_t + 1e-12) {
         max_dyn_obs_speed = std::max(max_dyn_obs_speed, length(pred.position - prev_p) / (pred.dt - prev_t));
         prev_p = pred.position;
         prev_t = pred.dt;
@@ -1164,11 +1269,10 @@ Twist OmniMpcTracker::track(
     }
   }
 
-  // Lipschitz-certified continuous swept rotational + translational collision verifier
-  // (fixes Codex P0-2 tunneling AND Claude P2 #9 32N worst-case CPU cost simultaneously!).
+  // Lipschitz-certified continuous swept rotational + translational collision verifier.
   // Over any sub-interval [t0, t1], clearance changes by at most L * (t1 - t0) / 2 from the
   // midpoint, where L = |v| + v_obs_max + circumradius * |wz|. If h(tm) > min_cl + 0.5*L*dt,
-  // the entire interval is mathematically certified collision-free in O(1) without subdivision!
+  // the entire interval is mathematically certified collision-free; uncertified leaves FAIL CLOSED!
   auto sweepPathClearContinuous = [&](
       Pose p0, Point v_path, double wz_path, double t_horizon, double min_clearance) -> bool {
       if (t_horizon <= 0.0) {return true;}
@@ -1196,11 +1300,9 @@ Twist OmniMpcTracker::track(
         if (hm > min_clearance + cert_margin) {
           continue;  // Mathematically certified collision-free over entire [t0, t1]!
         }
-        if (dt_seg <= 0.004 || seg.depth >= 9 || sp + 2 > static_cast<int>(stack.size())) {
-          // Sub-millimeter / 4 ms floor reached with clearance still above min_clearance at midpoint:
-          // verify both quarter-points conservatively; fail closed if budget exhausted with tight gap.
-          if (dt_seg > 0.01) {return false;}
-          continue;
+        if (seg.depth >= 12 || sp + 2 > static_cast<int>(stack.size())) {
+          // Uncertified leaf fails closed: zero corner tunneling possible (Codex P1!).
+          return false;
         }
         stack[sp++] = {tm, seg.t1, seg.depth + 1};
         stack[sp++] = {seg.t0, tm, seg.depth + 1};
@@ -1210,9 +1312,8 @@ Twist OmniMpcTracker::track(
 
   // Step 2: Measured-momentum emergency brake check (ONLY when actual physical velocity
   // is rushing into an obstacle already inside its hard stopping distance — zero sticky latch!).
-  // Fixes Codex P0-1: only retain spin during emergency braking if the FULL physical trajectory
-  // INCLUDING reaction_delay_s coasting + braking deceleration + rotation sweeps collision-free
-  // (using Lipschitz-certified clearance checks) against BOTH static and dynamic obstacles!
+  // Fixes Codex P0-1 & Claude P2-1: reject opposite-sign spin reversal during emergency braking,
+  // and integrate the FULL physical slewed angular velocity (18 rad/s^2) + delay + braking stop!
   const double meas_speed = length(velocity);
   if (meas_speed > 0.05) {
     const double req_meas = stoppingDistance(meas_speed, config_.braking);
@@ -1228,19 +1329,23 @@ Twist OmniMpcTracker::track(
     d_meas_hit = std::min(d_meas_hit, sweptDynamicDistance(pose, velocity, max_dyn_t, config_, obstacles, age));
     if (d_meas_hit <= req_meas) {
       double safe_wz = 0.0;
-      if (!shallow_overlap && std::abs(wz_req) > 1e-6) {
+      constexpr double kMaxYawAccel = 18.0;
+      const bool yaw_reversing = (measured.wz * wz_req) < -0.1;
+      if (!shallow_overlap && !yaw_reversing && std::abs(wz_req) > 1e-6) {
         const double t_delay = config_.braking.delay_s;
         const double t_stop = meas_speed / config_.braking.deceleration_m_s2;
-        const double t_span = std::max(0.50, t_delay + t_stop + 0.15);
+        const double t_yaw_slew = std::abs(wz_req - measured.wz) / kMaxYawAccel;
+        const double t_span = std::max(0.50, t_delay + std::max(t_stop, t_yaw_slew) + 0.15);
         const Point v_dir = velocity * (1.0 / meas_speed);
         const double w_max = std::max(std::abs(measured.wz), std::abs(wz_req));
         const double lip = meas_speed + max_dyn_obs_speed + circumradius * w_max + 0.05;
-        const double step_dt_check = std::clamp(0.02 / std::max(lip, 0.5), 0.004, 0.02);
-        const int steps = std::min(200, std::max(20, static_cast<int>(std::ceil(t_span / step_dt_check))));
+        const double step_dt_check = std::clamp(0.015 / std::max(lip, 0.5), 0.002, 0.015);
+        const int steps = std::min(500, std::max(30, static_cast<int>(std::ceil(t_span / step_dt_check))));
         const double h_step = t_span / static_cast<double>(steps);
         const double step_margin = 0.5 * lip * h_step;
         bool rot_clear = true;
-        // Check BOTH stationary spin at pose AND full delay+brake+spin trajectory (Codex P0-1)!
+        double yaw_slew = pose.yaw;
+        double wz_slew = measured.wz;
         for (int k = 1; k <= steps; ++k) {
           const double t = h_step * static_cast<double>(k);
           const double d_travel = (t <= t_delay) ?
@@ -1249,14 +1354,16 @@ Twist OmniMpcTracker::track(
              meas_speed * std::min(t - t_delay, t_stop) -
              0.5 * config_.braking.deceleration_m_s2 *
              std::min(t - t_delay, t_stop) * std::min(t - t_delay, t_stop));
-          // Check both commanded wz_req and worst-case measured.wz during reaction_delay_s.
+          // Exact slewed angular velocity integration (constant measured.wz through reaction delay,
+          // then rate-limited at kMaxYawAccel = 18 rad/s^2 toward wz_req).
+          const double wz_next = (t <= t_delay) ? measured.wz :
+            (wz_slew + std::clamp(wz_req - wz_slew, -kMaxYawAccel * h_step, kMaxYawAccel * h_step));
+          yaw_slew += 0.5 * (wz_slew + wz_next) * h_step;
+          wz_slew = wz_next;
           const double yaw_cmd = pose.yaw + wz_req * t;
-          const double yaw_phys = (t <= t_delay) ?
-            (pose.yaw + measured.wz * t) :
-            (pose.yaw + measured.wz * t_delay + wz_req * (t - t_delay));
           const Point p_t = pose.position + v_dir * d_travel;
           if (poseClearanceStaticAndDynamic({p_t, yaw_cmd}, t, step_margin + 0.05, step_margin) <= step_margin ||
-            poseClearanceStaticAndDynamic({p_t, yaw_phys}, t, step_margin + 0.05, step_margin) <= step_margin ||
+            poseClearanceStaticAndDynamic({p_t, yaw_slew}, t, step_margin + 0.05, step_margin) <= step_margin ||
             poseClearanceStaticAndDynamic({pose.position, yaw_cmd}, t, step_margin + 0.05, step_margin) <= step_margin)
           {
             rot_clear = false;
@@ -1362,7 +1469,7 @@ Twist OmniMpcTracker::track(
       // At or inside margin: never approach closer; for moving obstacle retreating faster, match obs_vn.
       b_hard = std::max(0.0, obs_vn);
     }
-    hard_rows.push_back({c.normal, b_hard});
+    hard_rows.push_back({c.normal, b_hard, length(c.obs_vel) >= 1e-4});
 
     // Tier 2 soft target bias (ONLY when static, robot wants to move, and path is NOT head-on into wall!)
     if (length(c.obs_vel) < 1e-4 && v_nom_mag > 1e-4 &&
@@ -1395,10 +1502,42 @@ Twist OmniMpcTracker::track(
     v_target;
 
   // Solve Exact 2D CBF-QP + iterative analytical Swept-SAT verification (adds missed rows, max 3x).
+  // Fixes Claude P1-2 & Codex P1: if a fast rear chaser demands b_dyn > local_limit (e.g. under
+  // single-LiDAR 1.0 m/s cap or EVADE spin cap), keep ALL static wall rows 100% HARD and relax
+  // ONLY dynamic rows by the minimum common slack so the robot flees safely at max legal speed!
+  auto solveCbfWithDynamicSlack = [&](std::vector<HalfSpace> & rows, Point & out) -> bool {
+      if (solveExact2dCbfQp(v_unc, local_limit, rows, out)) {return true;}
+      double max_dyn_b = 0.0;
+      for (const auto & r : rows) {
+        if (r.is_dynamic && r.b > 0.0) {max_dyn_b = std::max(max_dyn_b, r.b);}
+      }
+      if (max_dyn_b <= 0.0) {return false;}
+      auto relax = [&](double delta) {
+          std::vector<HalfSpace> r_mod = rows;
+          for (auto & r : r_mod) {
+            if (r.is_dynamic && r.b > 0.0) {r.b -= delta;}
+          }
+          return r_mod;
+        };
+      Point tmp{};
+      if (!solveExact2dCbfQp(v_unc, local_limit, relax(max_dyn_b), tmp)) {return false;}
+      double lo = 0.0, hi = max_dyn_b;
+      for (int k = 0; k < 14; ++k) {
+        const double mid = 0.5 * (lo + hi);
+        if (solveExact2dCbfQp(v_unc, local_limit, relax(mid), tmp)) {
+          hi = mid;
+        } else {
+          lo = mid;
+        }
+      }
+      rows = relax(hi);
+      return solveExact2dCbfQp(v_unc, local_limit, rows, out);
+    };
+
   Point v_sol{};
   bool solved = false;
-  for (int iter = 0; iter < 4; ++iter) {
-    solved = solveExact2dCbfQp(v_unc, local_limit, hard_rows, v_sol);
+  for (int iter = 0; iter < 6; ++iter) {
+    solved = solveCbfWithDynamicSlack(hard_rows, v_sol);
     if (!solved) {
       // Fail closed completely (zero translation AND zero spin, clean reset; Codex P1).
       resetMotion();
@@ -1418,20 +1557,20 @@ Twist OmniMpcTracker::track(
       if (ch.hit && ch.dist_m < worst.dist_m) {worst = ch;}
     }
     if (!worst.hit) {
-      // Check dynamic obstacle sweep as well.
+      // Check exact continuous dynamic obstacle sweep as well.
       const double dyn_t = braking_delay + v_mag / config_.braking.deceleration_m_s2;
       const double dyn_d = sweptDynamicDistance(pose, v_sol, dyn_t, config_, obstacles, age);
       if (dyn_d >= check_dist) {break;}
-      if (iter == 3) {
-        // Fail closed completely on exhaustion (zero translation AND zero spin; Codex P1).
-        resetMotion();
-        return {};
+      if (iter == 5) {
+        // Zero translation safely and let Step 4 verify whether in-place rotation is clear.
+        v_sol = {};
+        break;
       }
       // Add dynamic ray-limiting row and re-solve.
       const Point n_dyn = v_sol * (-1.0 / v_mag);
       const double b_dyn = -speedForDistance(
         std::max(0.0, dyn_d - d_hard), braking_delay, config_.braking.deceleration_m_s2);
-      hard_rows.push_back({n_dyn, b_dyn});
+      hard_rows.push_back({n_dyn, b_dyn, false});
       continue;
     }
     // Check BOTH exact perpendicular stopping clearance (d_perp = dist_m * cos_a) AND
@@ -1450,35 +1589,39 @@ Twist OmniMpcTracker::track(
     if (perp_ok && ray_ok) {
       break;
     }
-    if (iter == 3) {
-      // Fail closed completely on final iteration (zero translation AND zero spin; Codex P1).
-      resetMotion();
-      return {};
+    if (iter == 5) {
+      // Translation blocked after 6 refinements (e.g. oblique 20/70 deg doorway approach):
+      // zero translation safely so Step 4 can still square up in place if certified clear!
+      v_sol = {};
+      break;
     }
     if (!perp_ok) {
-      hard_rows.push_back({worst.normal, -allowed_perp});
+      hard_rows.push_back({worst.normal, -allowed_perp, false});
     } else {
-      hard_rows.push_back({v_sol * (-1.0 / v_mag), -allowed_ray});
+      hard_rows.push_back({v_sol * (-1.0 / v_mag), -allowed_ray, false});
     }
   }
 
-  // Multi-wall shallow penetration escape fallback (Codex P1): when MULTIPLE overlapping
-  // cells produce opposing SAT normals that lock the QP to zero while an unobstructed retreat
-  // direction strictly reduces penetration on EVERY overlapping cell without opposing the plan,
-  // take that safe retreat!
+  // Multi-wall shallow penetration escape fallback (Codex P1): probe past the SAT separating-axis
+  // switch point (`probe_dist = max(25 mm, max_pen + 15 mm)`) and verify the full retreat sweep!
   if (shallow_overlap && length(v_sol) < 0.015 && local_limit > 0.03) {
     std::vector<std::pair<const CellObstacle *, double>> overlap_cells;
     int penetrating_count = 0;
+    double max_pen = 0.0;
     for (const auto & cell : cells) {
       const auto c = exactObbCellContact(pose, config_, cell, cell_half, grid.origin.yaw);
       if (c.h <= 0.01) {
         overlap_cells.push_back({&cell, c.h});
-        if (c.h <= 0.0) {++penetrating_count;}
+        if (c.h <= 0.0) {
+          ++penetrating_count;
+          max_pen = std::max(max_pen, -c.h);
+        }
       }
     }
     if (penetrating_count >= 2) {
       const double esc_speed = std::min(local_limit, 0.15);
-      const double probe_dt = 0.04;
+      const double probe_dist = std::min(0.05, std::max(0.025, max_pen + 0.015));
+      const double probe_dt = probe_dist / esc_speed;
       double best_score = -1e18;
       Point best_esc{};
       bool found_esc = false;
@@ -1501,13 +1644,15 @@ Twist OmniMpcTracker::track(
           }
         }
         if (!ok || worst_next <= worst_now + 1e-4) {continue;}
+        const double sweep_len = std::max(probe_dist, esc_speed * 0.25);
         for (const auto & cell : cells) {
-          const auto ch = sweptSatCell(pose, v_cand, esc_speed * 0.25, config_, cell, cell_half, grid.origin.yaw);
+          const auto ch = sweptSatCell(pose, v_cand, sweep_len, config_, cell, cell_half, grid.origin.yaw);
           if (ch.hit) {ok = false; break;}
         }
         if (!ok) {continue;}
         for (const auto & obs : obstacles) {
-          if (dynamicContact(fp, config_, obs, age + probe_dt).h <= 0.0) {ok = false; break;}
+          const double t_hit = exactDynamicHitTime(pose, v_cand, probe_dt, config_, obs, age);
+          if (std::isfinite(t_hit)) {ok = false; break;}
         }
         if (!ok) {continue;}
         const double score = (worst_next - worst_now) * 10.0 + 0.05 * dot(v_cand, v_nom);
@@ -1523,45 +1668,14 @@ Twist OmniMpcTracker::track(
     }
   }
 
-  // Check dynamic obstacle sweep along v_sol for moving collisions (including escaping moving contact).
+  // Exact continuous dynamic obstacle sweep along v_sol (zero 20 ms sampling tunneling; Codex P1!).
   if (length(v_sol) > 1e-4 && !obstacles.empty()) {
     const double v_mag = length(v_sol);
     const double req_dyn = stoppingDistance(std::max(v_mag, meas_speed), config_.braking);
     const double dyn_t = std::max(1.0, config_.braking.delay_s + v_mag / config_.braking.deceleration_m_s2);
     for (const auto & obs : obstacles) {
-      const auto dc0 = dynamicContact(pose, config_, obs, age);
-      const bool already_in = dc0.h <= 0.0;
-      if (already_in && dot(v_sol - dc0.obs_vel, dc0.normal) <= 1e-3) {
-        // When already overlapping a dynamic obstacle, require strict separation (not tangent scraping).
-        v_sol = {};
-        break;
-      }
-      const double step = 0.02;
-      double prev_gap = dc0.h;
-      bool hit_dyn = false;
-      for (double t = step; t <= dyn_t + 1e-9; t += step) {
-        const Pose fp{pose.position + v_sol * t, pose.yaw};
-        const Point rel = rotate(obs.at(age + t) - fp.position, -fp.yaw);
-        const double g = boxGap(rel, config_.half_length_m, config_.half_width_m) - obs.radius;
-        if (g <= 0.0) {
-          if (already_in && dot(v_sol - dc0.obs_vel, dc0.normal) > 1e-3 && g > prev_gap + 1e-6) {
-            prev_gap = g;
-            continue;
-          }
-          if (!already_in) {
-            const auto dc_hit = dynamicContact(fp, config_, obs, age + t);
-            if (dot(v_sol, dc_hit.normal) > 1e-3) {
-              break;  // Moving away from rear-chasing obstacle; braking to zero worsens collision!
-            }
-          }
-          if (v_mag * (t - step) <= req_dyn) {
-            hit_dyn = true;
-          }
-          break;
-        }
-        prev_gap = g;
-      }
-      if (hit_dyn) {
+      const double t_hit = exactDynamicHitTime(pose, v_sol, dyn_t, config_, obs, age);
+      if (std::isfinite(t_hit) && v_mag * t_hit <= req_dyn) {
         v_sol = {};
         break;
       }
@@ -1575,14 +1689,45 @@ Twist OmniMpcTracker::track(
   }
 
   // Step 4: Yaw Control — Tactical Spin OR Safe Corridor-Aware Square Alignment!
+  // Fixes Claude P1-1 & Codex P1: check CRUISE spin sweep first; if blocked near a doorway/wall,
+  // fall through cleanly into corridor square-up alignment with hysteresis (`align_until_s_`),
+  // align all the way down to goal tolerance (0.12 m), and try opposite-quadrant turn if blocked!
   double wz_out = wz_req;
-  if (!shallow_overlap && spin.mode == SpinMode::OFF) {
+  bool cruise_spin_checked = false;
+  bool cruise_spin_clear = false;
+  if (!shallow_overlap && spin.mode == SpinMode::CRUISE && !spin.spin_priority &&
+    std::abs(wz_out) > 1e-6)
+  {
+    if (length(v_sol) > 1e-4) {
+      const double spin_limit = config_.accel_m_s2 / length(v_sol);
+      wz_out = std::clamp(wz_out, -spin_limit, spin_limit);
+    }
+    const double t_check = std::max(1.0, config_.braking.delay_s + 0.25);
+    const bool rot_clear = sweepPathClearContinuous(pose, {0.0, 0.0}, wz_out, t_check, 0.0);
+    const bool move_clear = (length(v_sol) < 1e-4) ?
+      true : sweepPathClearContinuous(pose, v_sol, wz_out, t_check, 0.0);
+    cruise_spin_checked = true;
+    cruise_spin_clear = rot_clear && move_clear;
+    if (!cruise_spin_clear) {
+      if (remaining > 0.12 && (length(v_sol) > 0.08 || v_nom_mag > 0.02)) {
+        align_until_s_ = now_s + 0.5;
+      }
+      wz_out = 0.0;
+    }
+  }
+
+  const bool use_alignment = !shallow_overlap &&
+    (spin.mode == SpinMode::OFF ||
+     (spin.mode == SpinMode::CRUISE && !spin.spin_priority &&
+      (!cruise_spin_clear || now_s < align_until_s_) && remaining > 0.12));
+
+  if (use_alignment) {
+    wz_out = 0.0;
     // Align square chassis to the nearest 90-deg-symmetric corridor/path orientation (saving up to
-    // 23.6 cm of width vs 45 deg!). Gate on v_nom_mag > 0.02 (since first tick from rest is
-    // accel * dt = 0.06 m/s) so a robot starting at rest at 45 deg before a 0.90 m doorway
-    // rotates square instead of deadlocking (Claude #4 + Codex P1)!
+    // 23.6 cm of width vs 45 deg!). Gate on v_nom_mag > 0.02 and remaining > 0.12 m so both rest
+    // approaches and near-goal doorways square up cleanly without deadlocking!
     const double v_mag = length(v_sol);
-    if ((v_mag > 0.08 || v_nom_mag > 0.02) && remaining > 0.30) {
+    if ((v_mag > 0.08 || v_nom_mag > 0.02) && remaining > 0.12) {
       double ref_yaw = 0.0;
       bool have_ref = false;
       if (have_nearest_wall && min_wall_h < 0.35 && v_mag > 0.08) {
@@ -1590,8 +1735,11 @@ Twist OmniMpcTracker::track(
         have_ref = true;
       } else {
         const Point ahead = sample(std::min(path_.back().s, s + 0.60)).position;
-        const Point chord = ahead - pose.position;
-        if (length(chord) > 0.25) {
+        Point chord = ahead - pose.position;
+        if (length(chord) <= 0.25) {
+          chord = path_.back().position - pose.position;
+        }
+        if (length(chord) > 0.08) {
           ref_yaw = std::atan2(chord.y, chord.x);
           have_ref = true;
         }
@@ -1647,23 +1795,33 @@ Twist OmniMpcTracker::track(
             }
           }
           if (w_lo <= w_hi) {
-            w_des = std::clamp(w_des, w_lo, w_hi);
-            // Continuous Lipschitz-certified arc safety verification (zero tunneling!).
-            // When translating, preserve >= 75% of current clearance; when squaring up from rest
-            // at an oblique doorway approach, allow safe clearance down to 2 cm while turning square.
+            const double w_primary = std::clamp(w_des, w_lo, w_hi);
             const double min_req = (v_mag > 0.08) ?
               std::max(0.01, std::min(d_hard, 0.75 * min_static_h)) :
               std::min(0.02, 0.5 * min_static_h);
-            if (sweepPathClearContinuous(pose, v_sol, w_des, 0.25, min_req)) {
-              wz_out = w_des;
+            if (std::abs(w_primary) > 1e-4 &&
+              sweepPathClearContinuous(pose, v_sol, w_primary, 0.25, min_req))
+            {
+              wz_out = w_primary;
+            } else if (std::abs(yaw_err) > 10.0 * pi / 180.0) {
+              // Opposite-quadrant fallback when an asymmetric obstacle blocks the shorter turn
+              // (a square chassis has 90-deg rotational symmetry; Codex P1!).
+              const double alt_err = (yaw_err > 0.0) ? (yaw_err - 0.5 * pi) : (yaw_err + 0.5 * pi);
+              const double w_alt = std::clamp(1.5 * alt_err, w_lo, w_hi);
+              if (std::abs(w_alt) > 1e-4 &&
+                sweepPathClearContinuous(pose, v_sol, w_alt, 0.25, min_req))
+              {
+                wz_out = w_alt;
+                align_target_yaw_ = wrapAngle(best_yaw + (yaw_err > 0.0 ? -0.5 * pi : 0.5 * pi));
+              }
             }
           }
         }
       }
     }
-  } else if (std::abs(wz_out) > 1e-6) {
+  } else if (!cruise_spin_checked && std::abs(wz_out) > 1e-6) {
     // Tactical spin safety: Lipschitz-certified continuous sweep over [0, t_check] guarantees
-    // ZERO corner tunneling against BOTH static and dynamic obstacles while running ~20x faster!
+    // ZERO corner tunneling against BOTH static and dynamic obstacles!
     if (!spin.spin_priority && length(v_sol) > 1e-4) {
       const double spin_limit = config_.accel_m_s2 / length(v_sol);
       wz_out = std::clamp(wz_out, -spin_limit, spin_limit);

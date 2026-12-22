@@ -836,3 +836,148 @@ TEST_F(TrackerTest, ThreeWayAuditRegressionsSpinBrakeRearChaseDoorway45AndMultiW
     EXPECT_LT(cmd.linear.y, -0.05) << "Codex P1: symmetric front corner overlap must retreat along -Y";
   }
 }
+
+TEST_F(TrackerTest, FinalThreeWayCounterexamplesAllClosed)
+{
+  TrackerConfig comp_cfg;
+  comp_cfg.cruise_m_s = 2.5;
+  comp_cfg.half_length_m = 0.285;
+  comp_cfg.half_width_m = 0.285;
+  comp_cfg.braking = {0.20, 3.5, 0.25, 0.15};
+
+  // 1. Codex P0-1 exact counterexample: indoor emergency brake with opposite-sign yaw reversal
+  //    (vx=0.70, yaw=-0.16, measured.wz=+2.40, wz_req=-0.25, wall x=0.588, delay=0.212).
+  {
+    TrackerConfig ind;
+    ind.cruise_m_s = 0.80;
+    ind.max_wz_rad_s = 2.40;
+    ind.half_length_m = 0.275;
+    ind.half_width_m = 0.275;
+    ind.braking = {0.064, 3.5, 0.212, 0.054};
+    std::vector<uint8_t> c(160 * 160, 0);
+    CostGrid g{c.data(), 160, 160, 0.05, {{-4.0, -4.0}, 0.0}, true};
+    // Wall starting near x = 0.588 m -> cell column x in [0.588, 0.638] via shifted origin
+    g.origin.position.x = -4.0 + 0.038;
+    for (int gy = 40; gy <= 120; ++gy) {
+      c[gy * 160 + 91] = 254;  // left face at -3.962 + 91*0.05 = 0.588 m
+    }
+    OmniMpcTracker t(ind);
+    t.setPlan({{0.0, 0.0}, {2.0, 0.0}});
+    const SpinProfile rev_spin{SpinMode::CRUISE, 0.25, 0.0, 0.6, -1, 0.80, false, false};
+    const double yaw = -0.16;
+    const Point v_body{0.70 * std::cos(-yaw), 0.70 * std::sin(-yaw)};
+    const auto cmd = t.track({{0.0, 0.0}, yaw}, {v_body, 2.40}, g, {}, rev_spin, 0.0, 0.0, 0.80);
+    EXPECT_DOUBLE_EQ(cmd.linear.x, 0.0);
+    EXPECT_DOUBLE_EQ(cmd.linear.y, 0.0);
+    EXPECT_DOUBLE_EQ(cmd.wz, 0.0) << "Codex P0-1: slewed yaw reversal during brake must zero spin";
+  }
+
+  // 2. Codex P1 exact leaf-tunneling counterexample: wz=2*pi, yaw=pi/512, circle at (0.553030865, 0), r=0.15.
+  {
+    std::vector<uint8_t> c(160 * 160, 0);
+    CostGrid g{c.data(), 160, 160, 0.05, {{-4, -4}, 0}, true};
+    DynamicObstacle micro_graze{{0.553030865, 0.0}, {0.0, 0.0}, 0.15, 1.0, {}};
+    const SpinProfile spin{SpinMode::CRUISE, 2.0 * M_PI};
+    OmniMpcTracker t(comp_cfg);
+    t.setPlan({{0.0, 0.0}});
+    const auto cmd = t.track({{0.0, 0.0}, M_PI / 512.0}, {}, g, {micro_graze}, spin, 0.0);
+    EXPECT_DOUBLE_EQ(cmd.wz, 0.0) << "Codex P1: uncertified leaf must fail closed (20 um hit)";
+  }
+
+  // 3. Codex P1 exact 20 ms dynamic sweep counterexample: vx=2.5, circle r=0.15 at (5.504851, -2.573953),
+  //    vel=(-3.562178, 3.5) grazes bare box at t=0.85 s while 0.84/0.86 s look clear!
+  {
+    TrackerConfig bare = comp_cfg;
+    bare.half_length_m = 0.275;
+    bare.half_width_m = 0.275;
+    std::vector<uint8_t> c(240 * 160, 0);
+    CostGrid g{c.data(), 240, 160, 0.05, {{-2, -4}, 0}, true};
+    DynamicObstacle fast_cross{{5.504851, -2.573953}, {-3.562178, 3.5}, 0.15, 1.0, {}};
+    OmniMpcTracker t(bare);
+    t.setPlan({{0.0, 0.0}, {6.0, 0.0}});
+    const auto cmd = t.track({{0.0, 0.0}, 0.0}, {{2.5, 0.0}, 0.0}, g, {fast_cross}, {}, 0.0, 0.0, 2.5);
+    // Continuous sweep catches t=0.85 s graze (old 20 ms sampled sweep stayed at 2.5 m/s and hit!)
+    // and trims speed just enough (~2.31 m/s) so the robot passes > 5 cm clear behind the obstacle!
+    EXPECT_LT(cmd.linear.x, 2.40)
+      << "Codex P1: exact continuous circle-box sweep must catch t=0.85 s fast cross";
+    double min_gap = 1e9;
+    for (int k = 0; k <= 1500; ++k) {
+      const double tt = k * 0.001;
+      const double rx = cmd.linear.x * tt;
+      const double ry = cmd.linear.y * tt;
+      const double ox = fast_cross.position.x + fast_cross.velocity.x * tt;
+      const double oy = fast_cross.position.y + fast_cross.velocity.y * tt;
+      const double dx = std::max(0.0, std::abs(ox - rx) - bare.half_length_m);
+      const double dy = std::max(0.0, std::abs(oy - ry) - bare.half_width_m);
+      min_gap = std::min(min_gap, std::hypot(dx, dy) - fast_cross.radius);
+    }
+    EXPECT_GT(min_gap, 0.03) << "Commanded velocity must remain strictly collision-free at t=0.85 s!";
+  }
+
+  // 4. Claude P1-1 + Codex P1: CRUISE mode doorway square-up at 20, 45, 70 deg AND near-goal doorway!
+  for (const double deg : {20.0, 45.0, 70.0}) {
+    std::vector<uint8_t> c(160 * 160, 0);
+    CostGrid g{c.data(), 160, 160, 0.05, {{-4, -4}, 0}, true};
+    for (int y = 9; y <= 30; ++y) {
+      c[static_cast<int>((y * 0.05 + 0.01 + 4.0) / 0.05) * 160 + static_cast<int>((1.52 + 4.0) / 0.05)] = 254;
+      c[static_cast<int>((-y * 0.05 - 0.01 + 4.0) / 0.05) * 160 + static_cast<int>((1.52 + 4.0) / 0.05)] = 254;
+    }
+    OmniMpcTracker t(comp_cfg);
+    t.setPlan({{1.40, 0.0}, {3.0, 0.0}});
+    const SpinProfile cruise{SpinMode::CRUISE, 0.6, 0.0, 0.6, 1, 2.2, false, false};
+    Pose pose{{1.40, 0.0}, deg * M_PI / 180.0};
+    Twist odom{};
+    for (int i = 0; i < 240; ++i) {
+      const auto cmd = t.track(pose, odom, g, {}, cruise, i * 0.02, 0.0, 2.5);
+      const double cs = std::cos(pose.yaw), sn = std::sin(pose.yaw);
+      pose.position.x += (cs * cmd.linear.x - sn * cmd.linear.y) * 0.02;
+      pose.position.y += (sn * cmd.linear.x + cs * cmd.linear.y) * 0.02;
+      pose.yaw += cmd.wz * 0.02;
+      odom = cmd;
+      if (pose.position.x >= 2.2) {break;}
+    }
+    EXPECT_GT(pose.position.x, 2.0) << "Claude P1-1: CRUISE must square up and pass 0.90 m door from " << deg << " deg";
+  }
+
+  // Near-goal 0.90 m doorway (goal at x=1.65 -> remaining=0.25 m > xy_goal_tolerance)
+  {
+    std::vector<uint8_t> c(160 * 160, 0);
+    CostGrid g{c.data(), 160, 160, 0.05, {{-4, -4}, 0}, true};
+    for (int y = 9; y <= 30; ++y) {
+      c[static_cast<int>((y * 0.05 + 0.01 + 4.0) / 0.05) * 160 + static_cast<int>((1.52 + 4.0) / 0.05)] = 254;
+      c[static_cast<int>((-y * 0.05 - 0.01 + 4.0) / 0.05) * 160 + static_cast<int>((1.52 + 4.0) / 0.05)] = 254;
+    }
+    OmniMpcTracker t(comp_cfg);
+    t.setPlan({{1.40, 0.0}, {1.65, 0.0}});
+    const auto cmd = t.track({{1.40, 0.0}, M_PI / 4.0}, {}, g, {}, {}, 0.0, 0.0, 2.5);
+    EXPECT_GT(std::abs(cmd.wz), 0.1) << "Codex P1: near-goal doorway (remaining=0.25 m) must still align";
+  }
+
+  // 5. Claude P1-2 + Codex P1: rear chaser (2.0 m/s at 0.40 m gap) under 0.8/1.0/1.3 m/s caps & EVADE spin!
+  for (const double speed_cap : {0.8, 1.0, 1.3}) {
+    std::vector<uint8_t> c(160 * 160, 0);
+    CostGrid g{c.data(), 160, 160, 0.05, {{-4, -4}, 0}, true};
+    DynamicObstacle chaser{{-0.835, 0.0}, {2.0, 0.0}, 0.15, 1.0, {}};
+    OmniMpcTracker t(comp_cfg);
+    t.setPlan({{0.0, 0.0}, {5.0, 0.0}});
+    const SpinProfile evade{SpinMode::MODULATED, 1.6, 0.75, 0.6, 1, speed_cap, false, false};
+    const auto cmd = t.track({{0.0, 0.0}, 0.0}, {{speed_cap * 0.8, 0.0}, 0.0}, g, {chaser}, evade, 0.4, 0.0, speed_cap);
+    EXPECT_GT(cmd.linear.x, 0.70 * speed_cap)
+      << "Claude P1-2: must flee rear chaser at max safe speed under cap=" << speed_cap;
+  }
+
+  // 6. Codex P1 exact multi-wall shallow penetration (10 mm X / 20 mm Y -> nearest corners (+/-0.275, 0.265))
+  {
+    std::vector<uint8_t> c(160 * 160, 0);
+    // For padded half_length=half_width=0.285:
+    //   cell (85, 85) = [+0.275, +0.325] x [+0.265, +0.315] -> 10 mm X pen, 20 mm Y pen
+    //   cell (73, 85) = [-0.325, -0.275] x [+0.265, +0.315] -> 10 mm X pen, 20 mm Y pen
+    CostGrid g{c.data(), 160, 160, 0.05, {{-3.975, -3.985}, 0.0}, true};
+    c[85 * 160 + 85] = 254;
+    c[85 * 160 + 73] = 254;
+    OmniMpcTracker t(comp_cfg);
+    t.setPlan({{0.0, 0.0}, {2.0, 0.0}});
+    const auto cmd = t.track({{0.0, 0.0}, 0.0}, {}, g, {}, {}, 0.0);
+    EXPECT_LT(cmd.linear.y, -0.05) << "Codex P1: 10 mm X / 20 mm Y dual-corner penetration must escape -Y";
+  }
+}

@@ -78,7 +78,8 @@ public:
                              declare_parameter("min_dwell_s", 3.0),
                              declare_parameter("cruise_wz_rad_s", 0.6)};
     const auto nav_action = declare_parameter<std::string>("nav_action_name", "/navigate_to_pose");
-    if (declare_parameter("observer_mode", false)) {
+    const bool observer_mode = declare_parameter("observer_mode", false);
+    if (observer_mode) {
       RegisterSafetyNodes(factory, mission_.safety, decision_);
     } else {
       scheduler_.emplace(LoadArenaZones(zones_file), settings);
@@ -90,7 +91,9 @@ public:
     }
     tree_ = factory.createTreeFromFile(share + "/config/rmuc_tactical_bt.xml");
     states_ = create_publisher<String>("/decision/state", 10);
-    profiles_ = create_publisher<String>("/decision/spin_profile", 10);
+    // Isolate observer mode from live tactical spin control (fixes Codex P2!).
+    profiles_ = create_publisher<String>(
+      observer_mode ? "/decision/observer/spin_profile" : "/decision/spin_profile", 10);
 
     const auto latched = rclcpp::QoS(1).reliable().transient_local();
     const auto sensor = rclcpp::SensorDataQoS().keep_last(1);
@@ -131,14 +134,17 @@ public:
       [this](const Cloud &msg) {
         inputs_.primary_stamp_s = SampleTime(msg.header.stamp, config_.data_timeout_s);
       }));
-    subs_.push_back(create_subscription<Cloud>("/lidar/points_secondary", sensor,
-      [this](const Cloud &msg) {
-        // Ignore empty keepalive clouds emitted during primary-only fallback so the 1.0 m/s
-        // single-LiDAR speed cap activates truthfully (fixes Codex P1!).
-        if (static_cast<std::size_t>(msg.width) * msg.height > 0u) {
-          inputs_.secondary_stamp_s = SampleTime(msg.header.stamp, config_.data_timeout_s);
-        }
-      }));
+    auto on_secondary_cloud = [this](const Cloud &msg) {
+      // Require non-empty cloud so primary-only fallback keepalives cannot mask a dead secondary
+      // LiDAR, while subscribing to BOTH /lidar/points_secondary and /lidar/points_secondary_clear
+      // ensures a healthy secondary LiDAR looking at open floor (0 obstacles, >0 clear pts) never
+      // falsely triggers the 1.0 m/s single-LiDAR cap (fixes Claude P2-3 & Codex P2!).
+      if (static_cast<std::size_t>(msg.width) * msg.height > 0u) {
+        inputs_.secondary_stamp_s = SampleTime(msg.header.stamp, config_.data_timeout_s);
+      }
+    };
+    subs_.push_back(create_subscription<Cloud>("/lidar/points_secondary", sensor, on_secondary_cloud));
+    subs_.push_back(create_subscription<Cloud>("/lidar/points_secondary_clear", sensor, on_secondary_cloud));
     subs_.push_back(create_subscription<String>("/referee/state", 10, [this](const String &msg) {
       if (!engine_.ObserveRefereePacket(msg.data, SteadySeconds())) {
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "Invalid /referee/state JSON fields");
