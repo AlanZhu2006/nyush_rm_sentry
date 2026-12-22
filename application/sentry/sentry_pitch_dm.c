@@ -29,6 +29,9 @@
 #ifndef SENTRY_PITCH_DM_POSITION_KP
 #define SENTRY_PITCH_DM_POSITION_KP 8.0f
 #endif
+#ifndef SENTRY_PITCH_DM_VEL_FF
+#define SENTRY_PITCH_DM_VEL_FF 0.85f
+#endif
 #ifndef SENTRY_PITCH_DM_MAX_SPEED_RAD_S
 #define SENTRY_PITCH_DM_MAX_SPEED_RAD_S 1.0f
 #endif
@@ -251,10 +254,14 @@ void SentryPitchUpdate(uint32_t now_ms, float dt_s, uint8_t enabled, int16_t rat
             break;
         }
 
-        const float step = SENTRY_PITCH_DM_UP_SIGN * rate * ClampF(dt_s, 0.0f, 0.05f);
+        const float clamped_dt = ClampF(dt_s, 0.0f, 0.05f);
+        const float prev_target = target_rad;
+        const float step = SENTRY_PITCH_DM_UP_SIGN * rate * clamped_dt;
         target_rad = ClampF(target_rad + step, soft_min_rad, soft_max_rad);
+        const float target_vel = (clamped_dt > 1e-4f) ? ((target_rad - prev_target) / clamped_dt) : 0.0f;
 
-        float speed = ClampF(SENTRY_PITCH_DM_POSITION_KP * (target_rad - position),
+        float speed = ClampF(SENTRY_PITCH_DM_POSITION_KP * (target_rad - position) +
+                                 SENTRY_PITCH_DM_VEL_FF * target_vel,
                              -SENTRY_PITCH_DM_MAX_SPEED_RAD_S, SENTRY_PITCH_DM_MAX_SPEED_RAD_S);
         /* Independent of the target: never push further out past a soft limit. */
         if ((position <= soft_min_rad && speed < 0.0f) || (position >= soft_max_rad && speed > 0.0f))

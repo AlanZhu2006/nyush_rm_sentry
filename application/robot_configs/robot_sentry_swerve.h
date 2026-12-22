@@ -153,9 +153,9 @@
 #define CHASSIS_STEER_NAV2_ANGLE_PID_DEADBAND 0.20f
 #define CHASSIS_STEER_NAV2_MAX_STEER_SPEED_APS 720.0f
 #define CHASSIS_STEER_NAV2_SPEED_PID_KP 45.0f
-#define CHASSIS_STEER_NAV2_SPEED_PID_KI 55.0f
+#define CHASSIS_STEER_NAV2_SPEED_PID_KI 120.0f
 #define CHASSIS_STEER_NAV2_SPEED_PID_KD 0.0f
-#define CHASSIS_STEER_NAV2_SPEED_PID_INT_LIMIT 3000.0f
+#define CHASSIS_STEER_NAV2_SPEED_PID_INT_LIMIT 4500.0f
 #define CHASSIS_STEER_NAV2_SPEED_PID_DEADBAND 0.0f
 #define CHASSIS_STEER_NAV2_SPEED_PID_OUTPUT_LPF_RC 0.008f
 // Preserve a lower current limit near the target, while allowing extra torque
@@ -167,13 +167,15 @@
 
 // Direct speed-PI loop to C620 FOC current command (no redundant software
 // current P-loop, which previously attenuated steady torque by 60.6%).
-// Unfiltered output avoids the 20-30 Hz lifted-wheel limit cycle from 10 ms LPF.
-#define CHASSIS_STEER_NAV2_DRIVE_SPEED_PID_KP 5.5f
-#define CHASSIS_STEER_NAV2_DRIVE_SPEED_PID_KI 20.0f
+// Live 100 Hz RTT sweep identified a ~42 Hz drive resonance at Kp=5.5 on
+// lightly-loaded diagonal wheels; Kp=2.2 + Ki=16 gives >2x gain margin while
+// eliminating wheel-to-wheel rolling-resistance droop.
+#define CHASSIS_STEER_NAV2_DRIVE_SPEED_PID_KP 2.2f
+#define CHASSIS_STEER_NAV2_DRIVE_SPEED_PID_KI 16.0f
 #define CHASSIS_STEER_NAV2_DRIVE_SPEED_PID_KD 0.0f
 #define CHASSIS_STEER_NAV2_DRIVE_SPEED_PID_INT_LIMIT 7000.0f
 #define CHASSIS_STEER_NAV2_DRIVE_SPEED_PID_DEADBAND 18.0f
-#define CHASSIS_STEER_NAV2_DRIVE_SPEED_PID_MAX_OUT 13000.0f
+#define CHASSIS_STEER_NAV2_DRIVE_SPEED_PID_MAX_OUT 12000.0f
 // Actively brake only after motion, then stop the drive motors so zero-speed
 // feedback noise cannot excite a lifted wheel indefinitely.
 #define CHASSIS_STEER_NAV2_DRIVE_BRAKE_MAX_MS 1500u
