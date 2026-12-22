@@ -2,7 +2,7 @@ direct_icp_probe:
   ros__parameters:
     use_sim_time: false
     map_path: ""
-    # Use FAST-LIO's motion-compensated body-frame cloud, matching go2_nav.
+    # Overridden by navigation_icp.launch.py based on map .lidar-mode (dual -> /lidar/points_fused).
     input_topic: /cloud_registered_body
     map_frame: map
     odom_frame: odom
@@ -12,48 +12,99 @@ direct_icp_probe:
     auto_start: true
     tf_publish_rate: 20.0
 
-    # /cloud_registered_body is already deskewed by FAST-LIO.  Match one fresh
-    # body cloud, as go2_nav does, rather than stacking duplicate scans.
     frames_to_accumulate: 1
     min_range: 0.50
-    # Reproduce the proven go2_nav registration input: the complete raw
-    # FAST-LIO PCD, with a 0.4 m rough pass and a 0.1 m refinement pass.  The
-    # previous 0.2--1.5 m / 0.2 m / 8 m crop retained only 2691 map points and
-    # repeatedly accepted the wrong -111 degree solution at fitness ~= 0.20.
+    max_range: 30.0
+    # Anchor 2D seeds (z=0) to the map's estimated floor Z (~ -0.35 m for FAST-LIO
+    # camera_init maps) and filter out floor/ceiling slabs so walls and pillars
+    # drive matching instead of flat horizontal planes.
+    auto_ground_z: true
+    use_wall_z_band: true
+    wall_min_z_above_ground: 0.12
+    wall_max_z_above_ground: 2.00
     map_min_z: -50.0
     map_max_z: 50.0
     voxel_leaf: 0.10
     rough_voxel_leaf: 0.40
     target_crop_radius: 0.0
-    max_range: 100.0
     max_correspondence: 2.00
     rough_max_correspondence: 3.00
-    max_iterations: 20
+    # Strict inlier radius decoupled from GICP max_correspondence so wrong poses
+    # cannot claim high overlap from distant walls.
+    evaluation_inlier_radius: 0.30
+    max_iterations: 25
     rough_iterations: 10
     fitness_threshold: 0.10
-    min_overlap_ratio: 0.80
+    min_overlap_ratio: 0.70
     max_inlier_rmse: 0.15
 
-    # A low fitness score alone is not proof that the pose is correct. Reject
-    # candidates that jump far from the supplied seed. The current validated
-    # startup accepts one result only after all quality gates pass.
-    # The arena3 start scan is located about 5.6 m from the nominal PCD origin.
-    # A strict score/overlap/RMSE gate still prevents weak distant matches.
+    # Reject impossible tilts and project map->odom onto the gravity-aligned
+    # horizontal plane (x, y, z, yaw).
     max_seed_xy_correction: 8.00
     max_seed_z_correction: 0.50
     max_seed_yaw_correction_deg: 180.0
+    max_tilt_deg: 8.0
+    enforce_planar_map_to_odom: true
     required_consistent_results: 1
     consistency_translation: 0.25
     consistency_yaw_deg: 5.0
     retry_on_failure: true
     retry_skip_frames: 15
 
-    # go2_nav-style startup search: +/-2.25 m and all headings (1225 rough
-    # candidates). The verified full-map match takes about 50 seconds here.
+    # Parallel OpenMP rough search: +/-2.25 m and full 360 deg (deduplicated),
+    # forwarding top-4 distinct rough seeds into GICP off the ROS executor thread.
     xy_offset: 0.75
     xy_search_steps: 3
     yaw_offset_deg: 180.0
     yaw_resolution_deg: 15.0
+    top_k_rough_candidates: 4
+    max_threads: 8
+
+    # Continuous scan-to-map drift correction after initial lock. The GICP
+    # target is cached between updates, so periods down to 0.10 s (10 Hz) are
+    # supported; 0.5 s is the balanced default for the NUC.
+    continuous_localization: true
+    continuous_period_s: 0.5
+    continuous_max_correspondence: 0.60
+    continuous_max_iterations: 15
+    continuous_min_overlap: 0.65
+    continuous_max_rmse: 0.14
+    continuous_max_xy_jump: 0.45
+    continuous_max_z_jump: 0.25
+    continuous_max_yaw_jump_deg: 10.0
+    continuous_alpha: 0.35
+
+    # Drop scan points farther than dynamic_reject_radius from the static map
+    # (enemy robots) before continuous GICP and the final global refinement.
+    # Falls back to the full scan if fewer than dynamic_min_points remain, and
+    # skips a continuous update when more than dynamic_max_reject_ratio of the
+    # scan is off-map (drift, not enemies). Metrics: /icp_probe/health (JSON).
+    enable_dynamic_rejection: true
+    dynamic_reject_radius: 0.40
+    dynamic_min_points: 100
+    dynamic_max_reject_ratio: 0.35
+    health_topic: /icp_probe/health
+
+    # Seed ICP at the team's start zone from /referee/state while not yet
+    # localized. Off by default: manual launches never jump unexpectedly and
+    # indoor maps have no such zones. Enable it only with an RMUC arena map.
+    # The team is used only while referee_online is true and stamp_s is at most
+    # referee_state_max_age_s old. The global search then stays within
+    # team_roi_radius of that start zone, so the symmetric arena cannot be matched
+    # at the opponent's end; a manual /initialpose lifts the restriction.
+    use_referee_start_zone: false
+    referee_state_topic: /referee/state
+    referee_state_max_age_s: 5.0
+    team_roi_radius: 5.0
+    # RMUC 2025 start zones in the arena map frame [m, rad].
+    red_start_x: 3.4
+    red_start_y: 9.5
+    red_start_z: 0.0
+    red_start_yaw: 0.0
+    blue_start_x: 25.6
+    blue_start_y: 6.45
+    blue_start_z: 0.0
+    blue_start_yaw: 3.14159265
 
     initial_x: 0.0
     initial_y: 0.0

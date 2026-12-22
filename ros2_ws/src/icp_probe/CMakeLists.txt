@@ -17,6 +17,8 @@ find_package(std_msgs REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(PCL REQUIRED COMPONENTS common filters io kdtree registration)
+find_package(OpenMP QUIET)
+find_package(nlohmann_json REQUIRED)
 
 add_executable(direct_icp_probe src/direct_icp_probe.cpp)
 target_compile_features(direct_icp_probe PUBLIC cxx_std_17)
@@ -30,7 +32,10 @@ ament_target_dependencies(direct_icp_probe
   tf2_ros
 )
 target_include_directories(direct_icp_probe SYSTEM PRIVATE ${PCL_INCLUDE_DIRS})
-target_link_libraries(direct_icp_probe ${PCL_LIBRARIES})
+target_link_libraries(direct_icp_probe ${PCL_LIBRARIES} nlohmann_json::nlohmann_json)
+if(OpenMP_CXX_FOUND)
+  target_link_libraries(direct_icp_probe OpenMP::OpenMP_CXX)
+endif()
 
 add_executable(pcd_to_pgm src/pcd_to_pgm.cpp)
 target_compile_features(pcd_to_pgm PUBLIC cxx_std_17)
