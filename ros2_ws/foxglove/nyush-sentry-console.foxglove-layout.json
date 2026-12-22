@@ -140,6 +140,9 @@
     },
     "sentry-operator.NYUSH Sentry Console!nyushconsole": {
       "foxglovePanelTitle": "NYUSH Sentry Console"
+    },
+    "sentry-operator.NYUSH Hikrobot Camera!nyushcamera": {
+      "foxglovePanelTitle": "海康威视相机 · Hikrobot"
     }
   },
   "globalVariables": {},
@@ -148,9 +151,14 @@
     "speed": 1
   },
   "layout": {
-    "first": "3D!nyushnav3d",
+    "first": {
+      "first": "3D!nyushnav3d",
+      "second": "sentry-operator.NYUSH Hikrobot Camera!nyushcamera",
+      "direction": "column",
+      "splitPercentage": 60
+    },
     "second": "sentry-operator.NYUSH Sentry Console!nyushconsole",
     "direction": "row",
-    "splitPercentage": 65
+    "splitPercentage": 66
   }
 }

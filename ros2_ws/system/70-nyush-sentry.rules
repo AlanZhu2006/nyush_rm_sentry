@@ -4,3 +4,5 @@ SUBSYSTEM=="tty", ATTRS{idVendor}=="0483", ATTRS{idProduct}=="00ca", GROUP="dial
 # STM32 ROM DFU and SEGGER debug interfaces.
 SUBSYSTEM=="usb", ATTR{idVendor}=="0483", ATTR{idProduct}=="df11", GROUP="plugdev", MODE="0660", TAG+="uaccess"
 SUBSYSTEM=="usb", ATTR{idVendor}=="1366", GROUP="plugdev", MODE="0660", TAG+="uaccess"
+# Hikrobot USB3 Vision industrial cameras (e.g. MV-CA013-A0UC).
+SUBSYSTEM=="usb", ATTR{idVendor}=="2bdf", GROUP="plugdev", MODE="0660", TAG+="uaccess"

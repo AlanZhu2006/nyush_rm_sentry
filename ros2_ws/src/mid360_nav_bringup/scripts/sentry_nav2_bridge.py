@@ -12,6 +12,10 @@ import rclpy
 from geometry_msgs.msg import Twist, Vector3
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
+try:
+    from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+except ImportError:
+    DurabilityPolicy = QoSProfile = ReliabilityPolicy = None
 import serial
 from serial.tools import list_ports
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -23,11 +27,17 @@ MAGIC = b"\xa5\x5a"
 PROTOCOL_VERSION = 1
 COMMAND_TYPE = 0x01
 GIMBAL_COMMAND_TYPE = 0x02
+FEED_COMMAND_TYPE = 0x03
+FEED_FLAG_ENABLE = 0x01
+FEED_FLAG_ROLLERS_ON = 0x08
+FEED_FLAG_CLEAR_FAULT = 0x10
+FEED_MODES = ("stop", "speed", "step")
+FEED_MODE_CODES = {"stop": 0, "speed": 1, "step": 2}
 TELEMETRY_TYPE = 0x81
 HEAD_TELEMETRY_TYPE = 0x82
 HEALTH_TELEMETRY_TYPE = 0x83
 # See HEALTH_TELEMETRY_TYPE in application/sentry/sentry_steer_nav2.c.
-HEALTH_BODY = struct.Struct("<2sBBHBBBBBhhhhBBBB4x")
+HEALTH_BODY = struct.Struct("<2sBBHBBBBBhhhhBBBBBHB")
 CHASSIS_STATES = ("motor_offline", "no_command", "stabilizing", "holding", "moving")
 PITCH_STATES = ("off", "idle", "arming", "active", "fault")
 PITCH_FAULTS = ("none", "no_feedback", "out_of_range", "feedback_lost", "can_id_conflict", "register")
@@ -111,7 +121,7 @@ class SentryNav2Bridge(Node):
         self.declare_parameter("vision_pty", "/tmp/nyush-rm-sentry-vision")
         self.declare_parameter("command_topic", "/cmd_vel")
         self.declare_parameter("odom_topic", "/wheel/odom")
-        self.declare_parameter("command_rate_hz", 20.0)
+        self.declare_parameter("command_rate_hz", 50.0)
         self.declare_parameter("command_timeout_s", 0.25)
         self.declare_parameter("serial_reconnect_delay_s", 0.5)
         self.declare_parameter("telemetry_reconnect_timeout_s", 1.5)
@@ -152,6 +162,10 @@ class SentryNav2Bridge(Node):
         self._emergency_stop = False
         self._latest_gimbal = Vector3()
         self._last_gimbal_monotonic: float | None = None
+        self._latest_feed: dict | None = None
+        self._last_feed_monotonic: float | None = None
+        self._feed_active_on_wire = False
+        self._feed_stop_burst = 0
         self._last_telemetry_monotonic: float | None = None
         self._last_mcu_time_ms: int | None = None
         self._last_stale_warning = 0.0
@@ -172,9 +186,19 @@ class SentryNav2Bridge(Node):
         self._head_yaw_feedback_publisher = self.create_publisher(
             Float64MultiArray, "/sentry/head_yaw_feedback", 10
         )
-        self.create_subscription(Twist, command_topic, self._twist_callback, 20)
+        self.create_subscription(Twist, command_topic, self._twist_callback, 1)
+        # Subscribe with BOTH VOLATILE (matches CLI/tests/wasd_web_teleop) and TRANSIENT_LOCAL
+        # (catches latched operator Motion Stop on late bridge startup); callback is idempotent.
         self.create_subscription(Bool, "/emergency_stop", self._emergency_stop_callback, 10)
+        if QoSProfile is not None:
+            estop_qos = QoSProfile(
+                depth=1,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                reliability=ReliabilityPolicy.RELIABLE,
+            )
+            self.create_subscription(Bool, "/emergency_stop", self._emergency_stop_callback, estop_qos)
         self.create_subscription(Vector3, "/sentry/gimbal_manual", self._gimbal_callback, 20)
+        self.create_subscription(String, "/sentry/feed_command", self._feed_callback, 10)
         self.create_timer(1.0 / command_rate_hz, self._send_command)
         self.create_timer(0.01, self._read_telemetry)
         self.create_timer(0.5, self._check_telemetry)
@@ -221,6 +245,10 @@ class SentryNav2Bridge(Node):
             raise RuntimeError(f"Cannot create vision PTY: {error}") from error
         self._last_twist_monotonic = None
         self._last_gimbal_monotonic = None
+        self._latest_feed = None
+        self._last_feed_monotonic = None
+        self._feed_active_on_wire = False
+        self._feed_stop_burst = 0
         self._serial = connection
         self._serial_port = port
         self._connected_monotonic = now
@@ -241,6 +269,10 @@ class SentryNav2Bridge(Node):
         self._vision.active = False
         self._last_twist_monotonic = None
         self._last_gimbal_monotonic = None
+        self._latest_feed = None
+        self._last_feed_monotonic = None
+        self._feed_active_on_wire = False
+        self._feed_stop_burst = 0
         connection = self._serial
         port = self._serial_port
         self._serial = None
@@ -268,16 +300,114 @@ class SentryNav2Bridge(Node):
             self._last_twist_monotonic = time.monotonic()
 
     def _emergency_stop_callback(self, message: Bool) -> None:
-        if message.data == self._emergency_stop:
+        stopped = bool(message.data)
+        if stopped == self._emergency_stop:
             return
-        self._emergency_stop = message.data
+        self._emergency_stop = stopped
         self._last_twist_monotonic = None
+        self._last_gimbal_monotonic = None
+        self._latest_feed = None
+        self._last_feed_monotonic = None
         if self._emergency_stop and self._serial is not None:
-            self._send_command(chassis_only=True)
+            now = time.monotonic()
+            if not hasattr(self, "_vision"):
+                self._vision = SharedVisionTransport(None)
+            # Drop all unsent frames before enqueueing stop frames so stale feed/vision enables never flush first.
+            self._vision.tx.cancel_unsent()
+            self._vision.release(now)
+            self._feed_stop_burst = 4
+            self._send_command(chassis_only=False)
 
     def _gimbal_callback(self, message: Vector3) -> None:
+        if self._emergency_stop:
+            return
         self._latest_gimbal = message
         self._last_gimbal_monotonic = time.monotonic()
+
+    @staticmethod
+    def _validate_feed_payload(payload: object) -> dict | None:
+        if not isinstance(payload, dict):
+            return None
+        enabled = payload.get("enabled", False)
+        rollers_on = payload.get("rollers_on", False)
+        clear_fault = payload.get("clear_fault", False)
+        if not (isinstance(enabled, bool) and isinstance(rollers_on, bool) and isinstance(clear_fault, bool)):
+            return None
+        indexer_mode = payload.get("indexer_mode", "stop")
+        if not isinstance(indexer_mode, str) or indexer_mode not in FEED_MODE_CODES:
+            return None
+        roller_rpm = payload.get("roller_rpm", 0.0)
+        indexer_rpm = payload.get("indexer_rpm", 0.0)
+        if (isinstance(roller_rpm, bool) or not isinstance(roller_rpm, (int, float))
+                or not math.isfinite(float(roller_rpm))):
+            return None
+        if (isinstance(indexer_rpm, bool) or not isinstance(indexer_rpm, (int, float))
+                or not math.isfinite(float(indexer_rpm))):
+            return None
+        step_request = payload.get("step_request", 0)
+        if isinstance(step_request, bool) or not isinstance(step_request, int):
+            return None
+        return {
+            "enabled": enabled,
+            "rollers_on": rollers_on,
+            "clear_fault": clear_fault,
+            "roller_rpm": float(roller_rpm),
+            "indexer_mode": indexer_mode,
+            "indexer_rpm": float(indexer_rpm),
+            "step_request": step_request & 0xFF,
+        }
+
+    def _feed_callback(self, message: String) -> None:
+        if self._emergency_stop:
+            return
+        try:
+            payload = json.loads(message.data)
+        except (ValueError, TypeError):
+            return
+        validated = self._validate_feed_payload(payload)
+        if validated is None:
+            return
+        self._latest_feed = validated
+        self._last_feed_monotonic = time.monotonic()
+
+    def _pack_feed_frame(self, enabled: bool, rollers_on: bool, roller_rpm: float,
+                         indexer_mode: str, indexer_rpm: float, step_request: int,
+                         clear_fault: bool = False) -> bytes:
+        if not enabled:
+            body = COMMAND_BODY.pack(
+                MAGIC, PROTOCOL_VERSION, FEED_COMMAND_TYPE,
+                self._command_sequence, 0, 0, 0, 0,
+            )
+            return body + CRC.pack(crc16_ccitt(body))
+        mode_code = FEED_MODE_CODES.get(str(indexer_mode), 0)
+        irpm = float(indexer_rpm) if math.isfinite(float(indexer_rpm)) else 0.0
+        rrpm = float(roller_rpm) if math.isfinite(float(roller_rpm)) else 0.0
+        irpm = max(-60.0, min(60.0, irpm))
+        rrpm = max(-4000.0, min(4000.0, rrpm))
+        step = int(step_request) & 0xFF
+        flags = (
+            FEED_FLAG_ENABLE
+            | ((mode_code & 0x03) << 1)
+            | (FEED_FLAG_ROLLERS_ON if rollers_on else 0)
+            | (FEED_FLAG_CLEAR_FAULT if clear_fault else 0)
+        )
+        body = COMMAND_BODY.pack(
+            MAGIC, PROTOCOL_VERSION, FEED_COMMAND_TYPE,
+            self._command_sequence, round(irpm * 10.0), round(rrpm), step, flags,
+        )
+        return body + CRC.pack(crc16_ccitt(body))
+
+    def _send_feed_stop_now(self) -> None:
+        connection = self._serial
+        if connection is None:
+            return
+        now = time.monotonic()
+        try:
+            frame = self._pack_feed_frame(False, False, 0.0, "stop", 0.0, 0)
+            self._vision.tx.put(frame, now, "feed")
+            self._vision.tx.flush(connection.write, now)
+        except (OSError, serial.SerialException, BufferError, TimeoutError):
+            pass
 
     def _send_command(self, *, chassis_only: bool = False) -> None:
         if not hasattr(self, "_vision"):
@@ -289,7 +419,8 @@ class SentryNav2Bridge(Node):
         now = time.monotonic()
         timeout = float(self.get_parameter("command_timeout_s").value)
         enabled = (
-            self._last_twist_monotonic is not None
+            not self._emergency_stop
+            and self._last_twist_monotonic is not None
             and now - self._last_twist_monotonic <= timeout
         )
 
@@ -324,10 +455,13 @@ class SentryNav2Bridge(Node):
         if connection is None:
             return
         try:
+            if self._emergency_stop and self._vision.active:
+                self._vision.release(now)
             self._vision.tx.put(frame, now, "nav")
             if not chassis_only:
                 gimbal_fresh = (
-                    self._last_gimbal_monotonic is not None
+                    not self._emergency_stop
+                    and self._last_gimbal_monotonic is not None
                     and now - self._last_gimbal_monotonic <= timeout
                 )
                 gimbal = self._latest_gimbal
@@ -345,7 +479,37 @@ class SentryNav2Bridge(Node):
                 )
                 gimbal_frame = gimbal_body + CRC.pack(crc16_ccitt(gimbal_body))
                 self._vision.tx.put(gimbal_frame, now, "manual")
-            for _ in range(4):
+
+                latest_feed = getattr(self, "_latest_feed", None)
+                last_feed_t = getattr(self, "_last_feed_monotonic", None)
+                feed_fresh = (
+                    not self._emergency_stop
+                    and latest_feed is not None
+                    and last_feed_t is not None
+                    and now - last_feed_t <= timeout
+                    and latest_feed.get("enabled") is True
+                )
+                if feed_fresh:
+                    self._feed_active_on_wire = True
+                    self._feed_stop_burst = 4
+                    feed_frame = self._pack_feed_frame(
+                        True,
+                        latest_feed["rollers_on"],
+                        latest_feed["roller_rpm"],
+                        latest_feed["indexer_mode"],
+                        latest_feed["indexer_rpm"],
+                        latest_feed["step_request"],
+                        clear_fault=latest_feed.get("clear_fault", False),
+                    )
+                    self._vision.tx.put(feed_frame, now, "feed")
+                elif (self._emergency_stop or getattr(self, "_feed_active_on_wire", False)
+                      or getattr(self, "_feed_stop_burst", 0) > 0):
+                    feed_frame = self._pack_feed_frame(False, False, 0.0, "stop", 0.0, 0)
+                    self._vision.tx.put(feed_frame, now, "feed")
+                    self._feed_stop_burst = max(0, getattr(self, "_feed_stop_burst", 1) - 1)
+                    if self._feed_stop_burst == 0:
+                        self._feed_active_on_wire = False
+            for _ in range(8):
                 self._vision.tx.flush(connection.write, now)
         except (OSError, serial.SerialException, BufferError, TimeoutError) as error:
             self._disconnect_serial(f"command write failed: {error}")
@@ -359,7 +523,7 @@ class SentryNav2Bridge(Node):
             return
         now = time.monotonic()
         try:
-            self._vision.poll(now)
+            self._vision.poll(now, inhibit=bool(getattr(self, "_emergency_stop", False)))
             waiting = min(connection.in_waiting, 4096)
             received = connection.read(waiting) if waiting else b""
             self._rx_bytes_total += len(received)
@@ -420,9 +584,11 @@ class SentryNav2Bridge(Node):
 
     def _handle_health(self, body: bytes) -> None:
         # f: magic, version, type, seq, [6] online, [7] chassis, [8] feed, [9] pitch
-        # state/fault, [10] pitch flags, [11..18] four int16 mrad, [19..21] TEC, [22] bus flags.
+        # state/fault, [10] pitch flags, [11..18] four int16 mrad, [19..21] TEC, [22] bus flags,
+        # [23] feed runtime flags, [24..25] feed steps_done, [26] roller avg abs RPM / 25.
         (_, _, _, _, online, chassis, feed, pitch_sf, pitch_flags,
-         position, target, soft_upper, soft_lower, tec1, tec2, tec3, bus_flags) = HEALTH_BODY.unpack(body)
+         position, target, soft_upper, soft_lower, tec1, tec2, tec3, bus_flags,
+         feed_flags, feed_steps, roller_rpm_25) = HEALTH_BODY.unpack(body)
         steer, drive = online & 0x0F, online >> 4
         pick = lambda names, i: names[i] if i < len(names) else f"unknown_{i}"
         mrad = lambda value: round(value * 0.001, 3)
@@ -433,6 +599,17 @@ class SentryNav2Bridge(Node):
             # None = not built into this firmware.
             "feed": {name: (bool(feed >> i & 1) if feed >> (4 + i) & 1 else None)
                      for i, name in enumerate(("indexer", "roller_left", "roller_right"))},
+            "feed_state": {
+                "usb_supported": bool(feed_flags & 0x80),
+                "active": bool(feed_flags & 0x01),
+                "rollers_on": bool(feed_flags & 0x02),
+                "indexer_on": bool(feed_flags & 0x04),
+                "stalled": bool(feed_flags & 0x08),
+                "mode": pick(FEED_MODES, (feed_flags >> 4) & 0x03),
+                "inhibited": bool(feed_flags & 0x40),
+                "steps_done": int(feed_steps),
+                "roller_rpm": int(roller_rpm_25) * 25,
+            },
             "pitch": {
                 "state": pick(PITCH_STATES, pitch_sf & 0x0F),
                 "fault": pick(PITCH_FAULTS, pitch_sf >> 4),
@@ -622,11 +799,13 @@ class SentryNav2Bridge(Node):
                     0,
                 )
                 gimbal_zero_frame = gimbal_zero_body + CRC.pack(crc16_ccitt(gimbal_zero_body))
+                feed_zero_frame = self._pack_feed_frame(False, False, 0.0, "stop", 0.0, 0)
                 now = time.monotonic()
                 self._vision.tx.cancel_unsent()
                 self._vision.tx.put(RELEASE, now, "vision")
                 self._vision.tx.put(zero_frame, now, "nav")
                 self._vision.tx.put(gimbal_zero_frame, now, "manual")
+                self._vision.tx.put(feed_zero_frame, now, "feed")
                 for _ in range(128):
                     if not self._vision.tx.pending or time.monotonic() - now > .05:
                         break

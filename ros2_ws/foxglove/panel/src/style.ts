@@ -711,6 +711,98 @@ export const panelStyle = `
   .nyush-operator .keycap[data-held="true"] small { color: inherit; opacity: .85; }
   .nyush-operator .keycap:disabled { border-style: solid; background: transparent; box-shadow: none; opacity: .45; }
 
+  /* Feed / Fire launcher strip */
+  .nyush-operator .feed-strip {
+    display: grid;
+    gap: 6px;
+    padding: 7px 8px;
+    border: 1px solid var(--stroke);
+    border-radius: 8px;
+    background: var(--sunken);
+  }
+  .nyush-operator .feed-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .nyush-operator .feed-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--ink-2);
+    letter-spacing: .02em;
+    text-transform: uppercase;
+  }
+  .nyush-operator .feed-badge {
+    font: 600 10.5px var(--font-mono);
+    padding: 1px 6px;
+    border-radius: 999px;
+    border: 1px solid var(--stroke);
+    color: var(--muted);
+    background: var(--surface);
+    text-transform: none;
+    letter-spacing: 0;
+  }
+  .nyush-operator .feed-badge[data-level="ready"] { color: var(--ok); border-color: var(--ok-line); background: var(--ok-soft); }
+  .nyush-operator .feed-badge[data-level="active"] { color: var(--danger); border-color: var(--danger-line); background: var(--danger-soft); }
+  .nyush-operator .feed-badge[data-level="warning"] { color: var(--warn); border-color: var(--warn-line); background: var(--warn-soft); }
+  .nyush-operator .feed-badge[data-level="offline"] { color: var(--danger); border-color: var(--danger-line); background: var(--danger-soft); }
+  .nyush-operator .feed-rpm {
+    grid-auto-columns: minmax(38px, 1fr);
+  }
+  .nyush-operator .feed-rpm button { min-height: 22px; padding: 1px 5px; font-size: 10px; }
+  .nyush-operator .feed-actions {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 5px;
+  }
+  .nyush-operator .feed-btn {
+    display: grid;
+    place-items: center;
+    align-content: center;
+    min-height: 36px;
+    padding: 3px 4px;
+    border: 1px solid var(--stroke-strong);
+    border-radius: 7px;
+    background: var(--keycap);
+    color: var(--ink);
+    box-shadow: 0 2px 0 var(--keycap-edge);
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  .nyush-operator .feed-btn strong { font: 700 11px/1.15 var(--font-sans); white-space: nowrap; }
+  .nyush-operator .feed-btn small { font: 600 9.5px/1.15 var(--font-mono); color: var(--muted); white-space: nowrap; }
+  .nyush-operator .feed-btn:not(:disabled):hover { border-color: var(--accent-line); }
+  .nyush-operator .feed-btn[data-active="true"] {
+    color: var(--ok);
+    background: var(--ok-soft);
+    border-color: var(--ok-line);
+    box-shadow: none;
+    transform: translateY(1px);
+  }
+  .nyush-operator .feed-btn[data-fire="true"][data-held="true"],
+  .nyush-operator .feed-btn[data-fire="true"]:not(:disabled):active {
+    color: #fff;
+    background: var(--danger);
+    border-color: var(--danger);
+    box-shadow: 0 0 0 2.5px var(--danger-soft);
+    transform: translateY(2px);
+  }
+  .nyush-operator .feed-btn[data-fire="true"][data-held="true"] small { color: inherit; opacity: .88; }
+  .nyush-operator .feed-btn[data-unjam="true"][data-held="true"] {
+    color: var(--warn);
+    background: var(--warn-soft);
+    border-color: var(--warn-line);
+    box-shadow: none;
+    transform: translateY(2px);
+  }
+  .nyush-operator .feed-btn:disabled { background: transparent; box-shadow: none; opacity: .45; }
+
   /* Pitch travel gauge */
   .nyush-operator .pitch-gauge { display: grid; gap: 4px; }
   .nyush-operator .pitch-head { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; }

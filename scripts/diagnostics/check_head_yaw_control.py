@@ -358,7 +358,7 @@ class PublisherTests(ClockedTest):
                     self.update(armed=True, keys=keys, yaw=True, scale=scale)
                     twist = self.node._publisher.messages[-1]
                     gimbal = self.node._gimbal_publisher.messages[-1]
-                    self.assertEqual((twist.linear.x, twist.linear.y, twist.angular.z), (0.0, 0.0, 0.5))
+                    self.assertEqual((twist.linear.x, twist.linear.y, twist.angular.z), (0.0, 0.0, direction * web.BEYBLADE_SPIN_RATE_RAD_S))
                     self.assertAlmostEqual(gimbal.x, direction * 0.60 * scale)
                     self.assertEqual((gimbal.y, gimbal.z), (0.0, 0.0))
                     self.update(armed=True, keys=[keys[0]], scale=scale)
@@ -374,7 +374,7 @@ class PublisherTests(ClockedTest):
             with self.subTest(scale=scale):
                 self.update(armed=True, keys=["w", "j"], yaw=True, spin=True, scale=scale)
                 self.assertAlmostEqual(self.node._publisher.messages[-1].linear.x, 0.8 * scale)
-                self.assertEqual(self.node._publisher.messages[-1].angular.z, 0.5)
+                self.assertEqual(self.node._publisher.messages[-1].angular.z, web.BEYBLADE_SPIN_RATE_RAD_S)
                 self.assertAlmostEqual(self.node._gimbal_publisher.messages[-1].x, 0.60 * scale)
                 self.assertEqual(self.node._gimbal_publisher.messages[-1].z, 1.0)
 
@@ -392,7 +392,7 @@ class PublisherTests(ClockedTest):
         self.assertEqual((arguments.speed, arguments.turn), (0.8, 2.4))
         limits = web.BrowserTeleop.limits.fget(self.node)
         self.assertEqual((limits["linear_speed"], limits["angular_speed"]), (0.8, 2.4))
-        self.assertEqual((limits["head_yaw_rate"], limits["beyblade_spin_rate"]), (0.60, 0.5))
+        self.assertEqual((limits["head_yaw_rate"], limits["beyblade_spin_rate"]), (0.60, web.BEYBLADE_SPIN_RATE_RAD_S))
 
     def test_opposite_yaw_keys_cancel_and_release_sends_zero(self):
         self.update(keys=["j", "l"], yaw=True)
@@ -518,6 +518,9 @@ class BridgeTests(ClockedTest):
             _disconnect_serial=Mock(side_effect=AssertionError("unexpected serial failure")),
         )
         node._send_command = lambda **kwargs: bridge.SentryNav2Bridge._send_command(node, **kwargs)
+        node._pack_feed_frame = lambda *args, **kwargs: bridge.SentryNav2Bridge._pack_feed_frame(
+            node, *args, **kwargs
+        )
         return node
 
     def unpack_command(self, frame):
@@ -574,11 +577,12 @@ class BridgeTests(ClockedTest):
         self.assertEqual(frame[4:6], (566, 566))
         self.assertLessEqual(math.hypot(*frame[4:6]), 801)
 
-    def test_emergency_stop_immediately_revokes_chassis_only(self):
+    def test_emergency_stop_immediately_revokes_chassis_gimbal_and_feed(self):
         node = self.command_node()
         motion = bridge.Twist()
         motion.linear.x = 0.4
         receive_twist = bridge.SentryNav2Bridge._twist_callback
+        receive_gimbal = bridge.SentryNav2Bridge._gimbal_callback
         receive_stop = bridge.SentryNav2Bridge._emergency_stop_callback
 
         receive_twist(node, motion)
@@ -588,22 +592,38 @@ class BridgeTests(ClockedTest):
 
         node._serial.written.clear()
         receive_stop(node, bridge.Bool(data=True))
-        self.assertEqual(len(node._serial.written), 1)
-        immediate = self.unpack_command(node._serial.written[0])
-        self.assertEqual(immediate[2], bridge.COMMAND_TYPE)
-        self.assertEqual(immediate[4:], (0, 0, 0, 0))
+        written_by_type = {
+            self.unpack_command(f)[2]: self.unpack_command(f)[4:]
+            for f in node._serial.written
+        }
+        self.assertEqual(written_by_type.get(bridge.COMMAND_TYPE), (0, 0, 0, 0))
+        self.assertEqual(written_by_type.get(bridge.GIMBAL_COMMAND_TYPE), (0, 0, 0, 0))
+        self.assertEqual(written_by_type.get(bridge.FEED_COMMAND_TYPE), (0, 0, 0, 0))
 
+        # Commands received during E-Stop must be ignored and never replayed after release.
         receive_twist(node, motion)
+        receive_gimbal(node, bridge.Vector3(x=0.15))
         receive_stop(node, bridge.Bool(data=False))
+        node._serial.written.clear()
         node._send_command()
-        self.assertEqual(self.unpack_command(node._serial.written[-2])[4:], (0, 0, 0, 0))
-        self.assertEqual(self.unpack_command(node._serial.written[-1])[4:],
-                         (150, 0, 0, bridge.COMMAND_ENABLE))
+        after_clear = {
+            self.unpack_command(f)[2]: self.unpack_command(f)[4:]
+            for f in node._serial.written
+        }
+        self.assertEqual(after_clear.get(bridge.COMMAND_TYPE), (0, 0, 0, 0))
+        self.assertEqual(after_clear.get(bridge.GIMBAL_COMMAND_TYPE), (0, 0, 0, 0))
 
+        # Fresh commands after clearing E-Stop resume cleanly.
         receive_twist(node, motion)
+        receive_gimbal(node, bridge.Vector3(x=0.15))
+        node._serial.written.clear()
         node._send_command()
-        self.assertEqual(self.unpack_command(node._serial.written[-2])[4:],
-                         (400, 0, 0, bridge.COMMAND_ENABLE))
+        resumed = {
+            self.unpack_command(f)[2]: self.unpack_command(f)[4:]
+            for f in node._serial.written
+        }
+        self.assertEqual(resumed.get(bridge.COMMAND_TYPE), (400, 0, 0, bridge.COMMAND_ENABLE))
+        self.assertEqual(resumed.get(bridge.GIMBAL_COMMAND_TYPE), (150, 0, 0, bridge.COMMAND_ENABLE))
 
     def test_stale_gimbal_command_disables_output_and_spin(self):
         node = self.command_node()

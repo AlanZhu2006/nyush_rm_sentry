@@ -15,6 +15,7 @@ import shutil
 import signal
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -34,6 +35,14 @@ from sensor_msgs.msg import LaserScan, PointCloud2
 from std_msgs.msg import Bool, Float64, Float64MultiArray, String
 from visualization_msgs.msg import Marker
 
+from hik_camera_node import (
+    DEFAULT_CAMERA_CONFIG,
+    SETUP_COMMAND as CAMERA_SETUP_COMMAND,
+    detect_camera_backend,
+    normalize_camera_config,
+    probe_hikrobot_usb,
+    vision_process_owner,
+)
 from logger_feed import LoggerFeed
 from map_artifacts import MAP_NAME, MAP_SUFFIXES, map_files_exist, publish_map
 from processes import ProcessManager
@@ -78,9 +87,16 @@ MOTION_STOP_RELEASE_RETRY_SECONDS = 2.0
 # Direct teleop kinematics and safety bounds (matching wasd_web_teleop.py)
 TELEOP_LINEAR_SPEED = 0.80
 TELEOP_ANGULAR_SPEED = 2.40
-BEYBLADE_SPIN_RATE_RAD_S = 0.50
+BEYBLADE_SPIN_RATE_RAD_S = 1.50
 HEAD_YAW_RATE_RAD_S = 0.60
 HEAD_PITCH_RATE_RAD_S = 0.20
+FEED_ROLLER_RPMS = (1500, 2500, 3500)
+FEED_DEFAULT_ROLLER_RPM = 1500
+FEED_FIRE_INDEXER_RPM = 20.0
+FEED_UNJAM_INDEXER_RPM = -15.0
+FEED_STEP_ARM_S = 0.04
+FEED_STEP_HOLD_S = 0.55
+FEED_UNJAM_CLEAR_S = 0.06
 TELEOP_WATCHDOG_S = 0.35
 TELEOP_PUBLISH_HZ = 30.0
 ZERO_BURST_FRAMES = 4
@@ -154,6 +170,17 @@ class Operator(Node):
         self.teleop_zero_frames = 0
         self.gimbal_was_armed = False
         self.gimbal_zero_frames = 0
+        self.feed_rollers = False
+        self.feed_roller_rpm = FEED_DEFAULT_ROLLER_RPM
+        self.feed_mode = 'stop'
+        self.feed_requested_step = None
+        self.feed_sent_step = 0
+        self.feed_pending_steps = 0
+        self.feed_step_armed_at = 0.0
+        self.feed_step_hold_until = 0.0
+        self.feed_unjam_clear_until = 0.0
+        self.feed_was_armed = False
+        self.feed_zero_frames = 0
         self.manual_override_active = False
         self.external_estop = False
         self.spin_requires_release = False
@@ -180,6 +207,9 @@ class Operator(Node):
         self.nav_warnings = deque(maxlen=40)
         self.health = None
         self.health_at = 0.0
+        self.camera_config = dict(DEFAULT_CAMERA_CONFIG)
+        self.camera_status = None
+        self.camera_status_at = 0.0
 
         # 1 Hz DDS graph & disk scan cache to keep idle CPU < 0.5%
         self._cache_at = 0.0
@@ -187,6 +217,10 @@ class Operator(Node):
         self._cached_lidar_pubs = 0
         self._cached_maps = []
         self._cached_stack_busy = False
+        self._camera_probe_at = 0.0
+        self._cached_camera_usb = probe_hikrobot_usb()
+        self._cached_camera_backend = detect_camera_backend()[0]
+        self._cached_vision_owner = None
 
         self.goal_client = ActionClient(self, NavigateToPose, '/navigate_to_pose')
 
@@ -201,6 +235,8 @@ class Operator(Node):
         self.motion_stop_pub = self.create_publisher(Bool, '/emergency_stop', latched_qos)
         self.teleop_pub = self.create_publisher(Twist, '/cmd_vel_teleop', 10)
         self.gimbal_pub = self.create_publisher(Vector3, '/sentry/gimbal_manual', 10)
+        self.feed_pub = self.create_publisher(String, '/sentry/feed_command', 10)
+        self.camera_config_pub = self.create_publisher(String, '/hik_camera/config', latched_qos)
         self.manual_override_pub = self.create_publisher(Bool, '/navigation_manual_override', latched_qos)
         self.manual_override_pub.publish(Bool(data=False))
 
@@ -216,6 +252,7 @@ class Operator(Node):
         self.create_subscription(PoseStamped, f'{PREFIX}/goal', self.stage_goal, 1)
         self.create_subscription(PoseWithCovarianceStamped, f'{PREFIX}/initialpose', self.seed_pose, 1)
         self.create_subscription(String, '/sentry/health', self.observe_health, 5)
+        self.create_subscription(String, '/hik_camera/status', self.observe_camera_status, latched_qos)
         self.create_subscription(Log, '/rosout', self.observe_rosout, 100)
         self.create_subscription(Bool, '/emergency_stop', self.observe_estop, 10)
         self.create_subscription(Bool, '/sentry/head_yaw_online', self.observe_head_yaw_online, 10)
@@ -255,6 +292,11 @@ class Operator(Node):
         self._cached_maps = self._scan_maps()
         self._cached_stack_busy = self._check_stack_busy()
         self._cache_at = now
+        if force or now - self._camera_probe_at >= 2.0:
+            self._cached_camera_usb = probe_hikrobot_usb()
+            self._cached_camera_backend = detect_camera_backend()[0]
+            self._cached_vision_owner = vision_process_owner()
+            self._camera_probe_at = now
 
     def add_log(self, source, text):
         with self.lock:
@@ -491,6 +533,34 @@ class Operator(Node):
                 self.gimbal_zero_frames -= 1
             except RuntimeError:
                 pass
+        self.feed_rollers = False
+        self.feed_mode = 'stop'
+        self.feed_requested_step = None
+        self.feed_pending_steps = 0
+        self.feed_step_armed_at = 0.0
+        self.feed_step_hold_until = 0.0
+        self.feed_unjam_clear_until = 0.0
+        if burst or self.feed_was_armed:
+            self.feed_was_armed = False
+            self.feed_zero_frames = ZERO_BURST_FRAMES
+            self._ensure_teleop_timer_locked()
+            try:
+                self._publish_feed_msg_locked(False, False, 0, 'stop', 0.0, 0)
+                self.feed_zero_frames -= 1
+            except RuntimeError:
+                pass
+
+    def _publish_feed_msg_locked(self, enabled, rollers_on, roller_rpm, indexer_mode, indexer_rpm,
+                                 step_request, clear_fault=False):
+        self.feed_pub.publish(String(data=json.dumps({
+            'enabled': bool(enabled),
+            'rollers_on': bool(rollers_on),
+            'clear_fault': bool(clear_fault),
+            'roller_rpm': int(roller_rpm),
+            'indexer_mode': str(indexer_mode),
+            'indexer_rpm': float(indexer_rpm),
+            'step_request': int(step_request) & 0xFF,
+        }, separators=(',', ':'))))
 
     def _publish_teleop_locked(self, now):
         active_owner = self.owner is not None
@@ -572,7 +642,9 @@ class Operator(Node):
                 self.teleop_zero_frames -= 1
 
         head_yaw_armed = pan != 0
-        if chassis_armed or head_yaw_armed:
+        if allow_motion:
+            # Keep head yaw actively locked while Acquire lease is held (never goes limp on key release);
+            # Release / E-Stop / watchdog expiry immediately stops publishing so MCU disarms cleanly.
             gimbal = Vector3()
             if head_yaw_armed:
                 # pan = -1 is left (j -> +rad/s), pan = +1 is right (l -> -rad/s)
@@ -590,10 +662,63 @@ class Operator(Node):
                 self.gimbal_pub.publish(Vector3())
                 self.gimbal_zero_frames -= 1
 
+        feed_requested = allow_motion and (self.feed_rollers or self.feed_mode == 'unjam')
+        if feed_requested:
+            rollers_on = bool(self.feed_rollers)
+            roller_rpm = self.feed_roller_rpm if rollers_on else 0
+            mcu_health = (self.health or {}).get('mcu') or {}
+            feed_state = mcu_health.get('feed_state') or {}
+            stalled = bool(feed_state.get('stalled', False))
+            clear_fault = False
+            if self.feed_mode == 'unjam':
+                self.feed_pending_steps = 0
+                self.feed_step_armed_at = 0.0
+                self.feed_step_hold_until = 0.0
+                if stalled:
+                    # Wait for MCU confirmation that hard-jam latch cleared before reversing.
+                    idx_mode, idx_rpm, clear_fault = 'stop', 0.0, True
+                else:
+                    idx_mode, idx_rpm = 'speed', FEED_UNJAM_INDEXER_RPM
+            else:
+                self.feed_unjam_clear_until = 0.0
+                if self.feed_mode == 'fire' and rollers_on:
+                    self.feed_pending_steps = 0
+                    self.feed_step_armed_at = 0.0
+                    self.feed_step_hold_until = 0.0
+                    idx_mode, idx_rpm = 'speed', FEED_FIRE_INDEXER_RPM
+                elif rollers_on and (self.feed_pending_steps > 0 or now < self.feed_step_hold_until):
+                    if self.feed_step_armed_at == 0.0:
+                        self.feed_step_armed_at = now
+                        self.feed_step_hold_until = now + FEED_STEP_HOLD_S
+                    elif self.feed_pending_steps > 0 and (now - self.feed_step_armed_at) >= FEED_STEP_ARM_S:
+                        self.feed_sent_step = (self.feed_sent_step + 1) & 0xFF
+                        self.feed_pending_steps -= 1
+                        self.feed_step_hold_until = now + FEED_STEP_HOLD_S
+                    idx_mode, idx_rpm = 'step', 0.0
+                else:
+                    self.feed_step_armed_at = 0.0
+                    idx_mode, idx_rpm = 'stop', 0.0
+            self._publish_feed_msg_locked(True, rollers_on, roller_rpm, idx_mode, idx_rpm,
+                                          self.feed_sent_step, clear_fault=clear_fault)
+            self.feed_was_armed = True
+            self.feed_zero_frames = 0
+        else:
+            self.feed_pending_steps = 0
+            self.feed_step_armed_at = 0.0
+            self.feed_step_hold_until = 0.0
+            self.feed_unjam_clear_until = 0.0
+            if self.feed_was_armed:
+                self.feed_zero_frames = ZERO_BURST_FRAMES
+                self.feed_was_armed = False
+            if self.feed_zero_frames > 0:
+                self._publish_feed_msg_locked(False, False, 0, 'stop', 0.0, 0)
+                self.feed_zero_frames -= 1
+
     def _teleop_tick(self):
         with self.lock:
             if (self.owner is None and self.teleop_zero_frames == 0
-                    and self.gimbal_zero_frames == 0 and not self.manual_override_active):
+                    and self.gimbal_zero_frames == 0 and self.feed_zero_frames == 0
+                    and not self.manual_override_active):
                 self.teleop_timer.cancel()
                 return
             self._publish_teleop_locked(time.monotonic())
@@ -689,6 +814,16 @@ class Operator(Node):
                 self.receipt(request_id, True, self.cancel_goal())
                 self.publish_status_locked()
                 return
+            if action == 'camera_config':
+                self.camera_config = normalize_camera_config(data, self.camera_config)
+                self._publish_camera_config_locked()
+                self.receipt(
+                    request_id,
+                    True,
+                    f"Camera updated ({self.camera_config['profile']}, {self.camera_config['exposure_mode']})",
+                )
+                self.publish_status_locked()
+                return
             if action == 'goal_send':
                 if 'goal_stage_token' in data:
                     token = data['goal_stage_token']
@@ -734,6 +869,8 @@ class Operator(Node):
                 'manual_stop': lambda: self.stop_manual(data.get('owner')),
                 'logger_start': self.start_logger,
                 'logger_stop': self.stop_logger,
+                'camera_start': self.start_camera,
+                'camera_stop': self.stop_camera,
             }
             if action not in handlers:
                 self.receipt(request_id, False, 'Unknown operator command')
@@ -1020,6 +1157,13 @@ class Operator(Node):
                 self.teleop_axes = (0, 0, 0)
                 self.teleop_pitch = 0
                 self.teleop_pan = 0
+                self.feed_rollers = False
+                self.feed_mode = 'stop'
+                self.feed_requested_step = None
+                self.feed_pending_steps = 0
+                self.feed_step_armed_at = 0.0
+                self.feed_step_hold_until = 0.0
+                self.feed_unjam_clear_until = 0.0
                 self._ensure_teleop_timer_locked()
                 self.cancel_goal()
         except (OSError, RuntimeError, ValueError):
@@ -1058,8 +1202,20 @@ class Operator(Node):
         axes = tuple(data.get(key) for key in ('forward', 'left', 'turn'))
         pitch = data.get('pitch', 0)  # +1 = head up; MCU enforces stops
         pan = data.get('camera_pan', 0)  # -1 = left (j), +1 = right (l)
+        feed_rollers = data.get('feed_rollers', False)
+        feed_roller_rpm = data.get('feed_roller_rpm', FEED_DEFAULT_ROLLER_RPM)
+        feed_mode = data.get('feed_mode', 'stop')
+        feed_step = data.get('feed_step')
         if type(seq) is not int or not all(type(axis) in (int, float) and axis in (-1, 0, 1)
                                            for axis in (*axes, pitch, pan)):
+            return
+        if type(feed_rollers) is not bool:
+            return
+        if type(feed_roller_rpm) not in (int, float) or int(feed_roller_rpm) not in FEED_ROLLER_RPMS:
+            feed_roller_rpm = FEED_DEFAULT_ROLLER_RPM
+        if feed_mode not in ('stop', 'fire', 'unjam'):
+            feed_mode = 'stop'
+        if feed_step is not None and type(feed_step) is not int:
             return
         now = time.monotonic()
         with self.lock:
@@ -1075,10 +1231,26 @@ class Operator(Node):
                 self.teleop_axes = (0, 0, 0)
                 self.teleop_pitch = 0
                 self.teleop_pan = 0
+                self.feed_rollers = False
+                self.feed_mode = 'stop'
+                self.feed_pending_steps = 0
             else:
                 self.teleop_axes = (int(axes[0]), int(axes[1]), int(axes[2]))
                 self.teleop_pitch = int(pitch)
                 self.teleop_pan = int(pan)
+                self.feed_rollers = feed_rollers
+                self.feed_roller_rpm = int(feed_roller_rpm)
+                self.feed_mode = feed_mode
+                if feed_step is not None:
+                    if self.feed_requested_step is None:
+                        self.feed_requested_step = feed_step
+                    elif feed_step > self.feed_requested_step:
+                        delta = min(3, feed_step - self.feed_requested_step)
+                        self.feed_requested_step = feed_step
+                        if self.feed_rollers:
+                            self.feed_pending_steps = min(5, self.feed_pending_steps + delta)
+                if not self.feed_rollers:
+                    self.feed_pending_steps = 0
             # Event-driven immediate publish eliminates 25 ms relay sleep + HTTP hop
             self._ensure_teleop_timer_locked()
             self._publish_teleop_locked(now)
@@ -1105,6 +1277,162 @@ class Operator(Node):
             self.telemetry_timer.cancel()
         self.processes.stop('logger')
         return 'RTT logger stopped'
+
+    def _publish_camera_config_locked(self):
+        try:
+            self.camera_config_pub.publish(
+                String(data=json.dumps(self.camera_config, separators=(',', ':')))
+            )
+        except RuntimeError:
+            pass
+
+    def observe_camera_status(self, msg):
+        try:
+            payload = json.loads(msg.data)
+        except ValueError:
+            return
+        if not isinstance(payload, dict):
+            return
+        with self.lock:
+            self.camera_status = payload
+            self.camera_status_at = time.monotonic()
+
+    def _camera_summary_locked(self, running):
+        now = time.monotonic()
+        self._refresh_caches_locked()
+        usb = self._cached_camera_usb
+        backend = self._cached_camera_backend
+        owner = self._cached_vision_owner
+        live = (
+            self.camera_status
+            if running and self.camera_status is not None and (now - self.camera_status_at <= 4.0)
+            else None
+        )
+        if live is not None:
+            return dict(
+                state=str(live.get('state', 'starting')),
+                backend=live.get('backend') or backend,
+                usb_detected=bool(live.get('usb_detected', usb['detected'])),
+                usb_model=live.get('usb_model') or usb['model'],
+                usb_serial=live.get('usb_serial') or usb['serial'],
+                usb_vid_pid=live.get('usb_vid_pid') or usb['vid_pid'],
+                usb_writable=bool(live.get('usb_writable', usb['writable'])),
+                vision_owner=owner,
+                native_width=live.get('native_width'),
+                native_height=live.get('native_height'),
+                output_width=live.get('output_width'),
+                output_height=live.get('output_height'),
+                pixel_format=live.get('pixel_format'),
+                fps=live.get('fps', 0.0),
+                bitrate_kbps=live.get('bitrate_kbps', 0.0),
+                exposure_mode=live.get('exposure_mode', self.camera_config['exposure_mode']),
+                exposure_ms=live.get('exposure_ms', self.camera_config['exposure_ms']),
+                gain_db=live.get('gain_db', self.camera_config['gain_db']),
+                profile=live.get('profile', self.camera_config['profile']),
+                message=live.get('message') or 'Hikrobot camera running',
+                hint=live.get('hint'),
+                setup_cmd=live.get('setup_cmd'),
+            )
+        if running:
+            state = 'starting'
+            message = f"Starting {usb['model'] or 'Hikrobot camera'}…"
+            hint = None
+            setup_cmd = None
+        elif not usb['detected']:
+            state = 'no_device'
+            message = 'No Hikrobot USB camera detected (VID 2bdf)'
+            hint = 'Plug the Hikrobot USB 3.0 camera into the NUC.'
+            setup_cmd = None
+        elif owner is not None:
+            state = 'busy'
+            message = f'Camera busy (owned by {owner})'
+            hint = 'Stop nyush-rm-vision before starting Foxglove camera preview.'
+            setup_cmd = None
+        elif not usb['writable']:
+            state = 'permission_denied'
+            message = f"USB permission needed on {usb['devnode']} ({usb['model']})"
+            hint = 'Install the Hikrobot udev rule and Aravis runtime on the NUC.'
+            setup_cmd = CAMERA_SETUP_COMMAND
+        elif backend is None:
+            state = 'missing_driver'
+            message = f"{usb['model']} detected, but no USB3 Vision runtime is installed"
+            hint = 'Install libaravis-0.8-0 gir1.2-aravis-0.8 (or /opt/MVS).'
+            setup_cmd = CAMERA_SETUP_COMMAND
+        else:
+            state = 'stopped'
+            message = f"{usb['model']} ready ({backend.upper()})"
+            hint = 'Click Start Camera to stream; USB stays free for nyush-rm-vision while stopped.'
+            setup_cmd = None
+        return dict(
+            state=state,
+            backend=backend,
+            usb_detected=usb['detected'],
+            usb_model=usb['model'],
+            usb_serial=usb['serial'],
+            usb_vid_pid=usb['vid_pid'],
+            usb_writable=usb['writable'],
+            vision_owner=owner,
+            native_width=None,
+            native_height=None,
+            output_width=None,
+            output_height=None,
+            pixel_format=None,
+            fps=0.0,
+            bitrate_kbps=0.0,
+            exposure_mode=self.camera_config['exposure_mode'],
+            exposure_ms=self.camera_config['exposure_ms'],
+            gain_db=self.camera_config['gain_db'],
+            profile=self.camera_config['profile'],
+            message=message,
+            hint=hint,
+            setup_cmd=setup_cmd,
+        )
+
+    def start_camera(self):
+        if self.processes.running('camera'):
+            return 'Hikrobot camera is already streaming'
+        usb = probe_hikrobot_usb()
+        backend, _ = detect_camera_backend()
+        owner = vision_process_owner()
+        with self.lock:
+            self._cached_camera_usb = usb
+            self._cached_camera_backend = backend
+            self._cached_vision_owner = owner
+            self._camera_probe_at = time.monotonic()
+            cfg = dict(self.camera_config)
+        if not usb['detected']:
+            raise RuntimeError('No Hikrobot USB camera detected (VID 2bdf)')
+        if owner is not None:
+            raise RuntimeError(f'Camera is busy (owned by {owner}); stop nyush-rm-vision first')
+        if not usb['writable']:
+            raise RuntimeError(f"USB permission denied on {usb['devnode']}; run the Hikrobot udev/Aravis setup command first")
+        if backend is None:
+            raise RuntimeError('No USB3 Vision runtime found; install libaravis-0.8-0 gir1.2-aravis-0.8 or /opt/MVS')
+        script = Path(__file__).resolve().parent / 'hik_camera_node.py'
+        cmd = [
+            sys.executable, '-u', str(script),
+            '--profile', str(cfg['profile']),
+            '--exposure-mode', str(cfg['exposure_mode']),
+            '--exposure-ms', str(cfg['exposure_ms']),
+            '--gain-db', str(cfg['gain_db']),
+        ]
+        with self.lock:
+            self.camera_status = None
+            self.camera_status_at = 0.0
+            self.processes.start_command('camera', cmd)
+            self._publish_camera_config_locked()
+        self.invalidate_caches()
+        return f"Hikrobot camera starting ({usb['model']}, {backend.upper()})"
+
+    def stop_camera(self):
+        if not self.processes.running('camera'):
+            return 'Hikrobot camera is not running'
+        self.processes.stop('camera', grace=4)
+        with self.lock:
+            self.camera_status = None
+            self.camera_status_at = 0.0
+        self.invalidate_caches()
+        return 'Hikrobot camera stopped (USB released)'
 
     def valid_pose(self, message, pose):
         return (self.mode == 'nav' and message.header.frame_id == 'map'
@@ -1271,6 +1599,10 @@ class Operator(Node):
             manual_speed_supported=True,
             head_pitch_supported=True,
             camera_pan_supported=True,
+            feed_control_supported=True,
+            camera_supported=True,
+            camera_running=self.processes.running('camera'),
+            camera=self._camera_summary_locked(self.processes.running('camera')),
             motion_stop_supported=True,
             motion_stop_active=self.motion_stop_active,
             motion_stop_published=self.motion_stop_published,
@@ -1328,6 +1660,7 @@ class Operator(Node):
         if self.busy:
             self.busy.join(timeout=3)
         self.stop_manual()
+        self.stop_camera()
         self.stop_logger()
         try:
             self.processes.close()

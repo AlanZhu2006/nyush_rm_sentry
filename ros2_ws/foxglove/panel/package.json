@@ -3,7 +3,7 @@
   "displayName": "NYUSH Sentry Operator",
   "description": "Low-latency operator console for NYUSH Sentry navigation, mapping, manual drive, hardware health, and RTT telemetry.",
   "publisher": "nyush-robotics",
-  "version": "0.3.1",
+  "version": "0.3.3",
   "private": true,
   "license": "MIT",
   "main": "./dist/extension.js",

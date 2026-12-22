@@ -110,8 +110,8 @@ def main():
                         break
                     frame = bytes(rx[:15])
                     del rx[:15]
-                    if frame[:3] != b'\xa5\x5a\x01' or frame[3] not in (0x01, 0x02):
-                        raise RuntimeError('Unexpected chassis or manual gimbal wire header')
+                    if frame[:3] != b'\xa5\x5a\x01' or frame[3] not in (0x01, 0x02, 0x03):
+                        raise RuntimeError('Unexpected chassis, manual gimbal, or feed wire header')
                     if binascii.crc_hqx(frame[:-2], 0xffff) != struct.unpack('<H', frame[-2:])[0]:
                         raise RuntimeError('Invalid command wire CRC')
                     frames.append(struct.unpack('<2sBBHhhhBH', frame))
@@ -224,8 +224,8 @@ def main():
                 raise RuntimeError(f'Lost browser ownership during held-spin test: {reason}')
 
         for keys, expected_wz, expected_wire in (
-            (('q',), 0.50, (0, 0, 500, 1)),
-            (('e',), -0.50, (0, 0, -500, 1)),
+            (('q',), 1.50, (0, 0, 1500, 1)),
+            (('e',), -1.50, (0, 0, -1500, 1)),
             (('q', 'e'), 0.0, (0, 0, 0, 0)),
         ):
             hold(*keys, speed_scale=0.2)
@@ -244,11 +244,11 @@ def main():
               'held spin signals navigation manual takeover without odometry')
 
         start = len(teleop_twists)
-        deadline = time.monotonic() + math.pi / 0.50 + 0.15
+        deadline = time.monotonic() + math.pi / 1.50 + 0.15
         while time.monotonic() < deadline:
             hold('q', 'w', 'a')
             spin(0.12)
-        check(teleop_twists[start:] and all(twist == (0.0, 0.0, 0.50) for twist in teleop_twists[start:])
+        check(teleop_twists[start:] and all(twist == (0.0, 0.0, 1.50) for twist in teleop_twists[start:])
               and not (commands_of_type(0x02)[-1][3] & 0x02),
               'held spin suppresses translation beyond a half-turn command duration without lower-yaw spin')
         hold('w')
@@ -270,18 +270,18 @@ def main():
         spin(0.13)
         hold('q')
         spin(0.13)
-        check(teleop_twists[-1] == (0.0, 0.0, 0.50), 'releasing both keys allows a new spin after emergency stop')
+        check(teleop_twists[-1] == (0.0, 0.0, 1.50), 'releasing both keys allows a new spin after emergency stop')
         hold()
         spin(0.13)
         check(teleop_twists[-1] == (0.0, 0.0, 0.0) and commands_of_type(0x01)[-1][:3] == (0, 0, 0),
               'releasing Q/E with no other drive key sends zero speed')
         hold('w', spin_enabled=True)
         spin(0.13)
-        check(teleop_twists[-1] == (0.8, 0.0, 0.50) and commands_of_type(0x02)[-1][3] & 0x02,
+        check(teleop_twists[-1] == (0.8, 0.0, 1.50) and commands_of_type(0x02)[-1][3] & 0x02,
               'B mode retains translation and its lower-yaw spin request')
         hold('q', 'w', spin_enabled=True)
         spin(0.13)
-        check(teleop_twists[-1] == (0.0, 0.0, 0.50) and commands_of_type(0x02)[-1][3] & 0x02,
+        check(teleop_twists[-1] == (0.0, 0.0, 1.50) and commands_of_type(0x02)[-1][3] & 0x02,
               'Q takes precedence over B-mode translation without changing the gimbal request')
 
         executor.remove_node(teleop)
@@ -367,8 +367,9 @@ def main():
         spin(0.03)
         check(commands_of_type(0x01) == [(0, 0, 0, 0)]
               and commands_of_type(0x02) == [(0, 0, 0, 0)]
+              and commands_of_type(0x03) == [(0, 0, 0, 0)]
               and vision_commands == [RELEASE] and not vision_port.exists(),
-              'bridge shutdown releases vision, disables chassis and manual gimbal, and removes its PTY')
+              'bridge shutdown releases vision, disables chassis/gimbal/feed, and removes its PTY')
     finally:
         for node in reversed(nodes):
             executor.remove_node(node)
