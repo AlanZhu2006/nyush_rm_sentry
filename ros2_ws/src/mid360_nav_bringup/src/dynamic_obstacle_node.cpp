@@ -223,11 +223,17 @@ private:
       return false;
     }
     const auto message = latest_;
-    processed_ = message;
     std::vector<Eigen::Vector3f> points;
     if (!TransformToMap(*message, points)) {
+      // Retry on the next tick while the cloud is fresh (TF may lag slightly behind the cloud),
+      // and only retire it once older than 0.30 s (fixes Codex P2!).
+      const double age_s = (get_clock()->now() - rclcpp::Time(message->header.stamp)).seconds();
+      if (age_s > 0.30) {
+        processed_ = message;
+      }
       return false;
     }
+    processed_ = message;
     const rclcpp::Time stamp(message->header.stamp);
     tracker_->Process(points, stamp.seconds());
     Publish(stamp);

@@ -65,6 +65,7 @@ def generate_launch_description():
                 'port': LaunchConfiguration('chassis_port'),
                 'command_topic': '/cmd_vel',
                 'odom_topic': LaunchConfiguration('wheel_odom_topic'),
+                'command_rate_hz': 50.0,
                 'max_translation_m_s': ParameterValue(
                     LaunchConfiguration('max_translation_m_s'), value_type=float),
                 'max_angular_rad_s': ParameterValue(

@@ -57,9 +57,12 @@ if grep -Fxq zstd <<<"$compressors"; then
     options+=(--compression-mode file --compression-format zstd --compression-threads 1)
 fi
 topics=(
-    /odom /wheel/odom /tf /tf_static /cmd_vel /cmd_vel_nav_ready /scan
-    /icp_probe/pose /icp_probe/ready /referee/state /sentry/health
-    /sentry/control_flags /sentry/e_stop /rosout /plan
+    /Odometry /odom /wheel/odom /tf /tf_static
+    /cmd_vel /cmd_vel_nav /cmd_vel_nav_smoothed /cmd_vel_nav_monitored /cmd_vel_nav_ready
+    /scan /icp_probe/pose /icp_probe/ready /sota_slam/localization_status /initialpose
+    /referee/state /sentry/health /sentry/control_flags
+    /emergency_stop /navigation_manual_override /navigate_to_pose/_action/status
+    /rosout /plan
     /perception/dynamic_obstacles /decision/state /decision/spin_profile /decision/threat_bearing
 )
 if [[ $raw == true ]]; then

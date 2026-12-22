@@ -373,10 +373,14 @@ private:
 
     tf2::Quaternion q = tf2::Quaternion::getIdentity();
     std::int64_t cursor = start;
+    constexpr std::int64_t kMaxImuGapNs = 50000000;  // 50 ms internal IMU dropout guard
     while (it != imu_buffer_.end() && cursor < end) {
       auto next = std::next(it);
       const std::int64_t seg_end = next == imu_buffer_.end() ? end : std::min(end, next->stamp);
       if (seg_end > cursor) {
+        if (seg_end - cursor > kMaxImuGapNs) {
+          return false;
+        }
         const double dt = static_cast<double>(seg_end - cursor) * 1e-9;
         const tf2::Vector3 omega = (next != imu_buffer_.end()) ?
           0.5 * (it->omega_base + next->omega_base) : it->omega_base;
@@ -656,15 +660,24 @@ private:
         }
       } else {
         // Tail slightly ahead of reference (e.g., unsynchronized secondary scan by 1..60 ms):
-        // extrapolate smoothly using 200 Hz IMU rotation + recent TF linear velocity
-        // instead of stalling +100 ms waiting for the next FAST-LIO scan!
+        // prefer exact TF when 100 Hz adapter already covers t_sample, otherwise extrapolate
+        // smoothly using 200 Hz IMU rotation + recent TF linear velocity (Codex P1!).
         const double dt = static_cast<double>(t_sample - reference) * 1e-9;
         tf2::Quaternion dq_imu;
         if (IntegrateImuRotation(reference, t_sample, dq_imu)) {
           base_ref_from_base_sample.setRotation(dq_imu);
-        }
-        if (have_linear_vel) {
-          base_ref_from_base_sample.setOrigin(linear_vel_base_at_ref * dt);
+          if (have_linear_vel) {
+            base_ref_from_base_sample.setOrigin(linear_vel_base_at_ref * dt);
+          }
+        } else {
+          try {
+            const auto fixed_from_base_sample = Lookup(fixed_frame_, base_frame_, t_sample);
+            base_ref_from_base_sample = base_from_fixed * fixed_from_base_sample;
+          } catch (const tf2::TransformException &) {
+            if (have_linear_vel) {
+              base_ref_from_base_sample.setOrigin(linear_vel_base_at_ref * dt);
+            }
+          }
         }
       }
       profile.samples[idx] = base_ref_from_base_sample * base_from_sensor;

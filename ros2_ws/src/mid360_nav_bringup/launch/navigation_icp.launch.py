@@ -64,8 +64,10 @@ def _configure_nav_params(context, params_file, dual_lidar, bt_xml_path,
             follow_path['proactive_margin_m'] = round(
                 max(0.05, min(float(follow_path.get('proactive_margin_m', 0.15)), 0.03 + 0.03 * max_lin)), 3)
             if 'reaction_delay_s' in follow_path:
+                # Pipeline latency (sensor + costmap + 50 Hz bridge + swerve) does not shrink
+                # arbitrarily with speed cap; keep a physically realistic floor of 0.18 s.
                 follow_path['reaction_delay_s'] = round(
-                    max(0.12, min(float(follow_path['reaction_delay_s']), 0.08 + 0.05 * max_lin)), 3)
+                    max(0.18, min(float(follow_path['reaction_delay_s']), 0.18 + 0.04 * max_lin)), 3)
         if 'max_wz_rad_s' in follow_path:
             follow_path['max_wz_rad_s'] = min(float(follow_path['max_wz_rad_s']), max_ang)
         for key in ('vx_max', 'vy_max'):

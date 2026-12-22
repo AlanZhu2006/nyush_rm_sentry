@@ -1,16 +1,31 @@
 #!/usr/bin/env python3
-"""Expose FAST-LIO body odometry as the Nav2 odom -> base_link chain."""
+"""Expose FAST-LIO body odometry as a monotonic, latency-compensated 100 Hz odom -> base_link chain."""
 
+from collections import deque
 import math
 import time
 
 import rclpy
+from builtin_interfaces.msg import Time as RosTimeMsg
 from geometry_msgs.msg import TransformStamped
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Imu
 from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
+
+NS_PER_SEC = 1_000_000_000
+
+
+def stamp_to_ns(stamp: RosTimeMsg) -> int:
+    return int(stamp.sec) * NS_PER_SEC + int(stamp.nanosec)
+
+
+def ns_to_stamp(stamp_ns: int) -> RosTimeMsg:
+    msg = RosTimeMsg()
+    msg.sec = int(stamp_ns // NS_PER_SEC)
+    msg.nanosec = int(stamp_ns % NS_PER_SEC)
+    return msg
 
 
 def normalize_quaternion(q: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
@@ -98,6 +113,25 @@ def quaternion_yaw(q: tuple[float, float, float, float]) -> float:
     return math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
 
 
+def quaternion_slerp(
+    q0: tuple[float, float, float, float],
+    q1: tuple[float, float, float, float],
+    alpha: float,
+) -> tuple[float, float, float, float]:
+    alpha = max(0.0, min(1.0, alpha))
+    dot = q0[0] * q1[0] + q0[1] * q1[1] + q0[2] * q1[2] + q0[3] * q1[3]
+    if dot < 0.0:
+        q1 = (-q1[0], -q1[1], -q1[2], -q1[3])
+        dot = -dot
+    if dot > 0.9995:
+        return normalize_quaternion(tuple(a + alpha * (b - a) for a, b in zip(q0, q1)))
+    theta = math.acos(max(-1.0, min(1.0, dot)))
+    sin_theta = math.sin(theta)
+    w0 = math.sin((1.0 - alpha) * theta) / sin_theta
+    w1 = math.sin(alpha * theta) / sin_theta
+    return normalize_quaternion(tuple(w0 * a + w1 * b for a, b in zip(q0, q1)))
+
+
 def cross_product(
     first: tuple[float, float, float],
     second: tuple[float, float, float],
@@ -124,7 +158,20 @@ def wrap_angle(angle: float) -> float:
 
 
 class FastlioOdomAdapter(Node):
-    """Convert FAST-LIO's camera_init -> body pose into odom -> base_link."""
+    """Convert FAST-LIO camera_init->body into strictly monotonic 100 Hz odom->base_link.
+
+    Architecture:
+    - Buffers timestamped raw IMU gyro samples (1.0 s ring buffer, integer ns).
+    - When a delayed FAST-LIO anchor arrives at t_anchor_ns (typically 45-65 ms old),
+      replays buffered IMU samples forward from t_anchor_ns to t_latest_ns in the
+      inertial odom frame (constant world velocity + exact SO(3) gyro integration),
+      updating gyro bias using the IMU sample interpolated AT t_anchor_ns.
+    - Blends small correction residuals smoothly (tau=0.04 s) into the published
+      trajectory so neither /odom nor /tf ever jumps backward in time or creates
+      multi-m/s correction velocity spikes.
+    - Routes ALL /odom and odom->base_link TF outputs through one monotonic
+      integer-nanosecond publication gate with phase-preserving 100 Hz scheduling.
+    """
 
     def __init__(self) -> None:
         super().__init__("fastlio_odom_adapter")
@@ -150,10 +197,11 @@ class FastlioOdomAdapter(Node):
         self.declare_parameter("startup_timeout_s", 20.0)
         self.declare_parameter("stale_timeout_s", 2.0)
         self.declare_parameter("velocity_filter_alpha", 0.35)
-        # Optional high-rate IMU forward propagation (100 Hz /odom + TF for 50 Hz MPC!).
+        # High-rate delayed-anchor IMU forward propagation (100 Hz /odom + TF for 50 Hz MPC).
         self.declare_parameter("imu_topic", "")
         self.declare_parameter("imu_publish_rate_hz", 100.0)
-        self.declare_parameter("max_imu_extrapolation_s", 0.15)
+        self.declare_parameter("max_imu_extrapolation_s", 0.25)
+        self.declare_parameter("correction_blend_tau_s", 0.04)
 
         self._source_world_frame = str(self.get_parameter("source_world_frame").value)
         self._source_body_frame = str(self.get_parameter("source_body_frame").value)
@@ -179,10 +227,15 @@ class FastlioOdomAdapter(Node):
         source_topic = str(self.get_parameter("source_odom_topic").value)
         imu_topic = str(self.get_parameter("imu_topic").value)
         imu_rate = max(10.0, float(self.get_parameter("imu_publish_rate_hz").value))
-        self._imu_min_period_s = 1.0 / imu_rate
-        self._max_imu_extrapolation_s = max(
-            0.0, float(self.get_parameter("max_imu_extrapolation_s").value)
+        self._imu_period_ns = max(1_000_000, int(round(NS_PER_SEC / imu_rate)))
+        self._max_imu_extrapolation_ns = max(
+            0, int(round(float(self.get_parameter("max_imu_extrapolation_s").value) * NS_PER_SEC))
         )
+        self._correction_blend_tau_s = max(
+            0.005, float(self.get_parameter("correction_blend_tau_s").value)
+        )
+        self._imu_enabled = bool(imu_topic)
+
         self._publisher = self.create_publisher(Odometry, output_topic, 20)
         self._tf_broadcaster = TransformBroadcaster(self)
         self._static_broadcaster = StaticTransformBroadcaster(self)
@@ -198,24 +251,10 @@ class FastlioOdomAdapter(Node):
 
         self._started_at = time.monotonic()
         self._last_source_at: float | None = None
-        self._previous_stamp: float | None = None
-        self._previous_translation: tuple[float, float, float] | None = None
-        self._previous_rotation: tuple[float, float, float, float] | None = None
-        self._filtered_twist = [0.0, 0.0, 0.0]
         self._velocity_filter_alpha = max(
             0.0, min(1.0, float(self.get_parameter("velocity_filter_alpha").value))
         )
-        # High-rate IMU forward-propagation anchor state
-        self._anchor_stamp: float | None = None
-        self._prop_stamp: float | None = None
-        self._prop_translation: tuple[float, float, float] | None = None
-        self._prop_rotation: tuple[float, float, float, float] | None = None
-        self._anchor_v_base: tuple[float, float, float] = (0.0, 0.0, 0.0)
-        self._anchor_pose_cov = None
-        self._anchor_has_twist = False
-        self._last_pub_stamp: float = 0.0
-        self._last_imu_gyro: tuple[float, float, float] | None = None
-        self._gyro_bias_lidar = [0.0, 0.0, 0.0]
+        self._reset_estimator_state()
         self.create_timer(0.25, self._check_source)
 
         translation = self._base_to_body[0]
@@ -223,11 +262,41 @@ class FastlioOdomAdapter(Node):
             "FAST-LIO is the authoritative Nav2 pose/TF source: "
             f"{source_topic} ({self._source_world_frame}->{self._source_body_frame}) "
             f"-> {output_topic} ({self._odom_frame}->{self._base_frame})"
-            + (f" [IMU-propagated {imu_rate:.0f} Hz via {imu_topic}]" if imu_topic else "")
+            + (
+                f" [delayed-anchor IMU replay {imu_rate:.0f} Hz via {imu_topic}]"
+                if imu_topic
+                else ""
+            )
             + "; wheel odometry is diagnostics only until dynamically validated; "
             f"base->body xyz=({translation[0]:.5f}, {translation[1]:.5f}, "
             f"{translation[2]:.5f})"
         )
+
+    def _reset_estimator_state(self) -> None:
+        self._previous_stamp_ns: int | None = None
+        self._previous_translation: tuple[float, float, float] | None = None
+        self._previous_rotation: tuple[float, float, float, float] | None = None
+        self._filtered_twist_world = [0.0, 0.0, 0.0]
+        self._filtered_wz = 0.0
+        # Timestamped raw IMU buffer: deque of (stamp_ns, (gx, gy, gz))
+        self._imu_buffer: deque[tuple[int, tuple[float, float, float]]] = deque(maxlen=400)
+        # Authoritative internal replayed state at _prop_stamp_ns
+        self._anchor_stamp_ns: int | None = None
+        self._prop_stamp_ns: int | None = None
+        self._prop_translation: tuple[float, float, float] | None = None
+        self._prop_rotation: tuple[float, float, float, float] | None = None
+        self._anchor_v_world: tuple[float, float, float] = (0.0, 0.0, 0.0)
+        self._anchor_omega_base: tuple[float, float, float] = (0.0, 0.0, 0.0)
+        self._anchor_pose_cov = None
+        self._anchor_has_twist = False
+        self._last_omega_base: tuple[float, float, float] = (0.0, 0.0, 0.0)
+        # Continuously blended published state (eliminates step velocity spikes on anchor updates)
+        self._pub_translation: tuple[float, float, float] | None = None
+        self._pub_rotation: tuple[float, float, float, float] | None = None
+        self._last_pub_stamp_ns: int = 0
+        self._next_pub_target_ns: int = 0
+        self._gyro_bias_lidar = [0.0, 0.0, 0.0]
+        self._prev_anchor_omega_lidar: tuple[float, float, float] | None = None
 
     def _translation_parameter(self, prefix: str) -> tuple[float, float, float]:
         return tuple(
@@ -256,6 +325,184 @@ class FastlioOdomAdapter(Node):
         transform.transform.rotation.w = rotation[3]
         self._static_broadcaster.sendTransform(transform)
 
+    def _interpolate_imu_gyro(self, target_ns: int) -> tuple[float, float, float] | None:
+        if not self._imu_buffer:
+            return None
+        if target_ns < self._imu_buffer[0][0] - 20_000_000 or target_ns > self._imu_buffer[-1][0] + 20_000_000:
+            return None
+        prev_sample = self._imu_buffer[0]
+        if target_ns <= prev_sample[0]:
+            return prev_sample[1]
+        for sample in self._imu_buffer:
+            if sample[0] >= target_ns:
+                span = sample[0] - prev_sample[0]
+                if span <= 0 or span > 50_000_000:
+                    # Reject wide (> 50 ms) gaps instead of silently returning a future sample (Codex P1).
+                    return None
+                u = (target_ns - prev_sample[0]) / float(span)
+                return (
+                    prev_sample[1][0] + u * (sample[1][0] - prev_sample[1][0]),
+                    prev_sample[1][1] + u * (sample[1][1] - prev_sample[1][1]),
+                    prev_sample[1][2] + u * (sample[1][2] - prev_sample[1][2]),
+                )
+            prev_sample = sample
+        return self._imu_buffer[-1][1]
+
+    def _step_imu_state(
+        self,
+        pos: tuple[float, float, float],
+        rot: tuple[float, float, float, float],
+        v_world: tuple[float, float, float],
+        gyro_lidar: tuple[float, float, float],
+        dt_s: float,
+    ) -> tuple[tuple[float, float, float], tuple[float, float, float, float], tuple[float, float, float]]:
+        omega_lidar = (
+            gyro_lidar[0] - self._gyro_bias_lidar[0],
+            gyro_lidar[1] - self._gyro_bias_lidar[1],
+            gyro_lidar[2] - self._gyro_bias_lidar[2],
+        )
+        omega_base = rotate_vector(self._base_to_lidar_rotation, omega_lidar)
+        dq = quaternion_from_rotvec(omega_base, dt_s)
+        new_rot = quaternion_multiply(rot, dq)
+        new_pos = (
+            pos[0] + v_world[0] * dt_s,
+            pos[1] + v_world[1] * dt_s,
+            pos[2] + v_world[2] * dt_s,
+        )
+        return new_pos, new_rot, omega_base
+
+    def _replay_from_anchor(
+        self,
+        anchor_ns: int,
+        anchor_pos: tuple[float, float, float],
+        anchor_rot: tuple[float, float, float, float],
+        v_world: tuple[float, float, float],
+    ) -> tuple[int, tuple[float, float, float], tuple[float, float, float, float], tuple[float, float, float]]:
+        cur_ns = anchor_ns
+        cur_pos = anchor_pos
+        cur_rot = anchor_rot
+        # Seed angular rate from current anchor (never stale pre-dropout _last_omega_base!).
+        cur_omega = self._anchor_omega_base
+        for sample_ns, gyro in self._imu_buffer:
+            if sample_ns <= cur_ns:
+                continue
+            if sample_ns - anchor_ns > self._max_imu_extrapolation_ns:
+                break
+            dt_ns = sample_ns - cur_ns
+            if dt_ns > 50_000_000:
+                # Gap between adjacent IMU samples > 50 ms: stop replaying cleanly.
+                break
+            cur_pos, cur_rot, cur_omega = self._step_imu_state(
+                cur_pos, cur_rot, v_world, gyro, dt_ns * 1.0e-9
+            )
+            cur_ns = sample_ns
+        return cur_ns, cur_pos, cur_rot, cur_omega
+
+    def _publish_state(
+        self,
+        stamp_ns: int,
+        target_pos: tuple[float, float, float],
+        target_rot: tuple[float, float, float, float],
+        v_world: tuple[float, float, float],
+        omega_z: float,
+        pose_cov,
+        has_source_twist: bool,
+        force_immediate: bool = False,
+    ) -> None:
+        # Strict single monotonic publication gate for BOTH /odom and odom->base_link TF!
+        if stamp_ns <= self._last_pub_stamp_ns:
+            return
+
+        if (
+            self._pub_translation is None
+            or self._pub_rotation is None
+            or self._last_pub_stamp_ns <= 0
+            or force_immediate
+        ):
+            pub_pos = target_pos
+            pub_rot = target_rot
+        else:
+            dt_pub_s = max(0.0, (stamp_ns - self._last_pub_stamp_ns) * 1.0e-9)
+            # Advance previous published pose smoothly by world velocity + blend residual
+            # so delayed FAST-LIO corrections cannot create multi-m/s TF velocity spikes.
+            pred_pos = (
+                self._pub_translation[0] + v_world[0] * dt_pub_s,
+                self._pub_translation[1] + v_world[1] * dt_pub_s,
+                self._pub_translation[2] + v_world[2] * dt_pub_s,
+            )
+            err = math.sqrt(
+                (target_pos[0] - pred_pos[0]) ** 2
+                + (target_pos[1] - pred_pos[1]) ** 2
+                + (target_pos[2] - pred_pos[2]) ** 2
+            )
+            if err > 0.25 or dt_pub_s > 0.20:
+                pub_pos = target_pos
+                pub_rot = target_rot
+            else:
+                alpha = 1.0 - math.exp(-dt_pub_s / self._correction_blend_tau_s)
+                # Slew-limit residual correction speed (<= 0.50 m/s) so a 0.20 m anchor residual
+                # never causes a multi-m/s apparent TF velocity spike (Codex P1!).
+                corr_x = alpha * (target_pos[0] - pred_pos[0])
+                corr_y = alpha * (target_pos[1] - pred_pos[1])
+                corr_z = alpha * (target_pos[2] - pred_pos[2])
+                corr_norm = math.sqrt(corr_x * corr_x + corr_y * corr_y + corr_z * corr_z)
+                max_corr = 0.50 * dt_pub_s
+                if corr_norm > max_corr and corr_norm > 1.0e-9:
+                    scale = max_corr / corr_norm
+                    corr_x *= scale
+                    corr_y *= scale
+                    corr_z *= scale
+                pub_pos = (
+                    pred_pos[0] + corr_x,
+                    pred_pos[1] + corr_y,
+                    pred_pos[2] + corr_z,
+                )
+                # Gyro-propagate previous published orientation before blending residual so
+                # high-rate chassis spin (e.g. 6-8 rad/s) suffers ZERO steady-state yaw lag!
+                pred_rot = quaternion_multiply(
+                    self._pub_rotation,
+                    quaternion_from_rotvec(self._last_omega_base, dt_pub_s),
+                )
+                pub_rot = quaternion_slerp(pred_rot, target_rot, alpha)
+
+        self._pub_translation = pub_pos
+        self._pub_rotation = pub_rot
+        self._last_pub_stamp_ns = stamp_ns
+
+        # Express inertial world velocity in the instantaneous base_link frame.
+        v_base = rotate_vector(quaternion_conjugate(pub_rot), v_world)
+        stamp_msg = ns_to_stamp(stamp_ns)
+
+        output = Odometry()
+        output.header.stamp = stamp_msg
+        output.header.frame_id = self._odom_frame
+        output.child_frame_id = self._base_frame
+        output.pose.pose.position.x = pub_pos[0]
+        output.pose.pose.position.y = pub_pos[1]
+        output.pose.pose.position.z = pub_pos[2]
+        output.pose.pose.orientation.x = pub_rot[0]
+        output.pose.pose.orientation.y = pub_rot[1]
+        output.pose.pose.orientation.z = pub_rot[2]
+        output.pose.pose.orientation.w = pub_rot[3]
+        if pose_cov is not None:
+            output.pose.covariance = pose_cov
+        output.twist.twist.linear.x = v_base[0]
+        output.twist.twist.linear.y = v_base[1]
+        output.twist.twist.angular.z = omega_z
+        output.twist.covariance[0] = 0.02 if has_source_twist else 0.04
+        output.twist.covariance[7] = 0.02 if has_source_twist else 0.04
+        output.twist.covariance[35] = 0.012 if self._imu_enabled else (0.015 if has_source_twist else 0.03)
+        self._publisher.publish(output)
+
+        transform = TransformStamped()
+        transform.header = output.header
+        transform.child_frame_id = self._base_frame
+        transform.transform.translation.x = pub_pos[0]
+        transform.transform.translation.y = pub_pos[1]
+        transform.transform.translation.z = pub_pos[2]
+        transform.transform.rotation = output.pose.pose.orientation
+        self._tf_broadcaster.sendTransform(transform)
+
     def _odom_callback(self, source: Odometry) -> None:
         if (
             source.header.frame_id != self._source_world_frame
@@ -267,23 +514,20 @@ class FastlioOdomAdapter(Node):
                 f"{self._source_world_frame}->{self._source_body_frame}"
             )
 
-        stamp = source.header.stamp.sec + source.header.stamp.nanosec * 1.0e-9
-        if stamp <= 0.0:
+        stamp_ns = stamp_to_ns(source.header.stamp)
+        if stamp_ns <= 0:
             self.get_logger().warning(
                 "Ignoring FAST-LIO odometry with a non-positive timestamp",
                 throttle_duration_sec=2.0,
             )
             return
-        if self._previous_stamp is not None and stamp <= self._previous_stamp:
-            if self._previous_stamp - stamp > 1.0:
+        if self._previous_stamp_ns is not None and stamp_ns <= self._previous_stamp_ns:
+            if self._previous_stamp_ns - stamp_ns > NS_PER_SEC:
                 self.get_logger().warning(
-                    "FAST-LIO timestamp stepped backward; resetting velocity differentiation state",
+                    "FAST-LIO timestamp stepped backward; resetting full estimator state",
                     throttle_duration_sec=2.0,
                 )
-                self._previous_stamp = None
-                self._previous_translation = None
-                self._previous_rotation = None
-                self._filtered_twist = [0.0, 0.0, 0.0]
+                self._reset_estimator_state()
             else:
                 self.get_logger().warning(
                     "Ignoring FAST-LIO odometry with a non-increasing timestamp",
@@ -315,58 +559,74 @@ class FastlioOdomAdapter(Node):
             self._body_to_base[1],
         )
 
-        output = Odometry()
-        output.header.stamp = source.header.stamp
-        output.header.frame_id = self._odom_frame
-        output.child_frame_id = self._base_frame
-        output.pose.pose.position.x = base_translation[0]
-        output.pose.pose.position.y = base_translation[1]
-        output.pose.pose.position.z = base_translation[2]
-        output.pose.pose.orientation.x = base_rotation[0]
-        output.pose.pose.orientation.y = base_rotation[1]
-        output.pose.pose.orientation.z = base_rotation[2]
-        output.pose.pose.orientation.w = base_rotation[3]
-        output.pose.covariance = source.pose.covariance
-
-        self._update_velocity(stamp, base_translation, base_rotation, source)
-        output.twist.twist.linear.x = self._filtered_twist[0]
-        output.twist.twist.linear.y = self._filtered_twist[1]
-        output.twist.twist.angular.z = self._filtered_twist[2]
-        output.twist.covariance[0] = 0.02 if self._has_source_twist(source) else 0.04
-        output.twist.covariance[7] = 0.02 if self._has_source_twist(source) else 0.04
-        output.twist.covariance[35] = 0.015 if self._has_source_twist(source) else 0.03
-
-        self._publisher.publish(output)
-        transform = TransformStamped()
-        transform.header = output.header
-        transform.child_frame_id = self._base_frame
-        transform.transform.translation.x = base_translation[0]
-        transform.transform.translation.y = base_translation[1]
-        transform.transform.translation.z = base_translation[2]
-        transform.transform.rotation = output.pose.pose.orientation
-        self._tf_broadcaster.sendTransform(transform)
+        self._update_velocity(stamp_ns, base_translation, base_rotation, source)
         self._last_source_at = time.monotonic()
 
-        # Refresh high-rate IMU forward-propagation anchor & online gyro bias estimate.
-        self._anchor_stamp = stamp
-        self._prop_stamp = stamp
-        self._prop_translation = base_translation
-        self._prop_rotation = base_rotation
-        self._anchor_v_base = (self._filtered_twist[0], self._filtered_twist[1], 0.0)
-        self._anchor_pose_cov = source.pose.covariance
-        self._anchor_has_twist = self._has_source_twist(source)
-        self._last_pub_stamp = max(self._last_pub_stamp, stamp)
-        if self._anchor_has_twist and self._last_imu_gyro is not None:
+        has_twist = self._has_source_twist(source)
+        v_world = (
+            self._filtered_twist_world[0],
+            self._filtered_twist_world[1],
+            self._filtered_twist_world[2],
+        )
+
+        # Timestamp-aligned gyro bias update at t_anchor_ns (gated on low angular acceleration).
+        if has_twist and self._imu_enabled:
             omega_body = (
                 float(source.twist.twist.angular.x),
                 float(source.twist.twist.angular.y),
                 float(source.twist.twist.angular.z),
             )
             omega_lidar_ref = rotate_vector(self._lidar_to_body_rotation, omega_body)
-            for i in range(3):
-                err = self._last_imu_gyro[i] - omega_lidar_ref[i]
-                if abs(err) < 0.5:
-                    self._gyro_bias_lidar[i] = 0.85 * self._gyro_bias_lidar[i] + 0.15 * err
+            imu_at_anchor = self._interpolate_imu_gyro(stamp_ns)
+            steady_spin = (
+                self._prev_anchor_omega_lidar is not None
+                and max(
+                    abs(omega_lidar_ref[i] - self._prev_anchor_omega_lidar[i]) for i in range(3)
+                ) < 0.25
+            )
+            self._prev_anchor_omega_lidar = omega_lidar_ref
+            if imu_at_anchor is not None and steady_spin:
+                for i in range(3):
+                    err = imu_at_anchor[i] - omega_lidar_ref[i]
+                    if abs(err) < 0.35:
+                        self._gyro_bias_lidar[i] = 0.90 * self._gyro_bias_lidar[i] + 0.10 * err
+
+        # Update anchor & replay buffered IMU samples forward from t_anchor_ns to latest IMU time!
+        self._anchor_stamp_ns = stamp_ns
+        self._anchor_v_world = v_world
+        self._anchor_pose_cov = source.pose.covariance
+        self._anchor_has_twist = has_twist
+
+        if self._imu_enabled and self._imu_buffer:
+            prop_ns, prop_pos, prop_rot, prop_omega = self._replay_from_anchor(
+                stamp_ns, base_translation, base_rotation, v_world
+            )
+            self._prop_stamp_ns = prop_ns
+            self._prop_translation = prop_pos
+            self._prop_rotation = prop_rot
+            self._last_omega_base = prop_omega
+            # Prune IMU samples older than 1.0 s before the anchor.
+            cutoff_ns = stamp_ns - NS_PER_SEC
+            while self._imu_buffer and self._imu_buffer[0][0] < cutoff_ns:
+                self._imu_buffer.popleft()
+            # Publish ONLY if the replayed state advances time strictly past _last_pub_stamp_ns.
+            if prop_ns > self._last_pub_stamp_ns:
+                self._publish_state(
+                    prop_ns, prop_pos, prop_rot, v_world, prop_omega[2],
+                    self._anchor_pose_cov, has_twist,
+                    force_immediate=(self._last_pub_stamp_ns == 0),
+                )
+                self._next_pub_target_ns = prop_ns + self._imu_period_ns
+        else:
+            self._prop_stamp_ns = stamp_ns
+            self._prop_translation = base_translation
+            self._prop_rotation = base_rotation
+            self._last_omega_base = (0.0, 0.0, self._filtered_wz)
+            self._publish_state(
+                stamp_ns, base_translation, base_rotation, v_world, self._filtered_wz,
+                source.pose.covariance, has_twist, force_immediate=True,
+            )
+            self._next_pub_target_ns = stamp_ns + self._imu_period_ns
 
     def _imu_callback(self, msg: Imu) -> None:
         gx = float(msg.angular_velocity.x)
@@ -374,74 +634,52 @@ class FastlioOdomAdapter(Node):
         gz = float(msg.angular_velocity.z)
         if not (math.isfinite(gx) and math.isfinite(gy) and math.isfinite(gz)):
             return
-        self._last_imu_gyro = (gx, gy, gz)
+        stamp_ns = stamp_to_ns(msg.header.stamp)
+        if stamp_ns <= 0:
+            return
+        if self._imu_buffer and stamp_ns <= self._imu_buffer[-1][0]:
+            # Never let a single late out-of-order IMU packet wipe the monotonic TF watermark
+            # or full estimator state (Codex P1); full clock-reset is owned by _odom_callback.
+            return
+        gyro = (gx, gy, gz)
+        self._imu_buffer.append((stamp_ns, gyro))
+
         if (
-            self._anchor_stamp is None
-            or self._prop_stamp is None
+            self._anchor_stamp_ns is None
+            or self._prop_stamp_ns is None
             or self._prop_translation is None
             or self._prop_rotation is None
         ):
             return
-        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1.0e-9
-        if stamp <= self._prop_stamp or stamp <= self._last_pub_stamp:
+        if stamp_ns <= self._prop_stamp_ns:
             return
-        if stamp - self._anchor_stamp > self._max_imu_extrapolation_s:
+        if stamp_ns - self._anchor_stamp_ns > self._max_imu_extrapolation_ns:
             return
-        dt = stamp - self._prop_stamp
-        if dt > 0.05:
+        dt_ns = stamp_ns - self._prop_stamp_ns
+        if dt_ns > 50_000_000:
+            # Adjacent IMU dropout > 50 ms: do not extrapolate blindly.
             return
 
-        omega_lidar = (
-            gx - self._gyro_bias_lidar[0],
-            gy - self._gyro_bias_lidar[1],
-            gz - self._gyro_bias_lidar[2],
+        new_pos, new_rot, omega_base = self._step_imu_state(
+            self._prop_translation, self._prop_rotation,
+            self._anchor_v_world, gyro, dt_ns * 1.0e-9,
         )
-        omega_base = rotate_vector(self._base_to_lidar_rotation, omega_lidar)
-        dq = quaternion_from_rotvec(omega_base, dt)
-        new_rot = quaternion_multiply(self._prop_rotation, dq)
-        v_world = rotate_vector(self._prop_rotation, self._anchor_v_base)
-        new_pos = (
-            self._prop_translation[0] + v_world[0] * dt,
-            self._prop_translation[1] + v_world[1] * dt,
-            self._prop_translation[2] + v_world[2] * dt,
-        )
-        self._prop_stamp = stamp
+        self._prop_stamp_ns = stamp_ns
         self._prop_translation = new_pos
         self._prop_rotation = new_rot
+        self._last_omega_base = omega_base
 
-        if stamp - self._last_pub_stamp < self._imu_min_period_s:
+        # Phase-preserving 100 Hz schedule (with 1.5 ms jitter tolerance so 200 Hz IMU doesn't skip to 15 ms).
+        if self._next_pub_target_ns > 0 and stamp_ns + 1_500_000 < self._next_pub_target_ns:
             return
-        self._last_pub_stamp = stamp
-
-        output = Odometry()
-        output.header.stamp = msg.header.stamp
-        output.header.frame_id = self._odom_frame
-        output.child_frame_id = self._base_frame
-        output.pose.pose.position.x = new_pos[0]
-        output.pose.pose.position.y = new_pos[1]
-        output.pose.pose.position.z = new_pos[2]
-        output.pose.pose.orientation.x = new_rot[0]
-        output.pose.pose.orientation.y = new_rot[1]
-        output.pose.pose.orientation.z = new_rot[2]
-        output.pose.pose.orientation.w = new_rot[3]
-        if self._anchor_pose_cov is not None:
-            output.pose.covariance = self._anchor_pose_cov
-        output.twist.twist.linear.x = self._anchor_v_base[0]
-        output.twist.twist.linear.y = self._anchor_v_base[1]
-        output.twist.twist.angular.z = omega_base[2]
-        output.twist.covariance[0] = 0.02 if self._anchor_has_twist else 0.04
-        output.twist.covariance[7] = 0.02 if self._anchor_has_twist else 0.04
-        output.twist.covariance[35] = 0.012
-        self._publisher.publish(output)
-
-        transform = TransformStamped()
-        transform.header = output.header
-        transform.child_frame_id = self._base_frame
-        transform.transform.translation.x = new_pos[0]
-        transform.transform.translation.y = new_pos[1]
-        transform.transform.translation.z = new_pos[2]
-        transform.transform.rotation = output.pose.pose.orientation
-        self._tf_broadcaster.sendTransform(transform)
+        self._publish_state(
+            stamp_ns, new_pos, new_rot, self._anchor_v_world, omega_base[2],
+            self._anchor_pose_cov, self._anchor_has_twist,
+        )
+        if self._next_pub_target_ns <= 0 or stamp_ns - self._next_pub_target_ns > 2 * self._imu_period_ns:
+            self._next_pub_target_ns = stamp_ns + self._imu_period_ns
+        else:
+            self._next_pub_target_ns += self._imu_period_ns
 
     @staticmethod
     def _has_source_twist(source: Odometry) -> bool:
@@ -456,16 +694,16 @@ class FastlioOdomAdapter(Node):
 
     def _update_velocity(
         self,
-        stamp: float,
+        stamp_ns: int,
         translation: tuple[float, float, float],
         rotation: tuple[float, float, float, float],
         source: Odometry,
     ) -> None:
         if self._has_source_twist(source):
             # Transform FAST-LIO's EKF body linear velocity and IMU gyro rate
-            # directly into base_link using exact rigid-body kinematics:
-            #   v_base = R_{base,body} * (v_body + omega_body x r_{body->base})
-            #   omega_base = R_{base,body} * omega_body
+            # directly into base_link using exact rigid-body kinematics, then
+            # store in the inertial odom frame so constant-velocity propagation
+            # introduces zero fictitious v x omega drift during chassis spin.
             v_body = (
                 float(source.twist.twist.linear.x),
                 float(source.twist.twist.linear.y),
@@ -482,31 +720,36 @@ class FastlioOdomAdapter(Node):
                 (v_body[0] + lever_term[0], v_body[1] + lever_term[1], v_body[2] + lever_term[2]),
             )
             omega_base = rotate_vector(self._base_to_body[1], omega_body)
-            self._filtered_twist = [v_base[0], v_base[1], omega_base[2]]
+            v_world = rotate_vector(rotation, (v_base[0], v_base[1], 0.0))
+            self._filtered_twist_world = [v_world[0], v_world[1], v_world[2]]
+            self._filtered_wz = omega_base[2]
+            self._anchor_omega_base = omega_base
         elif (
-            self._previous_stamp is not None
+            self._previous_stamp_ns is not None
             and self._previous_translation is not None
             and self._previous_rotation is not None
         ):
-            dt = stamp - self._previous_stamp
+            dt = (stamp_ns - self._previous_stamp_ns) * 1.0e-9
             if 0.02 <= dt <= 0.5:
                 world_velocity = tuple(
                     (current - previous) / dt
                     for current, previous in zip(translation, self._previous_translation)
                 )
-                body_velocity = rotate_vector(quaternion_conjugate(rotation), world_velocity)
                 angular_z = wrap_angle(
                     quaternion_yaw(rotation) - quaternion_yaw(self._previous_rotation)
                 ) / dt
                 alpha = self._velocity_filter_alpha
-                measurements = (body_velocity[0], body_velocity[1], angular_z)
-                self._filtered_twist = [
-                    alpha * measurement + (1.0 - alpha) * previous
-                    for measurement, previous in zip(measurements, self._filtered_twist)
+                self._filtered_twist_world = [
+                    alpha * meas + (1.0 - alpha) * prev
+                    for meas, prev in zip(world_velocity, self._filtered_twist_world)
                 ]
+                self._filtered_wz = alpha * angular_z + (1.0 - alpha) * self._filtered_wz
+                self._anchor_omega_base = (0.0, 0.0, self._filtered_wz)
             elif dt > 0.5:
-                self._filtered_twist = [0.0, 0.0, 0.0]
-        self._previous_stamp = stamp
+                self._filtered_twist_world = [0.0, 0.0, 0.0]
+                self._filtered_wz = 0.0
+                self._anchor_omega_base = (0.0, 0.0, 0.0)
+        self._previous_stamp_ns = stamp_ns
         self._previous_translation = translation
         self._previous_rotation = rotation
 
@@ -521,8 +764,13 @@ class FastlioOdomAdapter(Node):
             return
         timeout = float(self.get_parameter("stale_timeout_s").value)
         if now - self._last_source_at > timeout:
-            raise RuntimeError(
-                f"FAST-LIO odometry has been stale for more than {timeout:.1f} seconds"
+            # Stay alive on transient FAST-LIO stalls mid-match instead of triggering
+            # on_exit=Shutdown across Nav2, decision, and bridge; navigation_guard already
+            # halts autonomous motion at 0.60 s (fixes Claude P1 #3!).
+            self.get_logger().error(
+                f"FAST-LIO odometry has been stale for {now - self._last_source_at:.2f} s "
+                f"(> {timeout:.1f} s); waiting for recovery (navigation_guard holds motion)",
+                throttle_duration_sec=2.0,
             )
 
 

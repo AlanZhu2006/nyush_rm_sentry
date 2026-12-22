@@ -74,7 +74,10 @@ def generate_launch_description():
         DeclareLaunchArgument('use_rviz', default_value='false'),
         OpaqueFunction(function=_navigation, condition=IfCondition(navigation)),
         Node(package='mid360_nav_bringup', executable='dynamic_obstacle_node', output='screen',
-             parameters=[clock, {'map_path': LaunchConfiguration('pcd_map')}],
+             parameters=[clock, {
+                 'map_path': LaunchConfiguration('pcd_map'),
+                 'min_publish_speed': 0.25,
+             }],
              condition=IfCondition(LaunchConfiguration('enable_dynamic_tracker'))),
         Node(package='sentry_decision', executable='sentry_decision_node', output='screen',
              parameters=[clock, {

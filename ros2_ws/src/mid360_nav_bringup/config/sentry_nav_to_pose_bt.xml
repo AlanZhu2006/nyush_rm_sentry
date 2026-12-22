@@ -1,7 +1,10 @@
 <!--
   Omni-directional sentry Behavior Tree:
-  - Checks path validity at 2 Hz and replans every 1 s, on goal update, or
-    immediately when the active global path becomes invalid.
+  - Checks path validity at 2 Hz and keeps a valid committed path for 3 s
+    (replanning immediately on goal update or path invalidation) to avoid
+    unnecessary 1 Hz path replacements that lock in transient sways.
+  - Uses explicit 500 ms service timeout on ClearEntireCostmap so clearing
+    never aborts a goal during a 10 Hz costmap update lock.
   - Uses omni-friendly recoveries (costmap clearing + short wait) instead of
     diff-drive BackUp/Spin behaviors.
 -->
@@ -14,7 +17,7 @@
             <Fallback name="ReplanPeriodicallyOrOnInvalid">
               <ReactiveSequence name="KeepValidFreshPath">
                 <Inverter>
-                  <PathExpiringTimer seconds="1" path="{path}"/>
+                  <PathExpiringTimer seconds="3" path="{path}"/>
                 </Inverter>
                 <Inverter>
                   <GlobalUpdatedGoal/>
@@ -23,24 +26,24 @@
               </ReactiveSequence>
               <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
             </Fallback>
-            <ClearEntireCostmap name="ClearGlobalCostmap-Context" service_name="global_costmap/clear_entirely_global_costmap"/>
+            <ClearEntireCostmap name="ClearGlobalCostmap-Context" service_name="global_costmap/clear_entirely_global_costmap" server_timeout="500"/>
           </RecoveryNode>
         </RateController>
         <RecoveryNode number_of_retries="1" name="FollowPath">
           <FollowPath path="{path}" controller_id="FollowPath"/>
-          <ClearEntireCostmap name="ClearLocalCostmap-Context" service_name="local_costmap/clear_entirely_local_costmap"/>
+          <ClearEntireCostmap name="ClearLocalCostmap-Context" service_name="local_costmap/clear_entirely_local_costmap" server_timeout="500"/>
         </RecoveryNode>
       </PipelineSequence>
       <ReactiveFallback name="RecoveryFallback">
         <GoalUpdated/>
         <RoundRobin name="RecoveryActions">
           <Sequence name="ClearingActions">
-            <ClearEntireCostmap name="ClearLocalCostmap-Subtree" service_name="local_costmap/clear_entirely_local_costmap"/>
-            <ClearEntireCostmap name="ClearGlobalCostmap-Subtree" service_name="global_costmap/clear_entirely_global_costmap"/>
+            <ClearEntireCostmap name="ClearLocalCostmap-Subtree" service_name="local_costmap/clear_entirely_local_costmap" server_timeout="500"/>
+            <ClearEntireCostmap name="ClearGlobalCostmap-Subtree" service_name="global_costmap/clear_entirely_global_costmap" server_timeout="500"/>
           </Sequence>
           <Wait wait_duration="1"/>
           <Sequence name="SecondClearAndPause">
-            <ClearEntireCostmap name="ClearLocalCostmap-Retry" service_name="local_costmap/clear_entirely_local_costmap"/>
+            <ClearEntireCostmap name="ClearLocalCostmap-Retry" service_name="local_costmap/clear_entirely_local_costmap" server_timeout="500"/>
             <Wait wait_duration="2"/>
           </Sequence>
         </RoundRobin>

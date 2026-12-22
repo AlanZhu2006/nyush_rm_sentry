@@ -133,7 +133,11 @@ public:
       }));
     subs_.push_back(create_subscription<Cloud>("/lidar/points_secondary", sensor,
       [this](const Cloud &msg) {
-        inputs_.secondary_stamp_s = SampleTime(msg.header.stamp, config_.data_timeout_s);
+        // Ignore empty keepalive clouds emitted during primary-only fallback so the 1.0 m/s
+        // single-LiDAR speed cap activates truthfully (fixes Codex P1!).
+        if (static_cast<std::size_t>(msg.width) * msg.height > 0u) {
+          inputs_.secondary_stamp_s = SampleTime(msg.header.stamp, config_.data_timeout_s);
+        }
       }));
     subs_.push_back(create_subscription<String>("/referee/state", 10, [this](const String &msg) {
       if (!engine_.ObserveRefereePacket(msg.data, SteadySeconds())) {

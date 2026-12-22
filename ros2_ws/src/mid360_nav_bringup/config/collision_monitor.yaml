@@ -42,7 +42,9 @@ collision_monitor:
     observation_sources: ["pointcloud"]
     pointcloud:
       type: "pointcloud"
-      topic: "/lidar/points_fused"
+      # Use ground-segmented non-ground cloud (base_link) so 20 deg RMUC ramps do not
+      # falsely trip obstacle braking above min_height (fixes Claude P2 #10).
+      topic: "/perception/non_ground"
       min_height: 0.10
       max_height: 0.65
       enabled: true

@@ -42,8 +42,9 @@ class NavigationGuard(Node):
         cmd_vel_in = str(
             self.declare_parameter('cmd_vel_in_topic', '/cmd_vel_nav_smoothed').value
         )
-        self._freshness = {'odometry': (0, 0.0), 'scan': (0, 0.0)}
-        if self.declare_parameter('require_dual_lidar', False).value:
+        require_dual = bool(self.declare_parameter('require_dual_lidar', False).value)
+        self._freshness = {'odometry': (0, 0.0)} if require_dual else {'odometry': (0, 0.0), 'scan': (0, 0.0)}
+        if require_dual:
             dual_topics = (
                 ('/lidar/points_fused', '/lidar/points_primary')
                 if allow_fallback
@@ -64,6 +65,8 @@ class NavigationGuard(Node):
         self._pending_cancel = set()
         self._cancel_attempts = {name: 0 for name in NAVIGATION_ACTIONS}
         self._cancel_requests = {}
+        self._cancel_request_started = {}
+        self._cancel_request_timeout_s = 2.0
         self._canceling = {name: set() for name in NAVIGATION_ACTIONS}
         for name in NAVIGATION_ACTIONS:
             self.create_subscription(
@@ -81,10 +84,11 @@ class NavigationGuard(Node):
             Odometry, '/odom', lambda msg: self._observe('odometry', msg.header.stamp),
             qos_profile_sensor_data,
         )
-        self.create_subscription(
-            LaserScan, '/scan', lambda msg: self._observe('scan', msg.header.stamp),
-            qos_profile_sensor_data,
-        )
+        if not require_dual:
+            self.create_subscription(
+                LaserScan, '/scan', lambda msg: self._observe('scan', msg.header.stamp),
+                qos_profile_sensor_data,
+            )
         self.create_subscription(Twist, cmd_vel_in, self._on_velocity, 1)
         self.create_timer(0.05, self._check_motion, clock=Clock(clock_type=ClockType.STEADY_TIME))
         self.create_timer(0.5, self._cancel_goals, clock=Clock(clock_type=ClockType.STEADY_TIME))
@@ -214,13 +218,30 @@ class NavigationGuard(Node):
         self._interrupted_goals[name].difference_update(finished)
 
     def _cancel_goals(self):
+        now = time.monotonic()
         for name in list(self._pending_cancel):
-            if not any(state in ACTIVE_GOAL_STATES for state in self._goal_states[name].values()):
+            active_ids = [
+                goal_id for goal_id, state in self._goal_states[name].items()
+                if state in ACTIVE_GOAL_STATES and goal_id not in self._canceling[name]
+            ]
+            if not active_ids:
                 self._pending_cancel.discard(name)
                 continue
             client = self._cancel_clients[name]
             if name in self._cancel_requests:
-                continue
+                started = self._cancel_request_started.get(name, now)
+                if now - started < self._cancel_request_timeout_s:
+                    continue
+                self.get_logger().warning(
+                    f'{name} cancel request timed out after {self._cancel_request_timeout_s:.1f}s; retrying',
+                    throttle_duration_sec=2.0,
+                )
+                self._cancel_requests.pop(name, None)
+                self._cancel_request_started.pop(name, None)
+                self._cancel_attempts[name] += 1
+                if self._cancel_attempts[name] >= MAX_CANCEL_ATTEMPTS:
+                    self._pending_cancel.discard(name)
+                    continue
             if not client.service_is_ready():
                 self._cancel_attempts[name] += 1
                 if self._cancel_attempts[name] >= MAX_CANCEL_ATTEMPTS:
@@ -230,12 +251,24 @@ class NavigationGuard(Node):
                     )
                     self._pending_cancel.discard(name)
                 continue
-            future = client.call_async(CancelGoal.Request())
+            # Cancel a specific interrupted goal UUID rather than a blank wildcard request
+            # so a late cancel response can never kill a newly accepted goal (Codex P1!).
+            target_id = active_ids[0]
+            req = CancelGoal.Request()
+            req.goal_info.goal_id.uuid = list(target_id)
+            future = client.call_async(req)
             self._cancel_requests[name] = future
-            future.add_done_callback(lambda result, name=name: self._cancel_response(name, result))
+            self._cancel_request_started[name] = now
+            future.add_done_callback(
+                lambda result, name=name, fut=future: self._cancel_response(name, fut, result)
+            )
 
-    def _cancel_response(self, name, future):
-        self._cancel_requests.pop(name, None)
+    def _cancel_response(self, name, expected_future, future):
+        if self._cancel_requests.get(name) is expected_future:
+            self._cancel_requests.pop(name, None)
+            self._cancel_request_started.pop(name, None)
+        else:
+            return
         try:
             result = future.result()
         except Exception as error:
@@ -261,15 +294,18 @@ class NavigationGuard(Node):
             if self._cancel_attempts[name] >= MAX_CANCEL_ATTEMPTS:
                 self._pending_cancel.discard(name)
             return
-        self._pending_cancel.discard(name)
         for goal in result.goals_canceling:
             goal_id = bytes(goal.goal_id.uuid)
             if self._goal_states[name].get(goal_id) not in TERMINAL_GOAL_STATES:
                 self._interrupted_goals[name].add(goal_id)
                 self._canceling[name].add(goal_id)
-        if (self._manual_override or self._emergency_stop) and any(
-                state in ACTIVE_GOAL_STATES and goal_id not in self._canceling[name]
-                for goal_id, state in self._goal_states[name].items()):
+        remaining_uncanceled = any(
+            state in ACTIVE_GOAL_STATES and goal_id not in self._canceling[name]
+            for goal_id, state in self._goal_states[name].items()
+        )
+        if not remaining_uncanceled:
+            self._pending_cancel.discard(name)
+        elif self._manual_override or self._emergency_stop or not self._localized:
             self._pending_cancel.add(name)
 
 

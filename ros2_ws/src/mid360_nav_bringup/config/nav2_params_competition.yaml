@@ -54,7 +54,7 @@ bt_navigator:
     robot_base_frame: base_link
     odom_topic: /odom
     bt_loop_duration: 10
-    default_server_timeout: 20
+    default_server_timeout: 150
     wait_for_service_timeout: 1000
     # Replan at 1 Hz or immediately if the global path becomes invalid;
     # overridden to mid360_nav_bringup/config/sentry_nav_to_pose_bt.xml by navigation_icp.launch.py.
@@ -124,7 +124,7 @@ controller_server:
     # /wheel/odom remains available for diagnostics only.
     odom_topic: /odom
     controller_frequency: 50.0
-    min_x_velocity_threshold: 0.02
+    min_x_velocity_threshold: 0.01
     min_y_velocity_threshold: 0.01
     min_theta_velocity_threshold: 0.05
     failure_tolerance: 0.3
@@ -185,7 +185,9 @@ local_costmap:
         z_resolution: 0.10
         z_voxels: 16
         max_obstacle_height: 1.00
-        mark_threshold: 1
+        # Humble VoxelGrid marks a column iff marked_bits > mark_threshold; 0 means >= 1 voxel
+        # so thin obstacles and single-LiDAR /scan rays are never dropped (fixes Codex P1).
+        mark_threshold: 0
         observation_sources: scan
         scan:
           topic: /scan
@@ -354,8 +356,8 @@ global_costmap:
           obstacle_min_range: 0.25
       inflation_layer:
         plugin: nav2_costmap_2d::InflationLayer
-        cost_scaling_factor: 10.0
-        inflation_radius: 0.40
+        cost_scaling_factor: 5.0
+        inflation_radius: 0.55
       always_send_full_costmap: false
   global_costmap_client:
     ros__parameters:
