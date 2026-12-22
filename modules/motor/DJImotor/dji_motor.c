@@ -143,6 +143,7 @@ static void DecodeDJIMotor(CANInstance *_instance)
 
     DaemonReload(motor->daemon);
     motor->dt = DWT_GetDeltaT(&motor->feed_cnt);
+    motor->rx_seq++;
 
     // 解析数据并对电流和速度进行滤波,电机的反馈报文具体格式见电机说明手册
     measure->last_ecd = measure->ecd;
@@ -172,7 +173,18 @@ static void DJIMotorLostCallback(void *motor_ptr)
 // 电机初始化,返回一个电机实例
 DJIMotorInstance *DJIMotorInit(Motor_Init_Config_s *config)
 {
+    if (config == NULL || idx >= DJI_MOTOR_CNT)
+    {
+        LOGERROR("[dji_motor] motor instance limit reached (%u/%u).", (unsigned int)idx, (unsigned int)DJI_MOTOR_CNT);
+        return NULL;
+    }
+
     DJIMotorInstance *instance = (DJIMotorInstance *)malloc(sizeof(DJIMotorInstance));
+    if (instance == NULL)
+    {
+        LOGERROR("[dji_motor] malloc failed for motor id [%u].", (unsigned int)config->can_init_config.tx_id);
+        return NULL;
+    }
     memset(instance, 0, sizeof(DJIMotorInstance));
 
     // motor basic setting 电机基本设置

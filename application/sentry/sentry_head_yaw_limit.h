@@ -56,11 +56,12 @@ static inline float SentryYawRelativeDeg(uint16_t ecd, uint16_t right_ecd)
     return (float)delta * (360.0f / 8192.0f);
 }
 
-/** Limit a logical rate. left_travel_deg already excludes the inward left guard. */
-static inline SentryYawLimitResult_s SentryYawLimitStep(
+/** Limit a logical rate with an explicit max rate in mrad/s. */
+static inline SentryYawLimitResult_s SentryYawLimitStepBounded(
     uint16_t ecd, uint16_t right_ecd, float current_total_deg,
     float previous_target_deg, float logical_rate_mrad_s, int8_t command_sign,
-    float left_travel_deg, float right_guard_deg, float dt_s, uint8_t active)
+    float left_travel_deg, float right_guard_deg, float dt_s, uint8_t active,
+    float max_rate_mrad_s)
 {
     SentryYawLimitResult_s result = {
         .target_deg = current_total_deg,
@@ -72,7 +73,8 @@ static inline SentryYawLimitResult_s SentryYawLimitStep(
     if (!isfinite(relative) || !isfinite(current_total_deg) ||
         !isfinite(previous_target_deg) || !isfinite(logical_rate_mrad_s) ||
         !isfinite(left_travel_deg) || !isfinite(right_guard_deg) ||
-        !isfinite(dt_s) || dt_s < 0.0f || dt_s > 0.05f ||
+        !isfinite(dt_s) || !isfinite(max_rate_mrad_s) || max_rate_mrad_s <= 0.0f ||
+        dt_s < 0.0f || dt_s > 0.05f ||
         (command_sign != -1 && command_sign != 1) ||
         right_guard_deg < 0.0f || left_travel_deg <= right_guard_deg ||
         left_travel_deg >= 180.0f)
@@ -80,7 +82,7 @@ static inline SentryYawLimitResult_s SentryYawLimitStep(
 
     const float lower = -left_travel_deg;
     const float upper = -right_guard_deg;
-    const float rate = fmaxf(-600.0f, fminf(600.0f, logical_rate_mrad_s)) *
+    const float rate = fmaxf(-max_rate_mrad_s, fminf(max_rate_mrad_s, logical_rate_mrad_s)) *
                        (float)command_sign;
     result.at_right_limit = relative >= upper;
     result.at_left_limit = relative <= lower;
@@ -111,6 +113,18 @@ static inline SentryYawLimitResult_s SentryYawLimitStep(
     result.target_deg = right_total + target;
     result.enabled = 1u;
     return result;
+}
+
+/** Limit a logical rate. left_travel_deg already excludes the inward left guard. */
+static inline SentryYawLimitResult_s SentryYawLimitStep(
+    uint16_t ecd, uint16_t right_ecd, float current_total_deg,
+    float previous_target_deg, float logical_rate_mrad_s, int8_t command_sign,
+    float left_travel_deg, float right_guard_deg, float dt_s, uint8_t active)
+{
+    return SentryYawLimitStepBounded(
+        ecd, right_ecd, current_total_deg, previous_target_deg,
+        logical_rate_mrad_s, command_sign, left_travel_deg, right_guard_deg,
+        dt_s, active, 600.0f);
 }
 
 /** Clip actual output toward an edge, including residual speed-PI output. */

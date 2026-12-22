@@ -74,6 +74,8 @@ static uint8_t StoreRefereeFrame(const uint8_t *frame, uint16_t data_len)
 			++referee_info.power_counter;
 		else if (cmd_id == ID_game_robot_state)
 			++referee_info.state_counter;
+		else if (cmd_id == ID_feed_data)
+			++referee_info.feed_shot_counter;
 #endif
 		break;
 	}

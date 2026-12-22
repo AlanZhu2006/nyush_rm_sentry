@@ -106,7 +106,10 @@ class MixedParser:
                     if self.buffer[2] == 1 and packet_type in NAV_TELEMETRY_KINDS:
                         size, kind = 29, NAV_TELEMETRY_KINDS[packet_type]
                 if not size:
-                    self._consume(1); self.discarded += 1; continue
+                    self._consume(1); self.discarded += 1
+                    if self.commands:
+                        self.events.append(('discarded', b''))
+                    continue
                 if len(self.buffer) < size: break
                 frame = bytes(self.buffer[:size])
                 valid = (validate_sp(frame, self.commands) if kind in ('sp','status') else
@@ -249,8 +252,14 @@ class SharedVisionTransport:
         if not self.fresh(now) or self.work_mode in (None, 0): self.release(now)
         return nav
 
-    def poll(self, now):
+    def poll(self, now, *, inhibit=False):
         if self.master is None: return
+        if inhibit:
+            self.release(now)
+            termios.tcflush(self.master, termios.TCIFLUSH)
+            self.commands.clear()
+            self.command_fragment_time = None
+            return
         if (not self.fresh(now) or (self.command_time is not None and now-self.command_time > .25)):
             self.release(now)
         if self.command_fragment_time is not None and now-self.command_fragment_time > .25:
@@ -268,16 +277,19 @@ class SharedVisionTransport:
                 break
             if not data: break
             self.client_seen = True
-            before = self.commands.discarded
-            frames = self.commands.feed(data, now)
+            self.commands.feed(data, now)
             self.command_fragment_time = self.commands.partial_since
-            if self.commands.discarded != before: self.release(now)
-            for _, frame in frames:
-                if self.allows(frame, now):
+            # Process valid frames, invalid CRCs, and discarded bytes in exact wire order so
+            # trailing corruption always revokes authority while valid recovery still succeeds.
+            for kind, frame in self.commands.events:
+                if kind in ('invalid_vision', 'discarded'):
+                    self.release(now)
+                elif self.allows(frame, now):
                     self.active = frame[2] != 0
                     self.command_time = now
                     self.tx.put(frame, now, 'vision')
-                else: self.release(now)
+                else:
+                    self.release(now)
         else:
             # A producer outrunning the bounded poll budget cannot retain old
             # commands in the kernel PTY queue and have them applied later.

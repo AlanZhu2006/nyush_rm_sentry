@@ -47,6 +47,7 @@ typedef struct
 	uint8_t hurt_counter;
 	uint8_t power_counter;
 	uint8_t state_counter;
+	uint8_t feed_shot_counter;
 #endif
 
 } referee_info_t;

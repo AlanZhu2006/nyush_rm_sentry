@@ -31,14 +31,25 @@
 // Logical +yaw means left; this mechanism's encoder increases toward right.
 #define SENTRY_HEAD_YAW_COMMAND_SIGN (-1)
 #define SENTRY_HEAD_YAW_MAX_RATE_MRAD_S 600.0f
-#define SENTRY_HEAD_YAW_ACCEL_RAD_S2 2.0f
-#define SENTRY_HEAD_YAW_BRAKE_RAD_S2 3.0f
-#define SENTRY_HEAD_YAW_SPEED_FEEDFORWARD_GAIN 0.8f
-#define SENTRY_HEAD_YAW_ANGLE_DEADBAND_DEG 0.10f
-// Reduce speed-feedback amplification after the recorded 18-20 Hz oscillation.
-#define SENTRY_HEAD_YAW_SPEED_PID_KP 20.0f
-#define SENTRY_HEAD_YAW_SPEED_PID_KI 40.0f
-#define SENTRY_HEAD_YAW_SPEED_PID_INT_LIMIT 3000.0f
+#define SENTRY_HEAD_YAW_VISION_MAX_RATE_MRAD_S 3000.0f
+#define SENTRY_HEAD_YAW_ACCEL_RAD_S2 6.0f
+#define SENTRY_HEAD_YAW_BRAKE_RAD_S2 10.0f
+#define SENTRY_HEAD_YAW_VISION_ACCEL_RAD_S2 20.0f
+#define SENTRY_HEAD_YAW_VISION_BRAKE_RAD_S2 28.0f
+#define SENTRY_HEAD_YAW_SPEED_FEEDFORWARD_GAIN 1.0f
+#define SENTRY_HEAD_YAW_ANGLE_PID_KP 24.0f
+#define SENTRY_HEAD_YAW_ANGLE_PID_MAX_OUT 360.0f
+#define SENTRY_HEAD_YAW_ANGLE_DEADBAND_DEG 0.03f
+// Identified on live hardware via 100 Hz RTT sweeps (v1..v4):
+// - Breakaway friction is ~2500-3200 raw GM6020 voltage counts.
+// - Structural torsional resonance sits at 28-39 Hz (ignites at speed Kp >= 75).
+// - speed Kp=58 + 6 ms LPF keeps wide gain/phase margin against the 28-39 Hz
+//   mode, while angle Kp=24 + Ki=260 + FF=1.0 deliver tight auto-aim tracking.
+#define SENTRY_HEAD_YAW_SPEED_PID_KP 58.0f
+#define SENTRY_HEAD_YAW_SPEED_PID_KI 260.0f
+#define SENTRY_HEAD_YAW_SPEED_PID_INT_LIMIT 6000.0f
+#define SENTRY_HEAD_YAW_SPEED_PID_MAX_OUT 16000.0f
+#define SENTRY_HEAD_YAW_SPEED_PID_OUTPUT_LPF_RC 0.006f
 #define SENTRY_HEAD_YAW_RIGHT_LIMIT_ECD 7309u
 // Operator-confirmed left mechanical edge, captured 2026-10-30 while stopped.
 #define SENTRY_HEAD_YAW_LEFT_LIMIT_ECD 4569u
@@ -134,36 +145,35 @@
 #define CHASSIS_STEER_NAV2_STOP_TRANSLATION_MM_S 5.0f
 #define CHASSIS_STEER_NAV2_STOP_ANGULAR_MRAD_S 10.0f
 #define CHASSIS_STEER_NAV2_DIRECTION_HOLD_MM_S 15.0f
-// Restore the proven steering-loop structure from the original keyboard
-// controller. The 2026-08-12 dashboard capture showed that Kp=70 still drove
-// the GM6020 output into a sustained +/-15000 limit cycle.
-#define CHASSIS_STEER_NAV2_ANGLE_PID_KP 20.0f
+// Steering loop tuned with inner-loop PI + 8 ms LPF to overcome floor scrub
+// torque without crossing the Kp=70 +/-15000 limit cycle seen on 2026-08-12.
+#define CHASSIS_STEER_NAV2_ANGLE_PID_KP 22.0f
 #define CHASSIS_STEER_NAV2_ANGLE_PID_KI 0.0f
 #define CHASSIS_STEER_NAV2_ANGLE_PID_KD 0.0f
-#define CHASSIS_STEER_NAV2_ANGLE_PID_DEADBAND 1.0f
+#define CHASSIS_STEER_NAV2_ANGLE_PID_DEADBAND 0.20f
 #define CHASSIS_STEER_NAV2_MAX_STEER_SPEED_APS 720.0f
-#define CHASSIS_STEER_NAV2_SPEED_PID_KP 40.0f
-#define CHASSIS_STEER_NAV2_SPEED_PID_KI 0.0f
+#define CHASSIS_STEER_NAV2_SPEED_PID_KP 45.0f
+#define CHASSIS_STEER_NAV2_SPEED_PID_KI 55.0f
 #define CHASSIS_STEER_NAV2_SPEED_PID_KD 0.0f
-#define CHASSIS_STEER_NAV2_SPEED_PID_DEADBAND 15.0f
-#define CHASSIS_STEER_NAV2_SPEED_PID_OUTPUT_LPF_RC 0.010f
-// Preserve the stable 7000-current limit near the target, but allow extra
-// torque while a module is still far from its requested direction. The
-// linear transition starts at 11.25 degrees and reaches full boost at 22.5
-// degrees; full drive output is reached only inside the low-current region.
-#define CHASSIS_STEER_NAV2_MAX_STEER_CURRENT 7000.0f
-#define CHASSIS_STEER_NAV2_BOOST_MAX_STEER_CURRENT 11000.0f
+#define CHASSIS_STEER_NAV2_SPEED_PID_INT_LIMIT 3000.0f
+#define CHASSIS_STEER_NAV2_SPEED_PID_DEADBAND 0.0f
+#define CHASSIS_STEER_NAV2_SPEED_PID_OUTPUT_LPF_RC 0.008f
+// Preserve a lower current limit near the target, while allowing extra torque
+// when a module is far from its requested direction (11.25..22.5 deg ramp).
+#define CHASSIS_STEER_NAV2_MAX_STEER_CURRENT 8500.0f
+#define CHASSIS_STEER_NAV2_BOOST_MAX_STEER_CURRENT 13000.0f
 #define CHASSIS_STEER_NAV2_BOOST_START_ECD 256
 #define CHASSIS_STEER_NAV2_BOOST_FULL_ECD 512
 
-// The 10 ms output filter introduced a 20-30 Hz drive limit cycle in the
-// 2026-08-12 lifted-wheel test. Use a lower-gain, unfiltered P loop and ignore
-// feedback noise within 120 degrees/s (20 motor RPM) of the requested speed.
-#define CHASSIS_STEER_NAV2_DRIVE_SPEED_PID_KP 6.0f
-#define CHASSIS_STEER_NAV2_DRIVE_SPEED_PID_KI 0.0f
+// Direct speed-PI loop to C620 FOC current command (no redundant software
+// current P-loop, which previously attenuated steady torque by 60.6%).
+// Unfiltered output avoids the 20-30 Hz lifted-wheel limit cycle from 10 ms LPF.
+#define CHASSIS_STEER_NAV2_DRIVE_SPEED_PID_KP 5.5f
+#define CHASSIS_STEER_NAV2_DRIVE_SPEED_PID_KI 20.0f
 #define CHASSIS_STEER_NAV2_DRIVE_SPEED_PID_KD 0.0f
-#define CHASSIS_STEER_NAV2_DRIVE_SPEED_PID_DEADBAND 120.0f
-#define CHASSIS_STEER_NAV2_DRIVE_SPEED_PID_MAX_OUT 12000.0f
+#define CHASSIS_STEER_NAV2_DRIVE_SPEED_PID_INT_LIMIT 7000.0f
+#define CHASSIS_STEER_NAV2_DRIVE_SPEED_PID_DEADBAND 18.0f
+#define CHASSIS_STEER_NAV2_DRIVE_SPEED_PID_MAX_OUT 13000.0f
 // Actively brake only after motion, then stop the drive motors so zero-speed
 // feedback noise cannot excite a lifted wheel indefinitely.
 #define CHASSIS_STEER_NAV2_DRIVE_BRAKE_MAX_MS 1500u
@@ -254,8 +264,9 @@
 #define SENTRY_PITCH_DM_LIMIT_MARGIN_RAD 0.05f       /* 2.9 deg inside each hard stop */
 #define SENTRY_PITCH_DM_VALID_TOLERANCE_RAD 0.10f    /* outside stops+this = frame shifted: fault */
 #define SENTRY_PITCH_DM_MAX_RATE_RAD_S 0.6f
-#define SENTRY_PITCH_DM_POSITION_KP 8.0f             /* (rad/s) per rad of error */
-#define SENTRY_PITCH_DM_MAX_SPEED_RAD_S 1.0f
+#define SENTRY_PITCH_DM_POSITION_KP 14.0f            /* (rad/s) per rad of error */
+#define SENTRY_PITCH_DM_VEL_FF 0.85f                 /* target-rate velocity feedforward */
+#define SENTRY_PITCH_DM_MAX_SPEED_RAD_S 2.2f
 /* Keep holding the last target when head commands stop (gravity load). */
 #define SENTRY_PITCH_DM_HOLD_WITHOUT_COMMAND 1
 
