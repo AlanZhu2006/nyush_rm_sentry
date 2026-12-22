@@ -1,26 +1,12 @@
 # Foxglove robot operator
 
-The NUC runs Foxglove Bridge and a workflow supervisor. The **NYUSH Sentry Console** panel uses them to start sessions, manage maps, reserve manual chassis control, and view RTT text. Native Foxglove panels display the ROS data.
+The NUC runs `foxglove_bridge` directly on loopback port `8766` alongside `sentry_operator.py` (workflow supervisor + direct low-latency teleop). The **NYUSH Sentry Console** (`0.3.0`) extension is a zero-scroll operator sidebar designed to sit beside Foxglove's native **3D** panel — subscribing to zero point-cloud or TF streams inside the extension while letting native WebGL render all LiDAR, costmap, plan, and goal markers.
 
 ## Install on the NUC
 
-Set up the [ROS 2 Humble robot workspace](../README.md). The NUC also needs Bash, Just, and `python3-venv`. Install `ros-humble-foxglove-bridge` or set `FOXGLOVE_BRIDGE_PREFIX` to the ROS prefix that contains `lib/foxglove_bridge/foxglove_bridge`. The operator uses Python `websockets` 15 or newer. From the project checkout, prepare the project's default virtual environment.
+Set up the [ROS 2 Humble robot workspace](../README.md). The NUC needs Bash, Just, `python3-venv`, and `ros-humble-foxglove-bridge` (v3.x with `client_topic_whitelist`, or set `FOXGLOVE_BRIDGE_PREFIX`).
 
-```bash
-just py-bootstrap
-.venv/bin/python -m pip install 'websockets>=15'
-```
-
-For a different Python environment, set `FOXGLOVE_PYTHON` to its interpreter path. From the checkout, run `just foxglove` for a foreground session. Set `ROBOT_WS` if the built workspace is outside `~/robot_ws`.
-
-For a persistent user service, run `mkdir -p "$HOME/.config/nyush-foxglove"` and create `~/.config/nyush-foxglove/environment` with the absolute paths for your installation.
-
-```ini
-SENTRY_PROJECT=/absolute/path/to/nyush_rm_sentry
-ROBOT_WS=/absolute/path/to/robot_ws
-```
-
-Add `FOXGLOVE_PYTHON` or `FOXGLOVE_BRIDGE_PREFIX` to that file if needed. From the project checkout, install and start the unit.
+For optional RTT WebSocket telemetry forwarding in `logger_feed.py`, install `websockets` into `.venv`. From the checkout, run `just foxglove` for a foreground session, or use the user systemd unit:
 
 ```bash
 install -Dm644 ros2_ws/foxglove/nyush-foxglove.service \
@@ -30,69 +16,28 @@ systemctl --user enable --now nyush-foxglove.service
 systemctl --user status nyush-foxglove.service
 ```
 
-The service starts in idle mode. To start the user manager at boot before login, enable lingering for the service account with `loginctl enable-linger "$USER"`.
+Ensure CycloneDDS uses `ros2_ws/system/cyclonedds.xml` (`AllowMulticast=false`, `MaxAutoParticipantIndex=64`, loopback peer `127.0.0.1`) so high-rate LiDAR DDS traffic stays on loopback.
 
 ## Connect
 
-Open the built `.foxe` file in Foxglove Desktop and add **NYUSH Sentry Console** and a **3D** panel to a layout. Foxglove requires a developer seat for local extensions.
+1. Install `ros2_ws/foxglove/panel/nyushrobotics.sentry-operator-0.3.0.foxe` in Foxglove Desktop / Web.
+2. Import `ros2_ws/foxglove/nyush-sentry-console.foxglove-layout.json` (65% native 3D panel pre-wired to `/sentry/operator/goal`, `/sentry/operator/initialpose`, and `/sentry/operator/staged_goal` + 35% **NYUSH Sentry Console**).
+3. Open the SSH loopback tunnel (`ssh -N -L 127.0.0.1:8766:127.0.0.1:8766 <nuc-alias>`) and connect Foxglove WebSocket to `ws://127.0.0.1:8766`.
 
-Set up an SSH alias named `sentry-nuc` on the operator computer. Replace the example hostname and user with the ones for your installation in `~/.ssh/config`.
+## Architecture & latency optimizations (v0.3.0)
 
-```sshconfig
-Host sentry-nuc
-  HostName nuc.example.net
-  User robot
-```
+- **Zero-compression, 4 MiB write-buffer WebSocket gateway (`ws_filter.py` + `foxglove_bridge` on `18766`)**: Live testing showed `ros-humble-foxglove-bridge 3.6.3` does not enforce `client_topic_whitelist` on local WebSocket `clientAdvertise`, so `ws_filter.py` remains the hard 4-topic write boundary (`command`, `drive`, `goal`, `initialpose`) in front of a read-only `foxglove_bridge` (`capabilities: [connectionGraph]`), while eliminating the `permessage-deflate` CPU stall (`compression=None`, `write_limit=4 MiB`, `TCP_NODELAY`, `max_queue=32` -> **0.48 ms** overhead per 625 KB PointCloud2 frame vs **14.54 ms** before). `foxglove_bridge` is tuned with `use_compression: false`, `send_buffer_limit: 4000000`, `message_backlog_size: 32`, `best_effort_qos_topic_whitelist`, and `sysinfo: false`.
+- **Direct in-process teleop**: `sentry_operator.py` publishes `/cmd_vel_teleop`, `/sentry/gimbal_manual`, and `/navigation_manual_override` (`TRANSIENT_LOCAL`) directly on incoming `/sentry/operator/drive` events (preserving exact `wasd_web_teleop.py` kinematics, head-yaw limit checks, `350 ms` deadman watchdog, and 4-frame zero bursts). Acquiring manual control during navigation or mapping is instant (<15 ms, zero subprocess); standalone idle drive launches only `teleop_base.launch.py`.
+- **Zero-deserialization LiDAR watchdog**: Subscribes to `/lidar/points_fused` with `raw=True` and reads only the 8-byte CDR `header.stamp`.
+- **Persistent 3D staged goal marker**: Publishes a `TRANSIENT_LOCAL` `visualization_msgs/msg/Marker` arrow on `/sentry/operator/staged_goal` (violet when staged, emerald when active, deleted on clear/completion).
+- **Zero-scroll Console Mode**: Custom panel subscribes only to lightweight JSON/telemetry topics (<5 KB/s), combines dark/light semantic tokens with clickable hardware health chips + inline diagnostics drawer, pitch travel gauge, plain-language `goal_reason`, and one-click `Stop` / `Resume`.
 
-If the extension archive is staged in the NUC user's data directory, copy it to the operator computer.
-
-```bash
-scp sentry-nuc:.local/share/sentry-foxglove/nyushrobotics.sentry-operator-0.1.21.foxe .
-```
-
-Open the SSH tunnel on the operator computer and keep it running while connected.
+## Rebuild the panel & offline demo
 
 ```bash
-ssh -N -L 127.0.0.1:8766:127.0.0.1:8766 sentry-nuc
-```
-
-In Foxglove choose **Foxglove WebSocket** and connect to `ws://127.0.0.1:8766`.
-
-## Layout and operation
-
-| Task | Controls and data |
-| --- | --- |
-| Mapping | Enter a map name, select Start mapping, and wait for a live dual-LiDAR cloud. In a 3D panel set the display frame to `camera_init`, then enable `/lidar/points_fused` and `/scan`. Select Save map to snapshot or Save and stop to close the session. |
-| Manual control | Reserve control in the operator panel. Hold a direction button or Space with WASD in the focused control area. Hold Space with either Q or E to spin counterclockwise in place at up to 0.50 rad/s. Release both turn keys to return to the other active inputs. The NUC uses the WASD control lease and 350 ms command watchdog. Releasing control sends a stop. Manual reservations expire if the panel stops sending its heartbeat. |
-| Navigation | Select a saved map. In the navigation 3D panel use the `map` frame, an overhead view, `/map`, `/scan`, and `/plan`. A map is ready once ICP is localized and Nav2 is accepting goals. The controller telemetry indicator must also be live to send a goal. |
-| Initial pose and goals | In the 3D panel's **Publish** settings, set **2D pose estimate** to `/sentry/operator/initialpose` and **2D pose** to `/sentry/operator/goal`. Use the estimate if ICP needs an initial pose. Selecting a goal stages it in the operator panel. Confirm it with Send goal. Cancel goal cancels the owned Nav2 goal. |
-| RTT | Select Start RTT to attach the existing logger in its normal connection mode. Text appears in the operator panel. A missing or busy probe appears in the log. Add Plot series for `/sentry/operator/rtt/chassis_power_w.data`, `chassis_voltage_v.data`, `wheel_rpm.data[0]` and `wheel_target_rpm.data[0]` under the same prefix. Wheel indices 0–3 are left front, right front, left rear and right rear. |
-
-**Open 3D** uses `base_link` for sensor-only preview, `camera_init` during
-mapping, and `map` during navigation. Use `/lidar/points_fused` to inspect full
-dual-LiDAR coverage. The `/lidar/points_primary` and `/lidar/points_secondary`
-layers retain the 0.05–0.50 m obstacle height band in `base_link`.
-
-Mapping and navigation share the existing workspace lock. A terminal-owned session keeps that lock and must be stopped in its own terminal. The operator never takes over its process. A failed save keeps mapping running so it can be retried. Stop without saving is a separate confirmed action. End an active mapping session with the panel's Save and stop before stopping the user service.
-
-When you reuse a saved map name, the operator saves the new files in a temporary directory. A successful save replaces the files for that name and archives the previous set in `.foxglove-map-backups` in the maps directory. Stopping without saving keeps the last saved version.
-
-## Backend and boundaries
-
-The operator exposes a fixed command topic and returns a receipt with each request ID. The mode and readiness come from live ROS observations and child process state. The stock bridge is read-only on loopback port `18766`. The operator endpoint on `8766` forwards visualization and publishes only the four typed command, drive and pose topics. Shell arguments are generated from fixed recipes and validated map names. The stack uses local-only ROS discovery and runs the existing `just map`, `just map-save`, `just nav`, `just wasd` and `just logger` workflows. The WASD HTTP server and RTT socket bind only to `127.0.0.1` while managed by this operator.
-
-Use the operator endpoint from a trusted workstation and allow SSH access only to trusted operators. Access control depends on the workstation and SSH account. Keep both ends of the tunnel on loopback and close it when finished.
-
-The underlying Nav2 guard, chassis limits, mux and watchdog remain responsible for motion gating. The panel's stop and cancel buttons are software commands. The logger adapter reads both streams from one local connection. It uses the existing firmware frame parser and publishes a selection of chassis measurements at up to 20 Hz for the Plot panel. The full RTT monitor capture remains available on the NUC.
-
-## Rebuild the panel
-
-The panel was built with Node.js 24 and npm 11. From `ros2_ws/foxglove/panel`, install the locked dependencies, check the TypeScript, and build the archive.
-
-```bash
+cd ros2_ws/foxglove/panel
 npm ci
 npm run check
 npm run package
+python3 scripts/build-demo.py
 ```
-
-The `.foxe` file is written to the panel directory. It contains the compiled extension, the project license, and third-party notices.

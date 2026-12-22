@@ -1,0 +1,156 @@
+{
+  "configById": {
+    "3D!nyushnav3d": {
+      "cameraState": {
+        "perspective": false,
+        "distance": 14.0,
+        "phi": 20.0,
+        "thetaOffset": 0.0,
+        "targetOffset": [0, 2.5, 0],
+        "target": [0, 0, 0],
+        "targetOrientation": [0, 0, 0, 1],
+        "fovy": 45,
+        "near": 0.1,
+        "far": 500
+      },
+      "followMode": "follow-none",
+      "followTf": "map",
+      "scene": {
+        "backgroundColor": "#0c1016",
+        "enableStats": false,
+        "transforms": {
+          "showLabel": false,
+          "editable": false,
+          "enablePreloading": true,
+          "axisScale": 0.5,
+          "lineWidth": 1.5
+        }
+      },
+      "transforms": {},
+      "topics": {
+        "/map": {
+          "visible": true,
+          "colorMode": "map",
+          "alpha": 0.85,
+          "frameLocked": false
+        },
+        "/global_costmap/costmap": {
+          "visible": true,
+          "colorMode": "costmap",
+          "alpha": 0.35
+        },
+        "/local_costmap/costmap": {
+          "visible": true,
+          "colorMode": "costmap",
+          "alpha": 0.5
+        },
+        "/lidar/points_fused": {
+          "visible": true,
+          "colorField": "z",
+          "colorMode": "colormap",
+          "colorMap": "turbo",
+          "minValue": -0.2,
+          "maxValue": 2.2,
+          "pointSize": 3,
+          "pointShape": "circle",
+          "decayTime": 0
+        },
+        "/lidar/points_primary": {
+          "visible": false
+        },
+        "/lidar/points_secondary": {
+          "visible": false
+        },
+        "/scan": {
+          "visible": true,
+          "colorField": "intensity",
+          "colorMode": "flat",
+          "flatColor": "#34d399ff",
+          "pointSize": 4
+        },
+        "/plan": {
+          "visible": true,
+          "gradient": ["#a78bfaff", "#7c3aedff"],
+          "lineWidth": 0.08
+        },
+        "/local_plan": {
+          "visible": true,
+          "gradient": ["#fbbf24ff", "#f59e0bff"],
+          "lineWidth": 0.06
+        },
+        "/collision_monitor/polygon_stop": {
+          "visible": true,
+          "color": "#ef4444cc",
+          "lineWidth": 0.04
+        },
+        "/collision_monitor/polygon_slowdown": {
+          "visible": true,
+          "color": "#f59e0b99",
+          "lineWidth": 0.03
+        },
+        "/sentry/operator/staged_goal": {
+          "visible": true
+        },
+        "/icp_probe/aligned": {
+          "visible": false
+        },
+        "/icp_probe/pose": {
+          "visible": true
+        },
+        "/perception/dynamic_markers": {
+          "visible": true
+        }
+      },
+      "layers": {
+        "grid!nyushgrid": {
+          "visible": true,
+          "frameLocked": true,
+          "label": "Grid",
+          "instanceId": "grid!nyushgrid",
+          "layerId": "foxglove.Grid",
+          "size": 20,
+          "divisions": 20,
+          "lineWidth": 1,
+          "color": "#26344988",
+          "position": [0, 0, 0],
+          "rotation": [0, 0, 0]
+        },
+        "urdf!nyushurdf": {
+          "visible": true,
+          "frameLocked": false,
+          "label": "Sentry URDF",
+          "instanceId": "urdf!nyushurdf",
+          "layerId": "foxglove.Urdf",
+          "sourceType": "topic",
+          "topic": "/robot_description",
+          "displayMode": "auto"
+        }
+      },
+      "publish": {
+        "type": "pose",
+        "poseTopic": "/sentry/operator/goal",
+        "pointTopic": "/clicked_point",
+        "poseEstimateTopic": "/sentry/operator/initialpose",
+        "poseEstimateXDeviation": 0.5,
+        "poseEstimateYDeviation": 0.5,
+        "poseEstimateThetaDeviation": 0.26179939
+      },
+      "imageMode": {},
+      "foxglovePanelTitle": "导航地图 · 雷达与目标点"
+    },
+    "sentry-operator.NYUSH Sentry Console!nyushconsole": {
+      "foxglovePanelTitle": "NYUSH Sentry Console"
+    }
+  },
+  "globalVariables": {},
+  "userNodes": {},
+  "playbackConfig": {
+    "speed": 1
+  },
+  "layout": {
+    "first": "3D!nyushnav3d",
+    "second": "sentry-operator.NYUSH Sentry Console!nyushconsole",
+    "direction": "row",
+    "splitPercentage": 65
+  }
+}

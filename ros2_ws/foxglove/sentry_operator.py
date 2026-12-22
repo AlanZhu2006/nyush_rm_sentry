@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the NUC's fixed operator workflows behind a local Foxglove Bridge."""
+"""Run the NUC's fixed operator workflows behind a direct local Foxglove Bridge."""
 
 from __future__ import annotations
 
@@ -13,28 +13,30 @@ import re
 import secrets
 import shutil
 import signal
+import struct
 import subprocess
 import tempfile
 import threading
 import time
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
 
 from action_msgs.msg import GoalStatus
-from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
+from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist, Vector3
 from nav2_msgs.action import NavigateToPose
 from nav_msgs.msg import Odometry
 from rcl_interfaces.msg import Log
 import rclpy
 from rclpy.action import ActionClient
+from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import LaserScan, PointCloud2
 from std_msgs.msg import Bool, Float64, Float64MultiArray, String
+from visualization_msgs.msg import Marker
 
 from logger_feed import LoggerFeed
 from map_artifacts import MAP_NAME, MAP_SUFFIXES, map_files_exist, publish_map
+from processes import ProcessManager
 
 # Nav2 Humble results carry no error code. These nodes' warnings during a goal
 # explain an abort; the first matching rule gives the operator a plain reason.
@@ -62,18 +64,28 @@ def nav_failure_reason(warnings):
         if any(pattern.search(text) for _, text in warnings):
             return reason
     return f'Nav2: {warnings[-1][1]}' if warnings else 'Nav2 aborted the goal without a reason.'
-from processes import ProcessManager
 
 
 PREFIX = '/sentry/operator'
 IDENTIFIER = re.compile(r'[A-Za-z0-9_-]{8,100}')
-WASD_PORT = 18088
 LOGGER_PORT = 18765
 FUSED_LIDAR = '/lidar/points_fused'
 SENSOR_NODES = {'livox_lidar_publisher', 'dual_mid360_fusion', 'livox_secondary_mount'}
 MANUAL_SPEEDS = (0.20, 0.35, 0.50)
 MOTION_STOP_ACTIVE = 'Software motion stop is active'
 MOTION_STOP_RELEASE_RETRY_SECONDS = 2.0
+
+# Direct teleop kinematics and safety bounds (matching wasd_web_teleop.py)
+TELEOP_LINEAR_SPEED = 0.80
+TELEOP_ANGULAR_SPEED = 2.40
+BEYBLADE_SPIN_RATE_RAD_S = 0.50
+HEAD_YAW_RATE_RAD_S = 0.60
+HEAD_PITCH_RATE_RAD_S = 0.20
+TELEOP_WATCHDOG_S = 0.35
+TELEOP_PUBLISH_HZ = 30.0
+ZERO_BURST_FRAMES = 4
+CONTROLLER_STATUS_TIMEOUT_S = 0.25
+GRAPH_CACHE_TTL_S = 1.0
 
 
 def decode(message):
@@ -88,9 +100,23 @@ def identifier(value):
     return isinstance(value, str) and IDENTIFIER.fullmatch(value) is not None
 
 
+def pose_summary(pose_stamped):
+    if pose_stamped is None:
+        return None
+    p = pose_stamped.pose.position
+    q = pose_stamped.pose.orientation
+    yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+    return {
+        'x': round(float(p.x), 3),
+        'y': round(float(p.y), 3),
+        'yaw_deg': round(math.degrees(yaw), 1),
+    }
+
+
 class Operator(Node):
     def __init__(self, project, workspace):
         super().__init__('sentry_foxglove_operator')
+        self.project = Path(project).resolve()
         self.maps_dir = Path(os.environ.get('MID360_MAPS_DIR', workspace / 'src/mid360_nav_bringup/maps'))
         self.stack_lock = Path(os.environ.get('MID360_STACK_LOCK', workspace / '.mid360_mapping_navigation.lock'))
         self.standalone_lock = None
@@ -114,18 +140,37 @@ class Operator(Node):
         self.phase_override = None
         self.message = 'Ready'
         self.busy = None
+
+        # Direct in-process teleop lease & safety state
         self.owner = None
         self.owner_seen = 0.0
         self.sequence = -1
-        self.claimed = None
-        self.pending_drive = None
-        self.was_token = None
+        self.teleop_axes = (0, 0, 0)
+        self.teleop_pitch = 0
+        self.teleop_pan = 0
+        self.teleop_speed = 0.50
+        self.teleop_last_drive_at = 0.0
+        self.teleop_was_armed = False
+        self.teleop_zero_frames = 0
+        self.gimbal_was_armed = False
+        self.gimbal_zero_frames = 0
+        self.manual_override_active = False
+        self.external_estop = False
+        self.spin_requires_release = False
+        self.head_yaw_online = None
+        self.head_yaw_online_at = 0.0
+        self.head_yaw_left_limit = None
+        self.head_yaw_left_at = 0.0
+        self.head_yaw_right_limit = None
+        self.head_yaw_right_at = 0.0
+
         self.motion_stop_active = False
         self.motion_stop_published = False
         self.motion_stop_release_retry_at = 0.0
         self.samples = {}
         self.localized = False
         self.goal_candidate = None
+        self.active_goal_pose = None
         self.goal_pending = False
         self.cancel_on_accept = False
         self.goal_handle = None
@@ -135,42 +180,84 @@ class Operator(Node):
         self.nav_warnings = deque(maxlen=40)
         self.health = None
         self.health_at = 0.0
+
+        # 1 Hz DDS graph & disk scan cache to keep idle CPU < 0.5%
+        self._cache_at = 0.0
+        self._cached_nodes = frozenset()
+        self._cached_lidar_pubs = 0
+        self._cached_maps = []
+        self._cached_stack_busy = False
+
         self.goal_client = ActionClient(self, NavigateToPose, '/navigate_to_pose')
 
+        latched_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
         self.status_pub = self.create_publisher(String, f'{PREFIX}/status', 1)
         self.log_pub = self.create_publisher(String, f'{PREFIX}/log', 20)
-        self.motion_stop_pub = self.create_publisher(Bool, '/emergency_stop', 1)
+        self.staged_goal_pub = self.create_publisher(Marker, f'{PREFIX}/staged_goal', latched_qos)
+        self.motion_stop_pub = self.create_publisher(Bool, '/emergency_stop', latched_qos)
+        self.teleop_pub = self.create_publisher(Twist, '/cmd_vel_teleop', 10)
+        self.gimbal_pub = self.create_publisher(Vector3, '/sentry/gimbal_manual', 10)
+        self.manual_override_pub = self.create_publisher(Bool, '/navigation_manual_override', latched_qos)
+        self.manual_override_pub.publish(Bool(data=False))
+
         self.rtt_pubs = {
             name: self.create_publisher(kind, f'{PREFIX}/rtt/{name}', 4)
             for name, kind in (('chassis_power_w', Float64), ('chassis_voltage_v', Float64),
                                ('wheel_rpm', Float64MultiArray), ('wheel_target_rpm', Float64MultiArray))
         }
         self.initialpose_pub = self.create_publisher(PoseWithCovarianceStamped, '/initialpose', 5)
+
         self.create_subscription(String, f'{PREFIX}/command', self.command, 20)
         self.create_subscription(String, f'{PREFIX}/drive', self.drive, 1)
         self.create_subscription(PoseStamped, f'{PREFIX}/goal', self.stage_goal, 1)
         self.create_subscription(PoseWithCovarianceStamped, f'{PREFIX}/initialpose', self.seed_pose, 1)
         self.create_subscription(String, '/sentry/health', self.observe_health, 5)
         self.create_subscription(Log, '/rosout', self.observe_rosout, 100)
-        for topic, kind in (('/odom', Odometry), ('/wheel/odom', Odometry), ('/scan', LaserScan),
-                            (FUSED_LIDAR, PointCloud2)):
+        self.create_subscription(Bool, '/emergency_stop', self.observe_estop, 10)
+        self.create_subscription(Bool, '/sentry/head_yaw_online', self.observe_head_yaw_online, 10)
+        self.create_subscription(Bool, '/sentry/head_yaw_left_limit', self.observe_head_yaw_left_limit, 10)
+        self.create_subscription(Bool, '/sentry/head_yaw_right_limit', self.observe_head_yaw_right_limit, 10)
+        self.create_subscription(Float64MultiArray, '/sentry/head_yaw_feedback', self.observe_head_yaw_feedback, 10)
+        for topic, kind in (('/odom', Odometry), ('/wheel/odom', Odometry), ('/scan', LaserScan)):
             self.create_subscription(
                 kind, topic, lambda msg, topic=topic: self.observe(topic, msg), qos_profile_sensor_data,
             )
+        # Zero-deserialization raw CDR header.stamp reader for 625 KB PointCloud2
         self.create_subscription(
-            Bool, '/icp_probe/ready', self.observe_localized,
-            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+            PointCloud2, FUSED_LIDAR, self.observe_raw_lidar, qos_profile_sensor_data, raw=True,
         )
+        self.create_subscription(Bool, '/icp_probe/ready', self.observe_localized, latched_qos)
+
         self.create_timer(0.25, self.tick)
-        self.create_timer(0.05, self.publish_telemetry)
-        self.relay = threading.Thread(target=self.relay_drive, daemon=True)
-        self.relay.start()
+        self.telemetry_timer = self.create_timer(0.05, self.publish_telemetry)
+        self.telemetry_timer.cancel()
+        self.teleop_timer = self.create_timer(1.0 / TELEOP_PUBLISH_HZ, self._teleop_tick)
+        self.teleop_timer.cancel()
+
+    def _ensure_teleop_timer_locked(self):
+        if self.teleop_timer.is_canceled():
+            self.teleop_timer.reset()
+
+    def invalidate_caches(self):
+        with self.lock:
+            self._cache_at = 0.0
+
+    def _refresh_caches_locked(self, force=False):
+        now = time.monotonic()
+        if not force and now - self._cache_at < GRAPH_CACHE_TTL_S:
+            return
+        self._cached_nodes = frozenset(self.get_node_names())
+        self._cached_lidar_pubs = self.count_publishers(FUSED_LIDAR)
+        self._cached_maps = self._scan_maps()
+        self._cached_stack_busy = self._check_stack_busy()
+        self._cache_at = now
 
     def add_log(self, source, text):
         with self.lock:
-            # The existing WASD banner includes its local HTTP token.
-            if self.was_token:
-                text = text.replace(self.was_token, '[redacted]')
             self.logs.append((source[:40], text[:1000]))
 
     def add_telemetry(self, frame):
@@ -191,28 +278,94 @@ class Operator(Node):
             if len(values) == 4 and all(math.isfinite(value) for value in values):
                 self.rtt_pubs[name].publish(Float64MultiArray(data=[float(value) for value in values]))
 
-    def observe(self, topic, msg):
-        stamp = msg.header.stamp
-        stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
+    def _record_stamp(self, topic, sec, nanosec):
+        stamp_ns = sec * 1_000_000_000 + nanosec
         previous_stamp, _ = self.samples.get(topic, (0, 0.0))
-        if stamp_ns > previous_stamp:
+        if stamp_ns > previous_stamp or previous_stamp - stamp_ns > 1_000_000_000:
             self.samples[topic] = stamp_ns, time.monotonic()
 
+    def observe(self, topic, msg):
+        stamp = msg.header.stamp
+        self._record_stamp(topic, stamp.sec, stamp.nanosec)
+
+    def observe_raw_lidar(self, raw):
+        if len(raw) < 12:
+            return
+        fmt = '<iI' if (raw[1] & 1) else '>iI'
+        sec, nanosec = struct.unpack_from(fmt, raw, 4)
+        self._record_stamp(FUSED_LIDAR, sec, nanosec)
+
     def observe_localized(self, msg):
-        self.localized = bool(msg.data)
+        val = bool(msg.data)
+        with self.lock:
+            changed = self.localized != val
+            self.localized = val
+            if changed:
+                self.publish_status_locked()
+
+    def observe_estop(self, msg):
+        with self.lock:
+            self.external_estop = bool(msg.data)
+            if self.external_estop:
+                self.spin_requires_release = True
+
+    def observe_head_yaw_online(self, msg):
+        with self.lock:
+            self.head_yaw_online = bool(msg.data)
+            self.head_yaw_online_at = time.monotonic()
+
+    def observe_head_yaw_left_limit(self, msg):
+        with self.lock:
+            self.head_yaw_left_limit = bool(msg.data)
+            self.head_yaw_left_at = time.monotonic()
+
+    def observe_head_yaw_right_limit(self, msg):
+        with self.lock:
+            self.head_yaw_right_limit = bool(msg.data)
+            self.head_yaw_right_at = time.monotonic()
+
+    def observe_head_yaw_feedback(self, msg):
+        values = msg.data
+        if len(values) != 7 or not all(math.isfinite(v) for v in values):
+            return
+        flags = values[5]
+        if flags != int(flags) or not 0 <= flags <= 0xFF:
+            return
+        flag_bits = int(flags)
+        now = time.monotonic()
+        with self.lock:
+            self.head_yaw_online = bool(flag_bits & 0x01)
+            self.head_yaw_online_at = now
+            self.head_yaw_left_limit = bool(flag_bits & 0x02)
+            self.head_yaw_left_at = now
+            self.head_yaw_right_limit = bool(flag_bits & 0x04)
+            self.head_yaw_right_at = now
 
     def fresh(self, topic, since=None):
         _, arrived = self.samples.get(topic, (0, 0.0))
         return arrived > (self.started if since is None else since) and time.monotonic() - arrived < 0.9
 
+    def sample_age_ms(self, topic):
+        _, arrived = self.samples.get(topic, (0, 0.0))
+        if arrived <= 0.0:
+            return None
+        age = max(0.0, time.monotonic() - arrived)
+        return int(round(age * 1000.0)) if age < 60.0 else None
+
     def map_exists(self, name):
         return map_files_exist(self.maps_dir, name)
 
-    def available_maps(self):
+    def _scan_maps(self):
         return sorted(path.stem for path in self.maps_dir.glob('*.yaml')
                       if MAP_NAME.fullmatch(path.stem) and self.map_exists(path.stem))
 
-    def stack_busy(self):
+    def available_maps(self, cached=True):
+        if cached:
+            self._refresh_caches_locked()
+            return list(self._cached_maps)
+        return self._scan_maps()
+
+    def _check_stack_busy(self):
         try:
             with self.stack_lock.open('rb') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -221,6 +374,12 @@ class Operator(Node):
             return False
         except OSError:
             return True
+
+    def stack_busy(self, cached=False):
+        if cached:
+            self._refresh_caches_locked()
+            return self._cached_stack_busy
+        return self._check_stack_busy()
 
     def standalone_lock_fd(self):
         with self.lock:
@@ -239,20 +398,29 @@ class Operator(Node):
     def release_standalone_lock_if_unused(self):
         with self.lock:
             if self.standalone_lock is not None and not (
-                self.processes.running('sensors') or self.processes.running('wasd')
+                self.processes.running('sensors') or self.processes.running('teleop_base')
             ):
                 # Close our reference. Children keep the same lock while alive.
                 self.standalone_lock.close()
                 self.standalone_lock = None
 
-    def external_nodes(self):
-        names = set(self.get_node_names())
+    def _node_names(self, cached=False):
+        if cached:
+            self._refresh_caches_locked()
+            return self._cached_nodes
+        return frozenset(self.get_node_names())
+
+    def external_nodes(self, cached=False):
+        names = self._node_names(cached=cached)
         return bool(names & {'sentry_nav2_bridge', 'twist_mux', 'wasd_web_teleop'})
 
-    def external_sensors(self):
+    def external_sensors(self, cached=False):
+        if cached:
+            self._refresh_caches_locked()
+            return bool(SENSOR_NODES & self._cached_nodes) or self._cached_lidar_pubs > 0
         return bool(SENSOR_NODES.intersection(self.get_node_names())) or self.count_publishers(FUSED_LIDAR) > 0
 
-    def sensors_phase(self, running):
+    def sensors_phase(self, running, cached=False):
         if self.sensors_stopping:
             return 'stopping'
         if running:
@@ -262,18 +430,19 @@ class Operator(Node):
             return 'fault' if since is not None and time.monotonic() - since > 15 else 'starting'
         if self.mode != 'idle':
             return 'idle'
-        if (self.standalone_lock is None and self.stack_busy()) or self.external_sensors():
+        if (self.standalone_lock is None and self.stack_busy(cached=cached)) or self.external_sensors(cached=cached):
             return 'external'
-        if not self.processes.running('wasd') and self.external_nodes():
+        if not self.processes.running('teleop_base') and self.external_nodes(cached=cached):
             return 'external'
         return 'fault' if self.sensors_started is not None else 'idle'
 
-    def phase(self):
+    def phase(self, cached=False):
         if self.phase_override:
             return self.phase_override
         if self.mode == 'idle':
-            if not (self.processes.running('wasd') or self.processes.running('sensors')):
-                if self.stack_busy() or self.external_nodes() or self.external_sensors():
+            if not (self.processes.running('teleop_base') or self.processes.running('sensors')):
+                if (self.stack_busy(cached=cached) or self.external_nodes(cached=cached)
+                        or self.external_sensors(cached=cached)):
                     return 'external'
             return 'idle'
         if self.processes.poll('stack') is not None or not self.processes.running('stack'):
@@ -291,6 +460,167 @@ class Operator(Node):
             del self.receipts[next(iter(self.receipts))]
         self.message = message
 
+    def _set_manual_override_locked(self, active):
+        if self.manual_override_active != active:
+            self.manual_override_active = active
+            try:
+                self.manual_override_pub.publish(Bool(data=active))
+            except RuntimeError:
+                pass
+
+    def _clear_teleop_motion_locked(self, burst=True):
+        self.teleop_axes = (0, 0, 0)
+        self.teleop_pitch = 0
+        self.teleop_pan = 0
+        self._set_manual_override_locked(False)
+        if burst or self.teleop_was_armed:
+            self.teleop_was_armed = False
+            self.teleop_zero_frames = ZERO_BURST_FRAMES
+            self._ensure_teleop_timer_locked()
+            try:
+                self.teleop_pub.publish(Twist())
+                self.teleop_zero_frames -= 1
+            except RuntimeError:
+                pass
+        if burst or self.gimbal_was_armed:
+            self.gimbal_was_armed = False
+            self.gimbal_zero_frames = ZERO_BURST_FRAMES
+            self._ensure_teleop_timer_locked()
+            try:
+                self.gimbal_pub.publish(Vector3())
+                self.gimbal_zero_frames -= 1
+            except RuntimeError:
+                pass
+
+    def _publish_teleop_locked(self, now):
+        active_owner = self.owner is not None
+        watchdog_expired = active_owner and (now - self.teleop_last_drive_at > TELEOP_WATCHDOG_S)
+        allow_motion = (
+            active_owner
+            and not watchdog_expired
+            and not self.motion_stop_active
+            and not self.external_estop
+            and self.fresh('/wheel/odom')
+            and self.phase_override not in {'saving', 'stopping'}
+        )
+
+        if allow_motion:
+            forward, left, turn = self.teleop_axes
+            pitch = self.teleop_pitch
+            pan = self.teleop_pan
+            scale = self.teleop_speed
+        else:
+            forward = left = turn = pitch = pan = 0
+            scale = self.teleop_speed
+
+        # Enforce head yaw online + limit switch gating identically to wasd_web_teleop.py
+        if pan != 0:
+            yaw_online = (
+                self.head_yaw_online
+                if (now - self.head_yaw_online_at <= CONTROLLER_STATUS_TIMEOUT_S)
+                else None
+            )
+            left_lim = (
+                self.head_yaw_left_limit
+                if (now - self.head_yaw_left_at <= CONTROLLER_STATUS_TIMEOUT_S)
+                else None
+            )
+            right_lim = (
+                self.head_yaw_right_limit
+                if (now - self.head_yaw_right_at <= CONTROLLER_STATUS_TIMEOUT_S)
+                else None
+            )
+            if (yaw_online is not True
+                    or (pan < 0 and left_lim is not False)
+                    or (pan > 0 and right_lim is not False)):
+                pan = 0
+
+        spin_in_place = turn != 0
+        if not spin_in_place:
+            self.spin_requires_release = False
+        elif self.motion_stop_active or self.external_estop:
+            self.spin_requires_release = True
+
+        chassis_armed = bool(forward or left or turn or pitch)
+        if chassis_armed:
+            twist = Twist()
+            if spin_in_place:
+                if not self.spin_requires_release:
+                    spin_rate = min(TELEOP_ANGULAR_SPEED, BEYBLADE_SPIN_RATE_RAD_S)
+                    twist.angular.z = float(turn) * spin_rate
+            else:
+                vx = float(forward)
+                vy = float(left)
+                norm = math.hypot(vx, vy)
+                if norm > 1.0:
+                    vx /= norm
+                    vy /= norm
+                twist.linear.x = vx * TELEOP_LINEAR_SPEED * scale
+                twist.linear.y = vy * TELEOP_LINEAR_SPEED * scale
+            if twist.linear.x or twist.linear.y or twist.angular.z:
+                self._set_manual_override_locked(True)
+            self.teleop_pub.publish(twist)
+            self.teleop_was_armed = True
+            self.teleop_zero_frames = 0
+        else:
+            self._set_manual_override_locked(False)
+            if self.teleop_was_armed:
+                self.teleop_zero_frames = ZERO_BURST_FRAMES
+                self.teleop_was_armed = False
+            if self.teleop_zero_frames > 0:
+                self.teleop_pub.publish(Twist())
+                self.teleop_zero_frames -= 1
+
+        head_yaw_armed = pan != 0
+        if chassis_armed or head_yaw_armed:
+            gimbal = Vector3()
+            if head_yaw_armed:
+                # pan = -1 is left (j -> +rad/s), pan = +1 is right (l -> -rad/s)
+                gimbal.x = -float(pan) * HEAD_YAW_RATE_RAD_S * scale
+            gimbal.y = float(pitch) * HEAD_PITCH_RATE_RAD_S
+            gimbal.z = 0.0
+            self.gimbal_pub.publish(gimbal)
+            self.gimbal_was_armed = True
+            self.gimbal_zero_frames = 0
+        else:
+            if self.gimbal_was_armed:
+                self.gimbal_zero_frames = ZERO_BURST_FRAMES
+                self.gimbal_was_armed = False
+            if self.gimbal_zero_frames > 0:
+                self.gimbal_pub.publish(Vector3())
+                self.gimbal_zero_frames -= 1
+
+    def _teleop_tick(self):
+        with self.lock:
+            if (self.owner is None and self.teleop_zero_frames == 0
+                    and self.gimbal_zero_frames == 0 and not self.manual_override_active):
+                self.teleop_timer.cancel()
+                return
+            self._publish_teleop_locked(time.monotonic())
+
+    def publish_goal_marker_locked(self, pose_stamped, state):
+        marker = Marker()
+        marker.header.frame_id = pose_stamped.header.frame_id if pose_stamped else 'map'
+        marker.header.stamp = self.get_clock().now().to_msg()
+        marker.ns = 'sentry_goal'
+        marker.id = 0
+        if pose_stamped is None:
+            marker.action = Marker.DELETE
+        else:
+            marker.type = Marker.ARROW
+            marker.action = Marker.ADD
+            marker.pose = pose_stamped.pose
+            if state == 'active':
+                marker.scale.x, marker.scale.y, marker.scale.z = 0.72, 0.13, 0.13
+                marker.color.r, marker.color.g, marker.color.b, marker.color.a = 0.20, 0.85, 0.56, 0.95
+            else:
+                marker.scale.x, marker.scale.y, marker.scale.z = 0.65, 0.12, 0.12
+                marker.color.r, marker.color.g, marker.color.b, marker.color.a = 0.58, 0.45, 0.98, 0.95
+        try:
+            self.staged_goal_pub.publish(marker)
+        except RuntimeError:
+            pass
+
     def publish_motion_stop(self):
         try:
             self.motion_stop_pub.publish(Bool(data=True))
@@ -303,17 +633,27 @@ class Operator(Node):
 
     def assert_motion_stop(self):
         self.motion_stop_active = True
-        self.pending_drive = None
-        # Invalidates incoming drive messages now while retaining the claimed
-        # WASD lease details for the asynchronous release in tick().
+        self.spin_requires_release = True
         self.owner = None
         self.owner_seen = 0.0
+        self._clear_teleop_motion_locked(burst=True)
         published = self.publish_motion_stop()
         try:
             self.cancel_goal()
         except RuntimeError as error:
             self.add_log('operator', f'Could not cancel the operator goal: {error}')
         return published
+
+    def clear_motion_stop(self):
+        self.motion_stop_active = False
+        self.motion_stop_release_retry_at = 0.0
+        try:
+            self.motion_stop_pub.publish(Bool(data=False))
+            self.motion_stop_published = False
+            return True
+        except RuntimeError as error:
+            self.add_log('operator', f'Software motion stop clear failed: {error}')
+            return False
 
     def command(self, msg):
         data = decode(msg)
@@ -332,25 +672,56 @@ class Operator(Node):
                     self.receipt(request_id, True, 'Software motion stop asserted')
                 else:
                     self.receipt(request_id, False, 'Software motion stop publish failed; retrying')
+                self.publish_status_locked()
+                return
+            if action == 'robot_resume':
+                if self.clear_motion_stop():
+                    self.receipt(request_id, True, 'Software motion stop cleared')
+                else:
+                    self.receipt(request_id, False, 'Software motion stop clear failed')
+                self.publish_status_locked()
                 return
             if action == 'manual_start' and self.motion_stop_active:
                 self.receipt(request_id, False, MOTION_STOP_ACTIVE)
+                self.publish_status_locked()
                 return
             if action == 'nav_cancel':
                 self.receipt(request_id, True, self.cancel_goal())
+                self.publish_status_locked()
                 return
             if action == 'goal_send':
                 if 'goal_stage_token' in data:
                     token = data['goal_stage_token']
                     if not isinstance(token, str) or token != self.staged_goal_token():
                         self.receipt(request_id, False, 'Staged goal changed; confirm the current goal')
+                        self.publish_status_locked()
                         return
                 try:
                     self.send_goal()
                     self.receipt(request_id, True, 'Goal sent to Nav2')
                 except ValueError as error:
                     self.receipt(request_id, False, str(error))
+                self.publish_status_locked()
                 return
+
+            # Fast in-process manual lease when stack already runs bridge + twist_mux
+            if action == 'manual_start' and self.mode != 'idle' and not self.busy:
+                try:
+                    result = self.start_manual_fast_locked(data.get('owner'))
+                    self.receipt(request_id, True, result)
+                except (OSError, RuntimeError, ValueError) as error:
+                    self.receipt(request_id, False, str(error))
+                self.publish_status_locked()
+                return
+            if action == 'manual_stop' and not self.processes.running('teleop_base') and not self.busy:
+                try:
+                    result = self.stop_manual_fast_locked(data.get('owner'))
+                    self.receipt(request_id, True, result)
+                except (OSError, RuntimeError, ValueError) as error:
+                    self.receipt(request_id, False, str(error))
+                self.publish_status_locked()
+                return
+
             handlers = {
                 'sensors_start': self.start_sensors,
                 'sensors_stop': self.stop_sensors,
@@ -366,12 +737,15 @@ class Operator(Node):
             }
             if action not in handlers:
                 self.receipt(request_id, False, 'Unknown operator command')
+                self.publish_status_locked()
                 return
             if self.busy:
                 self.receipt(request_id, False, 'Another operation is in progress')
+                self.publish_status_locked()
                 return
             self.busy = threading.Thread(target=self.operate, args=(request_id, handlers[action]), daemon=True)
             self.busy.start()
+            self.publish_status_locked()
 
     def operate(self, request_id, handler):
         try:
@@ -386,15 +760,17 @@ class Operator(Node):
             with self.lock:
                 self.phase_override = None
                 self.busy = None
+                self._cache_at = 0.0
+                self.publish_status_locked()
 
     def start_sensors(self):
         if self.mode != 'idle' or self.processes.running('stack'):
             raise RuntimeError('Mapping or navigation already manages LiDAR')
         if self.processes.running('sensors'):
             return 'LiDAR preview is already running'
-        wasd_running = self.processes.running('wasd')
-        own_wasd = wasd_running and self.standalone_lock is not None
-        if self.external_sensors() or (not own_wasd and (wasd_running or self.owner or self.external_nodes())):
+        teleop_running = self.processes.running('teleop_base')
+        own_teleop = teleop_running and self.standalone_lock is not None
+        if self.external_sensors() or (not own_teleop and (teleop_running or self.owner or self.external_nodes())):
             raise RuntimeError('Another workflow owns the ROS stack or LiDAR')
         fd = self.standalone_lock_fd()
         try:
@@ -405,6 +781,7 @@ class Operator(Node):
         except (OSError, RuntimeError):
             self.release_standalone_lock_if_unused()
             raise
+        self.invalidate_caches()
         return 'LiDAR starting; waiting for both sensors'
 
     def stop_sensors(self):
@@ -420,14 +797,15 @@ class Operator(Node):
         finally:
             self.sensors_stopping = False
             self.release_standalone_lock_if_unused()
+            self.invalidate_caches()
         return 'LiDAR preview stopped'
 
-    def sensors_discovering(self, running):
+    def sensors_discovering(self, running, cached=False):
         return (self.mode == 'idle' and not running and self.sensors_stopped_at > 0
                 and time.monotonic() - self.sensors_stopped_at < 20
-                and (self.standalone_lock is not None or not self.stack_busy())
-                and (self.processes.running('wasd') or not self.external_nodes())
-                and self.external_sensors())
+                and (self.standalone_lock is not None or not self.stack_busy(cached=cached))
+                and (self.processes.running('teleop_base') or not self.external_nodes(cached=cached))
+                and self.external_sensors(cached=cached))
 
     def wait_for_sensor_graph(self):
         deadline = time.monotonic() + 12
@@ -444,9 +822,9 @@ class Operator(Node):
             raise RuntimeError('Stop the current mapping or navigation session first')
         if mode == 'nav' and not self.map_exists(name):
             raise ValueError('The saved map requires matching PCD, PGM and YAML files')
-        if self.processes.running('wasd') or self.owner:
+        if self.processes.running('teleop_base') or self.owner:
             self.stop_manual()
-            self.done.wait(0.5)
+            self.done.wait(0.3)
         had_preview = self.processes.running('sensors')
         if had_preview:
             self.stop_sensors()
@@ -468,6 +846,10 @@ class Operator(Node):
                 self.localized = False
                 self.started = time.monotonic()
                 self.goal = 'idle'
+                self.goal_reason = None
+                self.goal_candidate = None
+                self.active_goal_pose = None
+                self.publish_goal_marker_locked(None, 'delete')
                 self.processes.start('stack', [mode, name, 'use_rviz:=false'], environment)
                 self.mode, self.map_name = mode, name
         except (OSError, RuntimeError):
@@ -478,6 +860,7 @@ class Operator(Node):
                 except (OSError, RuntimeError) as error:
                     self.add_log('sensors', f'Could not restore LiDAR preview: {error}')
             raise
+        self.invalidate_caches()
         if self.map_stage is not None:
             return f'Mapping with {name}; saving will replace the previous map'
         return f'{mode} starting with {name}; waiting for live ROS data'
@@ -494,7 +877,7 @@ class Operator(Node):
         if self.mode != 'map' or self.phase() != 'ready':
             raise RuntimeError('Mapping needs live dual-LiDAR and odometry data before saving')
         self.phase_override = 'saving'
-        if self.owner or self.processes.running('wasd'):
+        if self.owner or self.processes.running('teleop_base'):
             self.stop_manual()
         staging = self.map_stage
         environment = {'MID360_MAPS_DIR': str(staging)} if staging is not None else None
@@ -507,6 +890,7 @@ class Operator(Node):
         if (self.done.is_set() or self.processes.running('save') or self.processes.poll('save') != 0
                 or not map_files_exist(staging or self.maps_dir, self.map_name)):
             raise RuntimeError('Map save failed; see the log. Mapping remains running')
+        self.invalidate_caches()
         if staging is not None:
             try:
                 backup = publish_map(staging, self.maps_dir, self.map_name)
@@ -520,12 +904,11 @@ class Operator(Node):
     def stop_stack(self):
         if self.mode != 'map':
             return self.end_stack()
+        if self.phase() != 'ready':
+            raise RuntimeError('Mapping is not ready to save yet; use Discard to stop without saving')
         saved = self.save_map()
-        try:
-            self.end_stack()
-        except (OSError, RuntimeError) as error:
-            raise RuntimeError(f'{saved}. Could not stop mapping: {error}') from error
-        return f'{saved}. Mapping stopped'
+        self.end_stack()
+        return f'{saved}; mapping stopped'
 
     def discard_map(self):
         if self.mode != 'map':
@@ -534,7 +917,7 @@ class Operator(Node):
 
     def end_stack(self):
         self.phase_override = 'stopping'
-        if self.owner or self.processes.running('wasd'):
+        if self.owner or self.processes.running('teleop_base'):
             self.stop_manual()
         with self.lock:
             self.cancel_goal()
@@ -542,94 +925,126 @@ class Operator(Node):
         self.clear_map_stage()
         with self.lock:
             self.mode, self.map_name = 'idle', None
+            self.localized = False
             self.goal_epoch += 1
             self.goal_pending = False
             self.goal_handle = None
+            self.goal_candidate = None
+            self.active_goal_pose = None
             self.goal = 'idle'
+            self.goal_reason = None
+            self.publish_goal_marker_locked(None, 'delete')
+        self.invalidate_caches()
         return 'Stack stopped'
 
-    def wasd_request(self, action, data, token):
-        query = urlencode({'token': token})
-        req = Request(f'http://127.0.0.1:{WASD_PORT}/api/{action}?{query}',
-                      data=json.dumps(data).encode(), headers={'Content-Type': 'application/json'})
-        with urlopen(req, timeout=0.2) as response:
-            return json.load(response)
-
-    def start_manual(self, owner):
+    def _validate_manual_start_locked(self, owner):
         if not identifier(owner):
             raise ValueError('Invalid manual-control owner')
         if self.motion_stop_active:
             raise RuntimeError(MOTION_STOP_ACTIVE)
         if self.owner:
             raise RuntimeError('Manual control is already reserved')
-        stack_ready = self.mode != 'idle' and self.phase() in {'starting', 'ready'}
-        if not (self.mode == 'idle' or stack_ready):
-            raise RuntimeError('Wait for the chassis bridge or stop the failed stack')
         if 'wasd_web_teleop' in self.get_node_names():
             raise RuntimeError('An existing terminal owns WASD')
-        if stack_ready and not self.fresh('/wheel/odom'):
+
+    def start_manual_fast_locked(self, owner):
+        self._validate_manual_start_locked(owner)
+        if self.phase() not in {'starting', 'ready'}:
+            raise RuntimeError('Wait for the chassis bridge or stop the failed stack')
+        if not self.fresh('/wheel/odom'):
             raise RuntimeError('Waiting for live chassis telemetry')
-        pass_fds = ()
-        if not stack_ready:
-            own_sensors = self.standalone_lock is not None and self.processes.running('sensors')
-            if self.external_nodes() or (not own_sensors and self.external_sensors()):
-                raise RuntimeError('Another terminal owns the ROS workspace or chassis')
-            pass_fds = (self.standalone_lock_fd(),)
-            with self.lock:
-                self.samples.pop('/wheel/odom', None)
+        now = time.monotonic()
+        self.owner = owner
+        self.owner_seen = now
+        self.teleop_last_drive_at = now
+        self.sequence = -1
+        self.teleop_axes = (0, 0, 0)
+        self.teleop_pitch = 0
+        self.teleop_pan = 0
+        self._ensure_teleop_timer_locked()
+        self.cancel_goal()
+        return 'Direct teleop lease granted. Hold a key to move'
+
+    def stop_manual_fast_locked(self, owner=None):
+        if owner is not None and self.owner != owner:
+            raise RuntimeError('This panel does not own manual control')
+        self.owner = None
+        self.owner_seen = 0.0
+        self._clear_teleop_motion_locked(burst=True)
+        return 'Manual control released'
+
+    def start_manual(self, owner):
+        with self.lock:
+            self._validate_manual_start_locked(owner)
+            stack_ready = self.mode != 'idle' and self.phase() in {'starting', 'ready'}
+            if stack_ready:
+                return self.start_manual_fast_locked(owner)
+            if self.mode != 'idle':
+                raise RuntimeError('Wait for the chassis bridge or stop the failed stack')
+
+        own_sensors = self.standalone_lock is not None and self.processes.running('sensors')
+        if self.external_nodes() or (not own_sensors and self.external_sensors()):
+            raise RuntimeError('Another terminal owns the ROS workspace or chassis')
+        pass_fds = (self.standalone_lock_fd(),)
+        with self.lock:
+            self.samples.pop('/wheel/odom', None)
         try:
             with self.lock:
                 if self.motion_stop_active:
                     raise RuntimeError(MOTION_STOP_ACTIVE)
-                self.was_token = secrets.token_urlsafe(24)
-                self.processes.start('wasd', ['wasd', '--host', '127.0.0.1', '--port', str(WASD_PORT),
-                                              '--token', self.was_token], pass_fds=pass_fds)
-            deadline = time.monotonic() + 25
-            while time.monotonic() < deadline and self.processes.running('wasd') and not self.done.is_set():
+                self.processes.start_command(
+                    'teleop_base',
+                    ['ros2', 'launch', 'mid360_nav_bringup', 'teleop_base.launch.py'],
+                    pass_fds=pass_fds,
+                )
+            deadline = time.monotonic() + 20.0
+            while (time.monotonic() < deadline
+                   and self.processes.running('teleop_base')
+                   and not self.done.is_set()):
                 if self.motion_stop_active:
                     raise RuntimeError(MOTION_STOP_ACTIVE)
-                try:
-                    if self.wasd_request('claim', {'client': owner}, self.was_token)['ok']:
-                        break
-                except (OSError, ValueError):
-                    pass
-                self.done.wait(0.15)
+                nodes = set(self.get_node_names())
+                if {'sentry_nav2_bridge', 'twist_mux'}.issubset(nodes) and self.fresh('/wheel/odom'):
+                    break
+                self.done.wait(0.1)
             else:
-                raise RuntimeError('WASD did not become ready; see the log')
+                raise RuntimeError('Chassis bridge did not become ready; see the log')
             with self.lock:
-                self.claimed = owner
                 if self.motion_stop_active:
                     raise RuntimeError(MOTION_STOP_ACTIVE)
+                now = time.monotonic()
                 self.owner = owner
-                self.owner_seen = time.monotonic()
+                self.owner_seen = now
+                self.teleop_last_drive_at = now
                 self.sequence = -1
+                self.teleop_axes = (0, 0, 0)
+                self.teleop_pitch = 0
+                self.teleop_pan = 0
+                self._ensure_teleop_timer_locked()
                 self.cancel_goal()
         except (OSError, RuntimeError, ValueError):
             self.stop_manual()
             raise
-        return 'Manual control reserved. Hold a direction to move'
+        self.invalidate_caches()
+        return 'Direct teleop ready. Hold a key to move'
 
     def stop_manual(self, owner=None):
         with self.lock:
             if owner is not None and self.owner != owner:
                 raise RuntimeError('This panel does not own manual control')
-            old_owner, token = self.claimed, self.was_token
-            self.owner = self.claimed = self.pending_drive = None
-        if old_owner and token:
-            try:
-                self.wasd_request('release', {'client': old_owner}, token)
-            except (OSError, ValueError):
-                pass  # The WASD watchdog also expires the lease.
+            self.owner = None
+            self.owner_seen = 0.0
+            self._clear_teleop_motion_locked(burst=True)
         try:
-            self.processes.stop('wasd')
+            self.processes.stop('teleop_base')
         finally:
             with self.lock:
-                self.was_token = None
                 if self.motion_stop_active:
                     self.motion_stop_release_retry_at = (
                         time.monotonic() + MOTION_STOP_RELEASE_RETRY_SECONDS
                     )
                 self.release_standalone_lock_if_unused()
+                self._cache_at = 0.0
         return 'Manual control released'
 
     def drive(self, msg):
@@ -640,47 +1055,33 @@ class Operator(Node):
         speed = data.get('speed_scale', 0.50)
         if type(speed) not in (int, float) or speed not in MANUAL_SPEEDS:
             return
-        axes = [data.get(key) for key in ('forward', 'left', 'turn')]
-        pitch = data.get('pitch', 0)  # +1 = head up; the MCU enforces the pitch limits
-        pan = data.get('camera_pan', 0)  # head yaw: -1 = left (j), +1 = right (l)
+        axes = tuple(data.get(key) for key in ('forward', 'left', 'turn'))
+        pitch = data.get('pitch', 0)  # +1 = head up; MCU enforces stops
+        pan = data.get('camera_pan', 0)  # -1 = left (j), +1 = right (l)
         if type(seq) is not int or not all(type(axis) in (int, float) and axis in (-1, 0, 1)
                                            for axis in (*axes, pitch, pan)):
             return
         now = time.monotonic()
         with self.lock:
-            if (self.motion_stop_active or not self.owner or self.owner != data.get('owner')
+            if (self.motion_stop_active or self.external_estop
+                    or not self.owner or self.owner != data.get('owner')
                     or seq <= self.sequence):
                 return
             self.sequence = seq
             self.owner_seen = now
+            self.teleop_last_drive_at = now
+            self.teleop_speed = float(speed)
             if not self.fresh('/wheel/odom') or self.phase_override in {'saving', 'stopping'}:
-                axes = [0, 0, 0]
-                pitch = pan = 0
-            keys = [pair[axis < 0] for pair, axis in zip(('ws', 'ad', 'qe', 'ik'), (*axes, pitch)) if axis]
-            armed = bool(keys)
-            if pan:
-                keys.append('j' if pan < 0 else 'l')  # teleop drops it at the yaw limit
-            self.pending_drive = (now, self.was_token, {
-                'client': self.owner, 'sequence': seq, 'armed': armed, 'keys': keys, 'speed_scale': speed,
-                'head_yaw_armed': bool(pan),
-            })
-
-    def relay_drive(self):
-        while not self.done.wait(0.025):
-            with self.lock:
-                pending = self.pending_drive
-                self.pending_drive = None
-            if not pending:
-                continue
-            received, token, payload = pending
-            if self.motion_stop_active or time.monotonic() - received > 0.2 or token is None:
-                continue
-            try:
-                self.wasd_request('control', payload, token)
-            except (OSError, ValueError):
-                with self.lock:
-                    if self.owner == payload['client'] and self.was_token == token:
-                        self.owner_seen = 0.0
+                self.teleop_axes = (0, 0, 0)
+                self.teleop_pitch = 0
+                self.teleop_pan = 0
+            else:
+                self.teleop_axes = (int(axes[0]), int(axes[1]), int(axes[2]))
+                self.teleop_pitch = int(pitch)
+                self.teleop_pan = int(pan)
+            # Event-driven immediate publish eliminates 25 ms relay sleep + HTTP hop
+            self._ensure_teleop_timer_locked()
+            self._publish_teleop_locked(now)
 
     def start_logger(self):
         if self.processes.running('logger'):
@@ -692,12 +1093,16 @@ class Operator(Node):
         self.processes.start('logger', ['logger', '--connect', 'normal', '--ws-host', '127.0.0.1',
                                         '--ws-port', port, '--http-host', '127.0.0.1', '--http-port', port])
         self.rtt.start()
+        with self.lock:
+            if self.telemetry_timer.is_canceled():
+                self.telemetry_timer.reset()
         return 'RTT logger starting; the log will report probe connection'
 
     def stop_logger(self):
         self.rtt.stop()
         with self.lock:
             self.rtt_frame = None
+            self.telemetry_timer.cancel()
         self.processes.stop('logger')
         return 'RTT logger stopped'
 
@@ -712,7 +1117,10 @@ class Operator(Node):
         with self.lock:
             if not self.motion_stop_active and self.valid_pose(msg, msg.pose):
                 self.goal_candidate = msg
-                self.message = 'Goal staged. Press Send goal after checking the location'
+                self.goal_reason = None
+                self.message = 'Goal staged. Press Execute goal after checking the 3D marker'
+                self.publish_goal_marker_locked(msg, 'staged')
+                self.publish_status_locked()
 
     def staged_goal_token(self):
         if self.goal_candidate is None:
@@ -721,13 +1129,15 @@ class Operator(Node):
         return f'{stamp.sec}:{stamp.nanosec}'
 
     def seed_pose(self, msg):
-        if (self.valid_pose(msg, msg.pose.pose) and self.phase() in {'starting', 'ready'}
-                and all(math.isfinite(value) for value in msg.pose.covariance)):
-            self.cancel_goal()
-            self.localized = False
-            msg.header.stamp = self.get_clock().now().to_msg()
-            self.initialpose_pub.publish(msg)
-            self.message = 'Initial pose sent to ICP; waiting for localization'
+        with self.lock:
+            if (self.valid_pose(msg, msg.pose.pose) and self.phase() in {'starting', 'ready'}
+                    and all(math.isfinite(value) for value in msg.pose.covariance)):
+                self.cancel_goal()
+                self.localized = False
+                msg.header.stamp = self.get_clock().now().to_msg()
+                self.initialpose_pub.publish(msg)
+                self.message = 'Initial pose sent to ICP; waiting for localization'
+                self.publish_status_locked()
 
     def send_goal(self):
         if self.motion_stop_active:
@@ -741,11 +1151,13 @@ class Operator(Node):
             raise ValueError('Choose a goal with the Foxglove 3D 2D Pose tool first')
         pose = self.goal_candidate
         self.goal_candidate = None
+        self.active_goal_pose = pose
         pose.header.stamp = self.get_clock().now().to_msg()
         self.goal_pending, self.cancel_on_accept = True, False
         self.goal = 'sending'
         self.goal_reason = None
         self.nav_warnings.clear()
+        self.publish_goal_marker_locked(pose, 'active')
         future = self.goal_client.send_goal_async(NavigateToPose.Goal(pose=pose))
         epoch = self.goal_epoch
         future.add_done_callback(lambda result: self.goal_response(result, epoch))
@@ -760,21 +1172,29 @@ class Operator(Node):
             except Exception as error:
                 self.add_log('navigation', f'Goal request failed: {error}')
                 self.goal = 'rejected'
+                self.active_goal_pose = None
+                self.publish_goal_marker_locked(self.goal_candidate, 'staged' if self.goal_candidate else 'delete')
+                self.publish_status_locked()
                 return
             if not handle or not handle.accepted:
                 self.goal = 'rejected'
+                self.active_goal_pose = None
+                self.publish_goal_marker_locked(self.goal_candidate, 'staged' if self.goal_candidate else 'delete')
+                self.publish_status_locked()
                 return
             self.goal_handle = handle
             self.goal = 'active'
             handle.get_result_async().add_done_callback(lambda result: self.goal_result(result, epoch))
             if self.cancel_on_accept or self.mode != 'nav':
                 self.cancel_goal()
+            self.publish_status_locked()
 
     def goal_result(self, future, epoch):
         with self.lock:
             if epoch != self.goal_epoch:
                 return
             self.goal_handle = None
+            self.active_goal_pose = None
             try:
                 status = future.result().status
             except Exception as error:
@@ -786,6 +1206,8 @@ class Operator(Node):
                 self.goal_reason = nav_failure_reason(list(self.nav_warnings))
                 self.message = f'Goal failed: {self.goal_reason}'
                 self.add_log('navigation', self.message)
+            self.publish_goal_marker_locked(self.goal_candidate, 'staged' if self.goal_candidate else 'delete')
+            self.publish_status_locked()
 
     def observe_health(self, msg):
         try:
@@ -806,12 +1228,65 @@ class Operator(Node):
 
     def cancel_goal(self):
         self.goal_candidate = None
+        self.active_goal_pose = None
         self.cancel_on_accept = True
+        self.publish_goal_marker_locked(None, 'delete')
         if self.goal_handle:
             self.goal = 'canceling'
             self.goal_handle.cancel_goal_async()
             return 'Goal cancellation requested'
         return 'Staged goal cleared'
+
+    def publish_status_locked(self):
+        if self.done.is_set():
+            return
+        sensors_running = self.processes.running('sensors')
+        phase = self.phase(cached=True)
+        display_pose = self.goal_candidate or self.active_goal_pose
+        goal_target = None
+        if self.goal_candidate:
+            p = self.goal_candidate.pose.position
+            goal_target = f'{p.x:.2f}, {p.y:.2f} m'
+        status = dict(
+            mode=self.mode,
+            phase=phase,
+            map=self.map_name,
+            maps=self.available_maps(cached=True),
+            manual=self.owner is not None,
+            manual_owner=self.owner,
+            direct_teleop_supported=True,
+            logger=self.processes.running('logger'),
+            logger_attached=self.rtt.connected,
+            serial=self.fresh('/wheel/odom'),
+            localized=bool(self.localized),
+            lidar_live=self.fresh(FUSED_LIDAR),
+            lidar_age_ms=self.sample_age_ms(FUSED_LIDAR),
+            odom_live=self.fresh('/odom'),
+            busy=self.busy is not None,
+            sensors_supported=True,
+            sensors_running=sensors_running,
+            standalone_parallel_supported=True,
+            sensors_phase=self.sensors_phase(sensors_running, cached=True),
+            sensors_discovering=self.sensors_discovering(sensors_running, cached=True),
+            manual_speed_supported=True,
+            head_pitch_supported=True,
+            camera_pan_supported=True,
+            motion_stop_supported=True,
+            motion_stop_active=self.motion_stop_active,
+            motion_stop_published=self.motion_stop_published,
+            goal=self.goal,
+            goal_target=goal_target,
+            goal_pose=pose_summary(display_pose),
+            goal_stage_token=self.staged_goal_token(),
+            goal_reason=self.goal_reason,
+            health=self.health if time.monotonic() - self.health_at <= 1.0 else None,
+            message=self.message,
+            receipts=list(self.receipts.values()),
+        )
+        try:
+            self.status_pub.publish(String(data=json.dumps(status, ensure_ascii=False)))
+        except RuntimeError:
+            pass
 
     def tick(self):
         with self.lock:
@@ -820,42 +1295,30 @@ class Operator(Node):
             if not self.busy:
                 self.release_standalone_lock_if_unused()
                 now = time.monotonic()
-                wasd_running = ((self.owner is not None or self.motion_stop_active)
-                                and self.processes.running('wasd'))
-                manual_expired = self.owner and (not wasd_running or now - self.owner_seen > 2.5)
-                # Check only our managed process so a failed teardown can be
-                # retried after stop_manual() has revoked the lease.
-                stop_release_due = (self.motion_stop_active and now >= self.motion_stop_release_retry_at
-                                    and (self.claimed is not None or wasd_running))
-                if stop_release_due or manual_expired:
+                teleop_running = self.processes.running('teleop_base')
+                if self.owner is not None:
+                    bridge_lost = (self.mode == 'idle' and not teleop_running)
+                    lease_expired = now - self.owner_seen > 2.5
+                    if bridge_lost or lease_expired:
+                        if teleop_running:
+                            self.busy = threading.Thread(
+                                target=self.operate,
+                                args=(secrets.token_hex(12), self.stop_manual),
+                                daemon=True,
+                            )
+                            self.busy.start()
+                        else:
+                            self.stop_manual_fast_locked()
+                elif (self.motion_stop_active
+                      and now >= self.motion_stop_release_retry_at
+                      and teleop_running):
                     self.busy = threading.Thread(
-                        target=self.operate, args=(secrets.token_hex(12), self.stop_manual), daemon=True,
+                        target=self.operate,
+                        args=(secrets.token_hex(12), self.stop_manual),
+                        daemon=True,
                     )
                     self.busy.start()
-            sensors_running = self.processes.running('sensors')
-            phase = self.phase()
-            goal_target = None
-            if self.goal_candidate:
-                p = self.goal_candidate.pose.position
-                goal_target = f'{p.x:.2f}, {p.y:.2f} m'
-            status = dict(mode=self.mode, phase=phase, map=self.map_name, maps=self.available_maps(),
-                          manual=self.owner is not None, manual_owner=self.owner,
-                          logger=self.processes.running('logger'), logger_attached=self.rtt.connected,
-                          serial=self.fresh('/wheel/odom'), busy=self.busy is not None,
-                          sensors_supported=True, sensors_running=sensors_running,
-                          standalone_parallel_supported=True,
-                          sensors_phase=self.sensors_phase(sensors_running),
-                          sensors_discovering=self.sensors_discovering(sensors_running),
-                          manual_speed_supported=True, head_pitch_supported=True,
-                          camera_pan_supported=True,
-                          motion_stop_supported=True, motion_stop_active=self.motion_stop_active,
-                          motion_stop_published=self.motion_stop_published,
-                          goal=self.goal, goal_target=goal_target, goal_stage_token=self.staged_goal_token(),
-                          goal_reason=self.goal_reason,
-                          health=self.health if time.monotonic() - self.health_at <= 1.0 else None,
-                          message=self.message,
-                          receipts=list(self.receipts.values()))
-            self.status_pub.publish(String(data=json.dumps(status, ensure_ascii=False)))
+            self.publish_status_locked()
             for _ in range(min(len(self.logs), 20)):
                 source, text = self.logs.popleft()
                 self.log_pub.publish(String(data=json.dumps(dict(source=source, text=text), ensure_ascii=False)))
@@ -879,10 +1342,14 @@ def run(project, workspace):
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: shutdown.set())
     node = Operator(project, workspace)
+    executor = SingleThreadedExecutor()
+    executor.add_node(node)
     try:
-        while not shutdown.is_set():
-            rclpy.spin_once(node, timeout_sec=0.15)
+        while not shutdown.is_set() and rclpy.ok():
+            executor.spin_once(timeout_sec=0.25)
     finally:
+        executor.remove_node(node)
+        executor.shutdown()
         node.close()
         node.destroy_node()
         if rclpy.ok():

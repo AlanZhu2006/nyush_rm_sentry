@@ -1,4 +1,4 @@
-"""Launch the loopback Foxglove Bridge and its fixed command handler together."""
+"""Launch the read-only Foxglove Bridge, zero-compression gateway, and Sentry operator."""
 
 import os
 from pathlib import Path
@@ -32,7 +32,7 @@ def generate_launch_description():
             target_action=bridge, on_exit=[Shutdown(reason='Foxglove Bridge exited')],
         )),
         RegisterEventHandler(OnProcessExit(
-            target_action=gateway, on_exit=[Shutdown(reason='Foxglove WebSocket filter exited')],
+            target_action=gateway, on_exit=[Shutdown(reason='Foxglove WebSocket gateway exited')],
         )),
         operator,
         bridge,

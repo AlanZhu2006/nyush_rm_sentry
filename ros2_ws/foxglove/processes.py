@@ -1,4 +1,6 @@
-"""Run and stop the NUC operator's Just recipes without a shell."""
+"""Run and stop the NUC operator's workflows without a shell."""
+
+from __future__ import annotations
 
 import logging
 import os
@@ -44,6 +46,7 @@ class ProcessManager:
         self._env = dict(env)
         self._log = log
         self._processes: dict[str, subprocess.Popen[bytes]] = {}
+        self._exit_codes: dict[str, int] = {}
         self._lock = threading.Lock()
         self._closed = False
 
@@ -51,18 +54,27 @@ class ProcessManager:
         self, key: str, args: list[str], env_overrides: dict[str, str] | None = None,
         *, pass_fds: tuple[int, ...] = (),
     ) -> None:
+        env = self._env | (env_overrides or {})
+        runner = shutil.which('just', path=env.get('PATH'))
+        if not runner:
+            raise FileNotFoundError('Could not find just in PATH')
+        cmd = [runner, '--justfile', str(self._project / 'justfile'), *args]
+        self.start_command(key, cmd, env_overrides, pass_fds=pass_fds)
+
+    def start_command(
+        self, key: str, cmd: list[str], env_overrides: dict[str, str] | None = None,
+        *, pass_fds: tuple[int, ...] = (),
+    ) -> None:
         with self._lock:
             if self._closed:
                 raise RuntimeError('Process manager is closed')
             previous = self._processes.get(key)
-            if previous is not None and self._is_running(previous):
+            if previous is not None and self._is_running_locked(key, previous):
                 raise RuntimeError(f'{key} is already running')
             env = self._env | (env_overrides or {})
-            runner = shutil.which('just', path=env.get('PATH'))
-            if not runner:
-                raise FileNotFoundError('Could not find just in PATH')
+            self._exit_codes.pop(key, None)
             process = subprocess.Popen(
-                [runner, '--justfile', str(self._project / 'justfile'), *args],
+                cmd,
                 cwd=self._project, env=env, stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
                 pass_fds=pass_fds,
@@ -94,16 +106,36 @@ class ProcessManager:
     def poll(self, key: str) -> int | None:
         with self._lock:
             process = self._processes.get(key)
-        return process.poll() if process is not None else None
+            if process is None:
+                return self._exit_codes.get(key)
+            code = process.poll()
+            if code is not None:
+                self._exit_codes[key] = code
+            return code
 
     @staticmethod
     def _is_running(process: subprocess.Popen[bytes]) -> bool:
         return process.poll() is None or bool(_session_groups(process.pid))
 
+    def _is_running_locked(self, key: str, process: subprocess.Popen[bytes]) -> bool:
+        code = process.poll()
+        if code is None:
+            return True
+        if _session_groups(process.pid):
+            return True
+        # Reap dead entries once no session members remain so future polls
+        # avoid scanning /proc repeatedly.
+        self._exit_codes[key] = code
+        if self._processes.get(key) is process:
+            del self._processes[key]
+        return False
+
     def running(self, key: str) -> bool:
         with self._lock:
             process = self._processes.get(key)
-        return process is not None and self._is_running(process)
+            if process is None:
+                return False
+            return self._is_running_locked(key, process)
 
     @staticmethod
     def _wait_for_exit(process: subprocess.Popen[bytes], timeout: float) -> bool:
@@ -119,7 +151,8 @@ class ProcessManager:
         with self._lock:
             process = self._processes.get(key)
         if process is None:
-            return None
+            with self._lock:
+                return self._exit_codes.get(key)
 
         # The mapping wrapper traps SIGINT and stops its own ROS launch group.
         # Give it time to finish even if the just parent exits first.
@@ -133,7 +166,13 @@ class ProcessManager:
                     break
             else:
                 raise TimeoutError(f'{key} did not stop after SIGKILL')
-        return process.poll()
+        code = process.poll()
+        with self._lock:
+            if code is not None:
+                self._exit_codes[key] = code
+            if self._processes.get(key) is process:
+                del self._processes[key]
+        return code
 
     def close(self) -> None:
         with self._lock:

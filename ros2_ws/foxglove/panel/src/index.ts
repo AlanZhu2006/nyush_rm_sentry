@@ -2,58 +2,45 @@ import type { ExtensionContext, PanelExtensionContext } from "@foxglove/extensio
 import { ros2humble } from "@foxglove/rosmsg-msgs-common";
 
 import { panelStyle } from "./style";
-import { createDemoTransport } from "./demoTransport";
-import { createMapWorkspace, liveCloudTopics, liveTransformTopics, mappingScanTopic, navigationGridTopic } from "./mapWorkspace";
-import type { LiveCloudLayer, LiveMapPose, MapDisplayPreferences } from "./mapWorkspace";
-import { fusedTopic, primaryRawTopic, secondaryRawTopic } from "./liveCloud";
+import { createDemoTransport, type DemoScenario } from "./demoTransport";
 import { detectLoggerSeverity, loggerWorkspaceMarkup, mountLoggerWorkspace } from "./loggerWorkspace";
 import { createHeadYawView, headYawHealthTopics } from "./headYaw";
-import { createCameraPanView } from "./cameraPan";
 import { createHealthView, createPitchGauge, parseHealth, type Health } from "./health";
 import { createTelemetryView, rttTopics } from "./telemetry";
+
+/* A hexagonal turret housing around a sighting reticle. */
+const brandMark = `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor"
+  stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M12 2.6 20.2 7.3v9.4L12 21.4 3.8 16.7V7.3Z"/>
+  <circle cx="12" cy="12" r="3"/><path d="M12 5.7v2.4M12 15.9v2.4M5.7 12h2.4M15.9 12h2.4"/></svg>`;
+
+const operatorEndpoint = "ws://127.0.0.1:8766";
 
 const topics = {
   command: "/sentry/operator/command",
   drive: "/sentry/operator/drive",
   status: "/sentry/operator/status",
   log: "/sentry/operator/log",
-  goal: "/sentry/operator/goal",
-  initialPose: "/sentry/operator/initialpose",
 };
 const stringSchema = "std_msgs/msg/String";
-const poseSchema = "geometry_msgs/msg/PoseStamped";
-const estimateSchema = "geometry_msgs/msg/PoseWithCovarianceStamped";
-const messageNames = [
-  "std_msgs/String",
-  "std_msgs/Header",
-  "geometry_msgs/Pose",
-  "geometry_msgs/Point",
-  "geometry_msgs/Quaternion",
-  "geometry_msgs/PoseStamped",
-  "geometry_msgs/PoseWithCovariance",
-  "geometry_msgs/PoseWithCovarianceStamped",
-  "builtin_interfaces/Time",
-] as const satisfies readonly (keyof typeof ros2humble)[];
-const datatypes = new Map(messageNames.flatMap((name) => {
-  const definition = ros2humble[name];
-  return [[name, definition], [name.replace("/", "/msg/"), definition]] as const;
-}));
+const messageNames = ["std_msgs/String"] as const satisfies readonly (keyof typeof ros2humble)[];
+const datatypes = new Map(
+  messageNames.flatMap((name) => {
+    const definition = ros2humble[name];
+    return [
+      [name, definition],
+      [name.replace("/", "/msg/"), definition],
+    ] as const;
+  }),
+);
+
 const staleAfterMs = 1500;
-const keepaliveMs = 250;
+const keepaliveMs = 200;
 const lidarStaleAfterMs = 2500;
-const lidarTopics = ["/scan", ...liveCloudTopics];
-const scanAndTransforms = [mappingScanTopic, ...liveTransformTopics];
-const localizationReadyTopic = "/icp_probe/ready";
-const cloudRoutes = {
-  primary: [primaryRawTopic, "/lidar/points_primary"],
-  secondary: [secondaryRawTopic, "/lidar/points_secondary"],
-  fused: [fusedTopic],
-} as const;
+const fallbackScanTopic = "/scan";
+const fallbackLocalizedTopic = "/icp_probe/ready";
 
-type OperatorTab = "navigation" | "logs";
-type DemoGoal = { x: number; y: number; yaw: number };
-type SceneMode = "navigation" | "mapping";
-
+type OperatorTab = "console" | "logs";
+type IdleTask = "navigation" | "mapping";
 type Action =
   | "map_start"
   | "map_save"
@@ -61,6 +48,7 @@ type Action =
   | "goal_send"
   | "nav_cancel"
   | "robot_stop"
+  | "robot_resume"
   | "sensors_start"
   | "sensors_stop"
   | "stop"
@@ -69,8 +57,23 @@ type Action =
   | "manual_stop"
   | "logger_start"
   | "logger_stop";
-type MoveKey = "KeyW" | "KeyA" | "KeyS" | "KeyD" | "KeyQ" | "KeyE" | "KeyI" | "KeyK" | "KeyJ" | "KeyL";
+
+type MoveKey =
+  | "KeyW"
+  | "KeyA"
+  | "KeyS"
+  | "KeyD"
+  | "KeyQ"
+  | "KeyE"
+  | "KeyI"
+  | "KeyK"
+  | "KeyJ"
+  | "KeyL";
+
 type Receipt = { id: string; ok: boolean; message: string };
+type SensorsPhase = "idle" | "starting" | "ready" | "stopping" | "fault" | "external";
+type GoalPose = { x: number; y: number; yawDeg: number };
+
 type Status = {
   mode: "idle" | "map" | "nav";
   phase: string;
@@ -78,10 +81,14 @@ type Status = {
   maps: string[];
   goal: string | null;
   goalTarget: string | null;
+  goalPose: GoalPose | undefined;
   goalStageToken: string | null | undefined;
-  /* Plain-language reason the last goal failed (operator maps Nav2 warnings). */
   goalReason: string | null;
   health: Health | undefined;
+  localized: boolean | undefined;
+  lidarLive: boolean | undefined;
+  lidarAgeMs: number | undefined;
+  odomLive: boolean | undefined;
   manual: boolean;
   manualOwner: string | null;
   manualSpeedSupported: boolean;
@@ -103,15 +110,27 @@ type Status = {
   message: string;
   receipts: Receipt[];
 };
-type GoalAwaitingStatus = { token: string; x: number; y: number; previousTarget: string | null; deadline: number };
-/* pitch: +1 tilts the head up. The MCU keeps it inside the calibrated stops. */
+
 type Drive = { forward: number; left: number; turn: number; pitch: number };
 type CameraDirection = -1 | 0 | 1;
+
 const zeroDrive: Drive = { forward: 0, left: 0, turn: 0, pitch: 0 };
-const driveSpeedScales = [0.20, 0.35, 0.50] as const;
+const driveSpeedScales = [0.2, 0.35, 0.5] as const;
 type DriveSpeedScale = (typeof driveSpeedScales)[number];
-const defaultDriveSpeedScale: DriveSpeedScale = 0.50;
-const moveKeys = new Set<string>(["KeyW", "KeyA", "KeyS", "KeyD", "KeyQ", "KeyE", "KeyI", "KeyK", "KeyJ", "KeyL"]);
+const defaultDriveSpeedScale: DriveSpeedScale = 0.5;
+const moveKeys = new Set<string>([
+  "KeyW",
+  "KeyA",
+  "KeyS",
+  "KeyD",
+  "KeyQ",
+  "KeyE",
+  "KeyI",
+  "KeyK",
+  "KeyJ",
+  "KeyL",
+]);
+
 const actionLabels: Record<Action, string> = {
   map_start: "Start mapping",
   map_save: "Save map",
@@ -119,60 +138,37 @@ const actionLabels: Record<Action, string> = {
   goal_send: "Execute goal",
   nav_cancel: "Cancel goal",
   robot_stop: "Stop robot",
+  robot_resume: "Resume robot",
   sensors_start: "Start LiDAR",
   sensors_stop: "Stop LiDAR",
   stop: "Stop session",
-  discard: "Discard unsaved map",
-  manual_start: "Acquire chassis control",
-  manual_stop: "Release chassis control",
-  logger_start: "Start RTT logging",
-  logger_stop: "Stop RTT logging",
+  discard: "Discard map",
+  manual_start: "Acquire control",
+  manual_stop: "Release control",
+  logger_start: "Start RTT",
+  logger_stop: "Stop RTT",
 };
-const sensorsPhaseLabels = {
-  idle: "Stopped",
-  starting: "Starting",
-  ready: "Running",
-  stopping: "Stopping",
-  fault: "Fault",
-  external: "Externally managed",
-} as const;
-type SensorsPhase = keyof typeof sensorsPhaseLabels;
 
-const modeLabels = { idle: "Idle", map: "Mapping", nav: "Navigation" };
+const sensorsPhaseSet = new Set<string>(["idle", "starting", "ready", "stopping", "fault", "external"]);
 const goalLabels: Record<string, string> = {
-  sending: "Sending goal…", active: "Driving to goal…", canceling: "Canceling goal…",
-  succeeded: "Arrived at goal", aborted: "Goal failed", canceled: "Goal canceled", rejected: "Goal rejected",
-};
-const phaseLabels: Record<string, string> = {
-  starting: "Starting", ready: "Ready", saving: "Saving", stopping: "Stopping",
-  fault: "Fault", idle: "Idle", external: "Externally managed",
+  sending: "Sending goal…",
+  active: "Driving to goal…",
+  canceling: "Canceling goal…",
+  succeeded: "Arrived at goal",
+  aborted: "Goal failed",
+  canceled: "Goal canceled",
+  rejected: "Goal rejected",
 };
 
 function record(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === "object" && value !== null
+  return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;
 }
 
-function readDisplayPreferences(value: unknown): MapDisplayPreferences {
-  const state = record(value);
-  const map = state?.version === 1 ? record(state.map) : undefined;
-  if (!map) return {};
-  const { cloudLayer, colorMode, otherView, scanOverlay } = map;
-  const preferences: MapDisplayPreferences = {};
-  if (cloudLayer === "both" || cloudLayer === "primary" || cloudLayer === "secondary" ||
-      cloudLayer === "fused" || cloudLayer === "compare") preferences.cloudLayer = cloudLayer;
-  if (colorMode === "height" || colorMode === "intensity" || colorMode === "range") preferences.colorMode = colorMode;
-  if (otherView === "cloud" || otherView === "grid") preferences.otherView = otherView;
-  if (typeof scanOverlay === "boolean") preferences.scanOverlay = scanOverlay;
-  return preferences;
-}
-
 function jsonMessage(message: unknown): Record<string, unknown> | undefined {
   const data = record(message)?.data;
-  if (typeof data !== "string") {
-    return undefined;
-  }
+  if (typeof data !== "string") return undefined;
   try {
     return record(JSON.parse(data));
   } catch {
@@ -184,18 +180,20 @@ function asText(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
+function asFinite(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
 function goalInFlight(goal: Status["goal"] | undefined): boolean {
   return goal === "sending" || goal === "active" || goal === "canceling";
 }
 
-function goalConfirmed(goal: GoalAwaitingStatus, state: Status): boolean {
-  if (!state.goalTarget) return false;
-  if (state.goalStageToken !== undefined) return state.goalStageToken === goal.token;
-  // Older operators acknowledge just the rounded coordinates. An unchanged target cannot confirm a new heading.
-  if (state.goalTarget === goal.previousTarget) return false;
-  const match = /^(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)\s*m$/.exec(state.goalTarget);
-  return match !== null && Math.abs(Number(match[1]) - goal.x) <= 0.0050001 &&
-    Math.abs(Number(match[2]) - goal.y) <= 0.0050001;
+function readGoalPose(value: unknown): GoalPose | undefined {
+  const obj = record(value);
+  const x = asFinite(obj?.x);
+  const y = asFinite(obj?.y);
+  const yawDeg = asFinite(obj?.yaw_deg);
+  return x !== undefined && y !== undefined && yawDeg !== undefined ? { x, y, yawDeg } : undefined;
 }
 
 function readStatus(message: Record<string, unknown>): Status | undefined {
@@ -211,8 +209,10 @@ function readStatus(message: Record<string, unknown>): Status | undefined {
     return undefined;
   }
   const rawSensorsPhase = message.sensors_phase;
-  const sensorsPhase = typeof rawSensorsPhase === "string" && Object.hasOwn(sensorsPhaseLabels, rawSensorsPhase)
-    ? rawSensorsPhase as SensorsPhase : undefined;
+  const sensorsPhase =
+    typeof rawSensorsPhase === "string" && sensorsPhaseSet.has(rawSensorsPhase)
+      ? (rawSensorsPhase as SensorsPhase)
+      : undefined;
   const receipts: Receipt[] = [];
   for (const entry of Array.isArray(message.receipts) ? message.receipts : []) {
     const receipt = record(entry);
@@ -231,9 +231,16 @@ function readStatus(message: Record<string, unknown>): Status | undefined {
     maps: maps.filter((name): name is string => typeof name === "string"),
     goal: asText(message.goal),
     goalTarget: asText(message.goal_target),
-    goalStageToken: Object.hasOwn(message, "goal_stage_token") ? asText(message.goal_stage_token) : undefined,
+    goalPose: readGoalPose(message.goal_pose),
+    goalStageToken: Object.hasOwn(message, "goal_stage_token")
+      ? asText(message.goal_stage_token)
+      : undefined,
     goalReason: asText(message.goal_reason),
     health: parseHealth(message.health),
+    localized: typeof message.localized === "boolean" ? message.localized : undefined,
+    lidarLive: typeof message.lidar_live === "boolean" ? message.lidar_live : undefined,
+    lidarAgeMs: asFinite(message.lidar_age_ms),
+    odomLive: typeof message.odom_live === "boolean" ? message.odom_live : undefined,
     manual,
     manualOwner: asText(message.manual_owner),
     manualSpeedSupported: message.manual_speed_supported === true,
@@ -263,170 +270,229 @@ function identifier(): string {
     .join("");
 }
 
-function initPanel(context: PanelExtensionContext, demoOnly = false): () => void {
-  const displayPreferences = demoOnly ? {} : readDisplayPreferences(context.initialState);
+function initPanel(
+  context: PanelExtensionContext,
+  demoOnly = false,
+  onDemoScenario?: (scenario: DemoScenario) => void,
+): () => void {
   const owner = identifier();
   const root = document.createElement("main");
   root.className = "nyush-operator";
   const style = document.createElement("style");
   style.textContent = panelStyle;
+
   root.innerHTML = `
-    <header class="operator-header">
-      <div class="operator-title">
-        <span class="brand-mark" aria-hidden="true"></span>
-        <h1>NYUSH Sentry</h1>
+    <header class="ops-bar">
+      <div class="ops-top">
+        <div class="ops-brand">
+          <span class="brand-mark" aria-hidden="true">${brandMark}</span>
+          <div class="brand-text"><h1>NYUSH Sentry</h1><span class="brand-ver">0.3.1</span></div>
+        </div>
+        <div class="robot-stop-control">
+          <span class="stop-feedback" data-ref="stop-feedback" role="status" hidden></span>
+          <button data-ref="robot-resume" data-resume type="button" hidden
+            title="Clear software motion stop without moving the robot.">Resume</button>
+          <button data-ref="robot-stop" data-emergency type="button" disabled>Stop</button>
+        </div>
       </div>
-      <div class="system-state" aria-label="Device status">
-        <span class="health" data-ref="health" role="status">Waiting for operator</span>
-        <span class="sensor"><span data-ref="lidar-label">LiDAR</span><strong data-ref="lidar">—</strong></span>
+      <div class="status-rail" aria-label="System and hardware status">
+        <span class="chip" data-level="idle"><i class="led"></i><span class="chip-name">Op</span><strong data-ref="health" role="status">Waiting</strong></span>
+        <span class="chip" data-level="idle"><i class="led"></i><span class="chip-name">LiDAR</span><strong data-ref="lidar">—</strong></span>
         <span class="health-chips" data-ref="health-chips"></span>
       </div>
-      <div class="robot-stop-control">
-        <span class="stop-feedback" data-ref="stop-feedback" role="status" hidden></span>
-        <button data-ref="robot-stop" data-emergency type="button" disabled>Stop robot</button>
-      </div>
     </header>
+
     <section class="diagnostics" id="diag-${owner}" data-ref="diagnostics" aria-label="Hardware diagnostics" hidden></section>
-    <nav class="operator-tabs" role="tablist" aria-label="Operator workspaces">
-      <button type="button" role="tab" data-tab="navigation" id="nav-tab-${owner}" aria-controls="nav-${owner}" aria-selected="true">
-        <strong>Map & Navigation</strong>
-      </button>
-      <button type="button" role="tab" data-tab="logs" id="log-tab-${owner}" aria-controls="log-${owner}" aria-selected="false" tabindex="-1">
-        <strong>Logger</strong>
-      </button>
-    </nav>
-    <section class="workspace map-workspace" id="nav-${owner}" role="tabpanel" aria-labelledby="nav-tab-${owner}">
-      <div class="workspace-canvas" data-ref="map-workspace"></div>
-      <div class="map-rail">
-      <aside class="inspector" aria-label="Mapping and navigation controls">
-        <header class="inspector-header">
-          <h2 data-ref="task-title">Navigation session</h2><span class="state-chip" data-ref="mode">—</span>
+
+    <div class="nav-row">
+      <nav class="operator-tabs" role="tablist" aria-label="Operator workspaces">
+        <button type="button" role="tab" data-tab="console" id="con-tab-${owner}" aria-controls="con-${owner}" aria-selected="true">
+          <span class="tab-index" aria-hidden="true">01</span><strong>Console</strong>
+        </button>
+        <button type="button" role="tab" data-tab="logs" id="log-tab-${owner}" aria-controls="log-${owner}" aria-selected="false" tabindex="-1">
+          <span class="tab-index" aria-hidden="true">02</span><strong>Logger &amp; RTT</strong>
+        </button>
+      </nav>
+      <div class="demo-scenarios" data-ref="demo-scenarios" ${demoOnly ? "" : "hidden"}>
+        <button type="button" data-scenario="idle" aria-pressed="true">Idle</button>
+        <button type="button" data-scenario="nav_staged" aria-pressed="false">Nav + Goal</button>
+        <button type="button" data-scenario="nav_failed" aria-pressed="false">Failed</button>
+        <button type="button" data-scenario="stopped" aria-pressed="false">E-Stop</button>
+        <button type="button" data-scenario="fault" aria-pressed="false">Motor Fault</button>
+        <button type="button" data-scenario="mapping" aria-pressed="false">Mapping</button>
+      </div>
+    </div>
+
+    <section class="workspace console-grid" id="con-${owner}" role="tabpanel" aria-labelledby="con-tab-${owner}">
+      <article class="card mission-card" aria-label="Mission control">
+        <header class="card-head">
+          <div class="card-head-left">
+            <h2 data-ref="mission-title">Mission</h2>
+            <span class="state-chip" data-ref="mode">—</span>
+          </div>
+          <div class="card-head-right">
+            <button type="button" class="lidar-toggle" data-ref="lidar-toggle" hidden>
+              <i class="led"></i><span data-ref="lidar-toggle-label">LiDAR</span>
+            </button>
+            <button type="button" class="ghost-btn" data-ref="stop-inline" data-stop hidden>Stop nav</button>
+          </div>
         </header>
-        <div class="inspector-body">
-          <p class="session-note" data-ref="state" hidden></p>
-          <div data-ref="live-task">
-            <div class="task-switch" role="group" aria-label="Choose a task">
-              <button type="button" data-task="mapping" aria-pressed="false">Mapping</button>
+
+        <div class="card-body">
+          <p class="session-banner" data-ref="session-banner" hidden></p>
+
+          <!-- IDLE VIEW: Immediate launch for Navigation or Mapping -->
+          <div data-ref="pane-idle">
+            <div class="task-switch" role="group" aria-label="Choose session type">
               <button type="button" data-task="navigation" aria-pressed="true">Navigation</button>
+              <button type="button" data-task="mapping" aria-pressed="false">Mapping</button>
             </div>
-            <section class="inspector-section" data-ref="sensors-controls" aria-label="LiDAR control" hidden>
-              <div class="row">
-                <h3>LiDAR control</h3>
-                <span class="state-chip" data-ref="sensors-phase" role="status">Waiting for operator</span>
+
+            <div class="launch-row" data-idle-pane="navigation" style="margin-top:9px">
+              <label class="field">
+                <span>Saved map</span>
+                <select data-ref="maps"></select>
+              </label>
+              <button data-ref="nav-start" data-primary type="button">Start navigation</button>
+            </div>
+
+            <div class="launch-row" data-idle-pane="mapping" style="margin-top:9px" hidden>
+              <label class="field">
+                <span>New map name</span>
+                <input data-ref="new-map" placeholder="e.g. arena_run" maxlength="64" autocomplete="off">
+              </label>
+              <button data-ref="map-start" data-primary type="button">Start mapping</button>
+            </div>
+
+            <p class="section-note" data-ref="idle-hint" style="margin-top:7px">
+              Use the 3D panel on the left for live point clouds, occupancy map, 2D Pose, and 2D Pose Estimate.
+            </p>
+          </div>
+
+          <!-- ACTIVE NAVIGATION VIEW: Readiness pipeline + Staged/Active Goal -->
+          <div data-ref="pane-nav" hidden>
+            <div class="pipeline" aria-label="Navigation readiness">
+              <div class="pipe-step" data-ref="pipe-lidar" data-level="idle"><i class="led"></i><span>LiDAR</span></div>
+              <div class="pipe-step" data-ref="pipe-icp" data-level="idle"><i class="led"></i><span>ICP Lock</span></div>
+              <div class="pipe-step" data-ref="pipe-nav2" data-level="idle"><i class="led"></i><span>Nav2</span></div>
+            </div>
+
+            <div class="goal-box" data-ref="goal-box" data-state="idle" style="margin-top:8px">
+              <div class="goal-head">
+                <span class="micro">Goal</span>
+                <span class="section-note" data-ref="goal-sub">3D panel → 2D Pose</span>
               </div>
-              <div class="row" data-ref="sensors-actions">
-                <button data-ref="sensors-start" type="button" disabled>Start LiDAR</button>
-                <button data-ref="sensors-stop" type="button" disabled>Stop LiDAR</button>
-              </div>
-            </section>
-            <section class="inspector-section" data-task-pane="mapping" hidden>
-              <h3>Mapping session</h3>
-              <label>New map name <input data-ref="new-map" placeholder="e.g. arena_run" maxlength="64" autocomplete="off"></label>
-              <div class="row">
-                <button data-ref="map-start" data-primary type="button">Start mapping</button>
-                <button data-ref="map-save" type="button">Save map</button>
-              </div>
-              <button data-ref="discard" data-stop type="button" aria-expanded="false" hidden>Discard map</button>
-              <div class="row" data-ref="discard-confirmation" hidden>
-                <span>Discard the unsaved map?</span>
-                <button data-ref="discard-confirm" data-stop type="button">Discard map</button>
-                <button data-ref="discard-cancel" type="button">Keep mapping</button>
-              </div>
-            </section>
-            <section class="inspector-section" data-task-pane="navigation">
-              <h3>Goal</h3>
               <strong class="goal-coordinate" data-ref="goal">No goal selected</strong>
               <div class="row">
                 <button data-ref="goal-send" data-primary type="button">Execute goal</button>
-                <button data-ref="nav-cancel" type="button">Cancel goal</button>
+                <button data-ref="nav-cancel" type="button">Cancel</button>
               </div>
               <p class="goal-reason" data-ref="goal-reason" role="alert" hidden></p>
-              <p class="section-note goal-blocker" data-ref="goal-blocker">Choose Place goal, then drag an arrow from the destination toward its heading.</p>
-            </section>
-            <section class="inspector-section" data-task-pane="navigation">
-              <h3>Map</h3>
-              <label>Saved map <select data-ref="maps"></select></label>
-              <button data-ref="nav-start" data-primary type="button">Start navigation</button>
-            </section>
+              <p class="section-note" data-ref="goal-blocker"></p>
+            </div>
           </div>
-          <section class="inspector-section" data-ref="demo-task" hidden>
-            <h3>Scan replay</h3>
-            <p class="section-note">Scrub the scan timeline. Open the completed grid to select a goal.</p>
-            <dl class="replay-statline" aria-label="Current replay frame">
-              <div><dt>Returns / scan</dt><dd data-ref="replay-returns">—</dd></div>
-              <div><dt>Observed cells</dt><dd data-ref="replay-cells">—</dd></div>
-              <div><dt>Occupied voxels</dt><dd data-ref="replay-voxels">—</dd></div>
-            </dl>
-            <h3>Simulated goal</h3>
-            <strong class="goal-coordinate" data-ref="demo-goal">No goal selected</strong>
-            <p class="section-note">Click to place the goal. Drag to set its heading.</p>
-            <button data-ref="demo-preview-goal" data-primary type="button" disabled>Preview route</button>
-            <p class="section-note" data-ref="demo-route" role="status" hidden></p>
-          </section>
-          <details class="runtime-details" data-ref="runtime-details">
-            <summary>Stream diagnostics</summary>
-            <dl>
-              <div><dt>Source</dt><dd data-ref="diag-source">—</dd></div>
-              <div><dt>Operator heartbeat</dt><dd data-ref="diag-heartbeat">—</dd></div>
-              <div><dt>Lidar topic</dt><dd data-ref="diag-lidar">—</dd></div>
-              <div><dt>Last scan age</dt><dd data-ref="diag-age">—</dd></div>
-              <div><dt>Last scan samples</dt><dd data-ref="diag-samples">—</dd></div>
-            </dl>
-          </details>
+
+          <!-- ACTIVE MAPPING VIEW: Readiness pipeline + Save / Save & Stop / Discard -->
+          <div data-ref="pane-map" hidden>
+            <div class="pipeline" aria-label="Mapping readiness">
+              <div class="pipe-step" data-ref="mpipe-lidar" data-level="idle"><i class="led"></i><span>LiDAR</span></div>
+              <div class="pipe-step" data-ref="mpipe-odom" data-level="idle"><i class="led"></i><span>FAST-LIO</span></div>
+              <div class="pipe-step" data-ref="mpipe-save" data-level="idle"><i class="led"></i><span>Saveable</span></div>
+            </div>
+            <div class="row" style="margin-top:8px">
+              <button data-ref="map-save" data-primary type="button">Save snapshot</button>
+              <button data-ref="map-save-stop" type="button">Save &amp; stop</button>
+              <button data-ref="discard" data-stop type="button" aria-expanded="false">Discard</button>
+            </div>
+            <div class="confirm-bar" data-ref="discard-confirmation" style="margin-top:7px" hidden>
+              <span>Discard unsaved map?</span>
+              <div class="row">
+                <button data-ref="discard-confirm" data-stop type="button">Discard</button>
+                <button data-ref="discard-cancel" type="button">Keep</button>
+              </div>
+            </div>
+          </div>
+
+          <p class="receipt" data-ref="receipt" role="status" hidden></p>
         </div>
-      </aside>
-      <details class="drive-dock" data-ref="drive-dock">
-        <summary><strong>WASD</strong><span data-ref="drive-summary">Waiting for chassis</span></summary>
-        <div class="drive-dock-body" aria-label="WASD chassis debugging">
-          <p class="section-note" data-ref="manual-status"></p>
-          <div class="row">
-            <button data-ref="manual-start" data-primary type="button">Acquire control</button>
-            <button data-ref="manual-stop" data-release type="button">Stop &amp; release</button>
+      </article>
+
+      <!-- DRIVE & GIMBAL CONTROL CARD (open by default, fits above the fold) -->
+      <details class="card drive-dock" data-ref="drive-dock" open>
+        <summary>
+          <span class="dock-title"><strong>Drive</strong><small>Chassis &amp; head</small></span>
+          <span class="lease-badge" data-ref="drive-summary" data-level="idle">Waiting</span>
+        </summary>
+        <div class="drive-dock-body" aria-label="Manual chassis and gimbal control">
+          <div class="drive-status" data-ref="manual-status-box" data-level="idle" role="status">
+            <i class="led"></i>
+            <strong data-ref="manual-status">Waiting for operator</strong>
+            <p data-ref="manual-hint" hidden></p>
           </div>
-          <label class="row">
-            <span>Speed</span>
-            <select data-ref="manual-speed" aria-describedby="speed-note-${owner}" disabled>
-              <option value="0.2">Slow · 20%</option>
-              <option value="0.35">Medium · 35%</option>
-              <option value="0.5" selected>Standard · 50%</option>
-            </select>
-          </label>
-          <p class="section-note" id="speed-note-${owner}" data-ref="manual-speed-note" hidden></p>
-          <div class="pitch-host" data-ref="pitch-gauge" hidden></div>
-          <div class="keys" role="group" aria-label="Hold a direction button to move">
-            <button data-key="KeyQ" type="button" aria-label="Turn counterclockwise">Q ↶</button>
-            <button data-key="KeyW" type="button" aria-label="Forward">W ↑</button>
-            <button data-key="KeyE" type="button" aria-label="Turn clockwise">E ↷</button>
-            <button data-key="KeyA" type="button" aria-label="Strafe left">A ←</button>
-            <button data-key="KeyS" type="button" aria-label="Reverse">S ↓</button>
-            <button data-key="KeyD" type="button" aria-label="Strafe right">D →</button>
+
+          <div class="drive-toolbar">
+            <div class="lease-actions">
+              <button data-ref="manual-start" data-primary type="button">Acquire</button>
+              <button data-ref="manual-stop" data-release type="button">Release</button>
+            </div>
+            <div class="segmented" role="radiogroup" aria-label="Manual drive speed">
+              <button type="button" role="radio" data-speed="0.2" aria-checked="false">20%</button>
+              <button type="button" role="radio" data-speed="0.35" aria-checked="false">35%</button>
+              <button type="button" role="radio" data-speed="0.5" aria-checked="true">50%</button>
+            </div>
           </div>
-          <div class="keys" role="group" aria-label="Hold to tilt the head" data-ref="pitch-keys" hidden>
-            <button data-key="KeyI" type="button" aria-label="Tilt the head up" title="Tilt the head up">I ▲ head</button>
-            <button data-key="KeyK" type="button" aria-label="Tilt the head down" title="Tilt the head down">K ▼ head</button>
+
+          <div class="keypad" data-ref="keypad">
+            <div class="key-cluster chassis" role="group" aria-label="Hold to move chassis">
+              <button class="keycap" data-key="KeyQ" type="button" aria-label="Spin CCW"><kbd>Q</kbd><small>↺ ccw</small></button>
+              <button class="keycap" data-key="KeyW" type="button" aria-label="Forward"><kbd>W</kbd><small>↑ fwd</small></button>
+              <button class="keycap" data-key="KeyE" type="button" aria-label="Spin CW"><kbd>E</kbd><small>↻ cw</small></button>
+              <button class="keycap" data-key="KeyA" type="button" aria-label="Strafe left"><kbd>A</kbd><small>← left</small></button>
+              <button class="keycap" data-key="KeyS" type="button" aria-label="Reverse"><kbd>S</kbd><small>↓ back</small></button>
+              <button class="keycap" data-key="KeyD" type="button" aria-label="Strafe right"><kbd>D</kbd><small>→ right</small></button>
+            </div>
+            <div class="key-cluster head-grid" data-ref="head-keys" role="group" aria-label="Hold to pan or tilt head">
+              <button class="keycap" data-key="KeyI" data-head="pitch" type="button" aria-label="Tilt up"><kbd>I</kbd><small>tilt ↑</small></button>
+              <button class="keycap" data-key="KeyK" data-head="pitch" type="button" aria-label="Tilt down"><kbd>K</kbd><small>tilt ↓</small></button>
+              <button class="keycap" data-key="KeyJ" data-head="pan" type="button" aria-label="Pan left"><kbd>J</kbd><small>← pan</small></button>
+              <button class="keycap" data-key="KeyL" data-head="pan" type="button" aria-label="Pan right"><kbd>L</kbd><small>pan →</small></button>
+            </div>
           </div>
-          <button data-ref="keyboard" type="button" aria-describedby="key-hint-${owner}">Keyboard control</button>
-          <p class="section-note key-legend" id="key-hint-${owner}">Click the panel, then hold: <kbd>WASD</kbd> move · <kbd>Q</kbd><kbd>E</kbd> spin · <kbd>J</kbd><kbd>L</kbd> head yaw · <kbd>I</kbd><kbd>K</kbd> pitch. Release to stop.</p>
-          <dl class="dock-feedback" aria-label="Actual wheel speeds">
+
+          <div data-ref="pitch-gauge" hidden></div>
+
+          <button class="arm-keyboard" data-ref="keyboard" type="button">
+            <i class="led"></i><span data-ref="keyboard-label">Click panel to arm keyboard</span>
+          </button>
+
+          <dl class="wheel-grid" aria-label="Actual wheel speeds">
             <div><dt>LF</dt><dd data-rtt="wheel-0">—</dd></div>
             <div><dt>RF</dt><dd data-rtt="wheel-1">—</dd></div>
             <div><dt>LR</dt><dd data-rtt="wheel-2">—</dd></div>
             <div><dt>RR</dt><dd data-rtt="wheel-3">—</dd></div>
           </dl>
-          <div class="head-yaw-host" data-ref="camera-pan"></div>
-          <div class="head-yaw-host" data-ref="head-yaw" ${demoOnly ? "hidden" : ""}></div>
+
+          <details class="sub-details" data-ref="runtime-details">
+            <summary>Head yaw &amp; stream diagnostics</summary>
+            <div class="sub-details-body">
+              <div data-ref="head-yaw"></div>
+              <dl class="diag-kv">
+                <div><dt>Source</dt><dd data-ref="diag-source">—</dd></div>
+                <div><dt>Operator heartbeat</dt><dd data-ref="diag-heartbeat">—</dd></div>
+                <div><dt>LiDAR freshness</dt><dd data-ref="diag-lidar">—</dd></div>
+                <div><dt>Control owner</dt><dd data-ref="diag-lease">—</dd></div>
+              </dl>
+            </div>
+          </details>
         </div>
       </details>
-      </div>
     </section>
+
     <section class="workspace logger-pane" data-ref="logger-workspace" id="log-${owner}" role="tabpanel" aria-labelledby="log-tab-${owner}" hidden>
       ${loggerWorkspaceMarkup}
     </section>
-    <footer class="operator-footer" data-ref="footer" hidden>
-      <p class="receipt" data-ref="receipt" role="status" hidden></p>
-      <button data-ref="stop" data-stop type="button" hidden>Stop session</button>
-    </footer>
   `;
+
   context.panelElement.append(style, root);
   context.setDefaultPanelTitle?.("NYUSH Sentry Console");
 
@@ -434,155 +500,133 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
     return root.querySelector<T>(`[data-ref="${ref}"]`)!;
   }
 
-  const stateElement = element("state");
-  const taskTitle = element("task-title");
-  const liveTask = element("live-task");
-  const demoTask = element("demo-task");
-  const demoGoalElement = element("demo-goal");
-  const demoPreview = element<HTMLButtonElement>("demo-preview-goal");
-  const demoRoute = element("demo-route");
-  const logWorkspace = mountLoggerWorkspace(element("logger-workspace"), () => renderLogs());
-  const logCount = element("log-count");
-  const logSearch = element<HTMLInputElement>("log-search");
-  const logSource = element<HTMLSelectElement>("log-source");
-  const runtimeDetails = element<HTMLDetailsElement>("runtime-details");
-  const diagSource = element("diag-source");
-  const diagHeartbeat = element("diag-heartbeat");
-  const diagLidar = element("diag-lidar");
-  const diagAge = element("diag-age");
-  const diagSamples = element("diag-samples");
-  const replayReturns = element("replay-returns");
-  const replayCells = element("replay-cells");
-  const replayVoxels = element("replay-voxels");
-  const formatCount = new Intl.NumberFormat("en-US");
-  const logFollow = element<HTMLInputElement>("log-follow");
   const healthElement = element("health");
-  const modeElement = element("mode");
-  const lidarLabel = element("lidar-label");
   const lidarElement = element("lidar");
   const healthView = createHealthView(element("health-chips"), element("diagnostics"));
   const pitchGauge = createPitchGauge(element("pitch-gauge"));
+  const robotStop = element<HTMLButtonElement>("robot-stop");
+  const robotResume = element<HTMLButtonElement>("robot-resume");
+  const stopFeedback = element("stop-feedback");
+
+  const missionTitle = element("mission-title");
+  const modeElement = element("mode");
+  const lidarToggle = element<HTMLButtonElement>("lidar-toggle");
+  const lidarToggleLabel = element("lidar-toggle-label");
+  const stopInline = element<HTMLButtonElement>("stop-inline");
+  const sessionBanner = element("session-banner");
+
+  const paneIdle = element("pane-idle");
+  const paneNav = element("pane-nav");
+  const paneMap = element("pane-map");
+  const idleHint = element("idle-hint");
+
+  const pipeLidar = element("pipe-lidar");
+  const pipeIcp = element("pipe-icp");
+  const pipeNav2 = element("pipe-nav2");
+  const mpipeLidar = element("mpipe-lidar");
+  const mpipeOdom = element("mpipe-odom");
+  const mpipeSave = element("mpipe-save");
+
+  const goalBox = element("goal-box");
+  const goalElement = element("goal");
+  const goalSub = element("goal-sub");
+  const goalSend = element<HTMLButtonElement>("goal-send");
+  const navCancel = element<HTMLButtonElement>("nav-cancel");
   const goalReasonElement = element("goal-reason");
   const goalBlocker = element("goal-blocker");
-  const robotStop = element<HTMLButtonElement>("robot-stop");
-  const stopFeedback = element("stop-feedback");
-  const receiptElement = element("receipt");
-  const footerElement = element("footer");
-  const goalElement = element("goal");
-  const manualStatus = element("manual-status");
-  const manualSpeed = element<HTMLSelectElement>("manual-speed");
-  const pitchKeys = element<HTMLDivElement>("pitch-keys");
-  const manualSpeedNote = element("manual-speed-note");
-  const driveDock = element<HTMLDetailsElement>("drive-dock");
-  const driveSummary = element("drive-summary");
-  const logElement = element("logs");
+
   const mapInput = element<HTMLInputElement>("new-map");
   const mapSelect = element<HTMLSelectElement>("maps");
-  const sensorControls = element("sensors-controls");
-  const sensorActions = element("sensors-actions");
-  const sensorsPhaseElement = element("sensors-phase");
-  const sensorsStart = element<HTMLButtonElement>("sensors-start");
-  const sensorsStop = element<HTMLButtonElement>("sensors-stop");
   const mapStart = element<HTMLButtonElement>("map-start");
-  const mapSave = element<HTMLButtonElement>("map-save");
   const navStart = element<HTMLButtonElement>("nav-start");
-  const stop = element<HTMLButtonElement>("stop");
+  const mapSave = element<HTMLButtonElement>("map-save");
+  const mapSaveStop = element<HTMLButtonElement>("map-save-stop");
   const discard = element<HTMLButtonElement>("discard");
   const discardConfirmation = element("discard-confirmation");
   const discardConfirm = element<HTMLButtonElement>("discard-confirm");
   const discardCancel = element<HTMLButtonElement>("discard-cancel");
-  const goalSend = element<HTMLButtonElement>("goal-send");
-  const navCancel = element<HTMLButtonElement>("nav-cancel");
+  const receiptElement = element("receipt");
+
+  const driveDock = element<HTMLDetailsElement>("drive-dock");
+  const driveSummary = element("drive-summary");
+  const manualStatusBox = element("manual-status-box");
+  const manualStatus = element("manual-status");
+  const manualHint = element("manual-hint");
   const manualStart = element<HTMLButtonElement>("manual-start");
   const manualStop = element<HTMLButtonElement>("manual-stop");
+  const keypad = element("keypad");
+  const headKeys = element("head-keys");
   const keyboard = element<HTMLButtonElement>("keyboard");
+  const keyboardLabel = element("keyboard-label");
+  const speedButtons = Array.from(root.querySelectorAll<HTMLButtonElement>("[data-speed]"));
+  const movement = Array.from(root.querySelectorAll<HTMLButtonElement>("[data-key]"));
+  const pitchButtons = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-head="pitch"]'));
+  const panButtons = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-head="pan"]'));
+
+  const runtimeDetails = element<HTMLDetailsElement>("runtime-details");
+  const diagSource = element("diag-source");
+  const diagHeartbeat = element("diag-heartbeat");
+  const diagLidar = element("diag-lidar");
+  const diagLease = element("diag-lease");
+
+  const logWorkspace = mountLoggerWorkspace(element("logger-workspace"), () => renderLogs());
+  const logElement = element("logs");
+  const logCount = element("log-count");
+  const logSearch = element<HTMLInputElement>("log-search");
+  const logSource = element<HTMLSelectElement>("log-source");
+  const logFollow = element<HTMLInputElement>("log-follow");
   const loggerStart = element<HTMLButtonElement>("logger-start");
   const loggerStop = element<HTMLButtonElement>("logger-stop");
   const loggerStatus = element("logger-status");
+
   const taskButtons = Array.from(root.querySelectorAll<HTMLButtonElement>("[data-task]"));
-  const taskPanes = Array.from(root.querySelectorAll<HTMLElement>("[data-task-pane]"));
+  const idlePanes = Array.from(root.querySelectorAll<HTMLElement>("[data-idle-pane]"));
   const tabs = Array.from(root.querySelectorAll<HTMLButtonElement>(".operator-tabs > [role=tab]"));
   const tabContents = Array.from(root.querySelectorAll<HTMLElement>(":scope > [role=tabpanel]"));
-  const movement = Array.from(root.querySelectorAll<HTMLButtonElement>("[data-key]"));
+  const demoScenarioButtons = Array.from(root.querySelectorAll<HTMLButtonElement>("[data-scenario]"));
+
+  const telemetry = createTelemetryView(root);
+  const headYaw = createHeadYawView(element("head-yaw"), { demoOnly });
+
   const keys = new Set<string>();
   const pointers = new Map<number, MoveKey>();
   const pending = new Map<string, { action: Action; deadline: number }>();
   const logLines: { time: string; source: string; message: string }[] = [];
+
   let logSourcesKey = "";
   let status: Status | undefined;
   let lastStatusAt = -Infinity;
   let operatorTopicAdvertised: boolean | undefined;
+  let statusTopicListed: boolean | undefined;
   let transportWritable: boolean | undefined;
   let mapsKey = "";
   let advertised = false;
-  const advertisedPoses = new Set<string>();
-  let space = false;
   let moving = false;
   let sequence = 0;
   let lastDriveAt = -Infinity;
   let manualRequested = false;
   let manualReleaseRequested = false;
   let stopRequested = false;
-  let goalCancelUnconfirmed = false;
-  let goalAwaitingStatus: GoalAwaitingStatus | undefined;
-  let manualSpeedScale: DriveSpeedScale = defaultDriveSpeedScale;
-  let cameraDirection: CameraDirection = 0;
+  let resumeRequested = false;
   let confirmDiscard = false;
-  let activeTab: OperatorTab = "navigation";
-  let lidarInputs = new Set<string>();
-  let latestLidarInput: string | undefined;
-  let lidarAt = -Infinity;
-  let lidarSamples: number | undefined;
-  let stackReachedReady = false;
-  let localizationReady: boolean | undefined;
-  let demoGoal: DemoGoal | undefined;
-  let requestedTask: SceneMode = "navigation";
-  let watchedInputs = new Set<string>();
+  let activeTab: OperatorTab = "console";
+  let fallbackScanAt = -Infinity;
+  let fallbackLocalized: boolean | undefined;
   let knownTopics: ReadonlyArray<{ name: string }> = [];
-  let liveGoalEnabled = false;
-  let liveCloudLayer: LiveCloudLayer = displayPreferences.cloudLayer ?? "both";
+  let subscribedKey = "";
+  let subscribedTopics = new Set<string>();
 
-  const telemetry = createTelemetryView(root);
-  const headYaw = createHeadYawView(element("head-yaw"), { demoOnly });
-  const cameraPan = createCameraPanView(element("camera-pan"), {
-    demoOnly,
-    onChange(direction) {
-      if (direction === cameraDirection) return;
-      cameraDirection = direction;
-      clearInput();
-      sendCurrentDrive();
-    },
-  });
-  const mapWorkspace = createMapWorkspace(element("map-workspace"), {
-    demoOnly,
-    displayPreferences,
-    onDisplayPreferencesChange: (preferences) => context.saveState?.({ version: 1, map: preferences }),
-    onStageLiveGoal: (goal) => publishMapPose(goal, false),
-    onSetInitialPose: (pose) => publishMapPose(pose, true),
-    onSourceChange: (simulated) => {
-      if (simulated && !demoOnly) {
-        releaseManualControl();
-        driveDock.open = false;
-        headYaw.setActive(false);
-      }
-      subscribeToInputs(knownTopics);
-      draw();
-    },
-    onLiveViewChange: () => subscribeToInputs(knownTopics),
-    onLiveLayerChange: (layer) => {
-      if (liveCloudLayer !== layer) {
-        liveCloudLayer = layer;
-        subscribeToInputs(knownTopics);
-      }
-    },
-    onDemoGoal: (goal) => {
-      demoGoal = goal;
-      demoRoute.hidden = true;
-      drawTask();
-    },
-  });
-  telemetry.setActive(activeTab);
-  mapWorkspace.setActive(true);
+  telemetry.setActive("navigation");
+  headYaw.setActive(driveDock.open);
+
+  const schemeQuery = root.ownerDocument.defaultView?.matchMedia?.("(prefers-color-scheme: light)");
+  let hostScheme: "light" | "dark" | undefined;
+  function applyTheme(): void {
+    const theme = hostScheme ?? (schemeQuery?.matches ? "light" : "dark");
+    if (root.dataset.theme !== theme) root.dataset.theme = theme;
+  }
+  schemeQuery?.addEventListener?.("change", applyTheme);
+  applyTheme();
 
   const fresh = () => performance.now() - lastStatusAt <= staleAfterMs;
   const visible = () => document.visibilityState !== "hidden";
@@ -590,31 +634,40 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
   const motionInhibited = () => status?.motionStopActive === true || stopRequested;
   const canPublish = () =>
     context.dataSourceProfile === "ros2" &&
-    context.advertise !== undefined && context.publish !== undefined;
-  const manualDockActive = () => activeTab === "navigation" && driveDock.open &&
-    (demoOnly || !mapWorkspace.isDemo());
-  const keepaliveAllowed = () => !motionInhibited() && !manualReleaseRequested &&
-    manualDockActive() && fresh() && canPublish() && ownsManual() && visible();
+    context.advertise !== undefined &&
+    context.publish !== undefined;
+  const manualDockActive = () => activeTab === "console" && driveDock.open;
+  const keepaliveAllowed = () =>
+    !motionInhibited() &&
+    !manualReleaseRequested &&
+    manualDockActive() &&
+    fresh() &&
+    canPublish() &&
+    ownsManual() &&
+    visible();
+
+  function textIfChanged(target: HTMLElement, value: string): void {
+    if (target.textContent !== value) target.textContent = value;
+  }
 
   function hasPending(action: Action): boolean {
     return Array.from(pending.values()).some((entry) => entry.action === action);
   }
 
   function operationPending(): boolean {
-    return Array.from(pending.values()).some(({ action }) => action !== "robot_stop" && action !== "nav_cancel");
+    return Array.from(pending.values()).some(
+      ({ action }) => action !== "robot_stop" && action !== "robot_resume" && action !== "nav_cancel",
+    );
   }
 
   function report(message: string, error = false): void {
-    receiptElement.textContent = message;
+    textIfChanged(receiptElement, message);
     receiptElement.hidden = message === "";
-    footerElement.hidden = receiptElement.hidden && stop.hidden;
     receiptElement.dataset.error = String(error);
   }
 
   function publishers(): boolean {
-    if (!canPublish()) {
-      return false;
-    }
+    if (!canPublish()) return false;
     if (!advertised) {
       const options = { datatypes };
       context.advertise?.(topics.command, stringSchema, options);
@@ -626,9 +679,7 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
 
   function write(topic: string, value: object): boolean {
     try {
-      if (!publishers()) {
-        return false;
-      }
+      if (!publishers()) return false;
       context.publish?.(topic, { data: JSON.stringify(value) });
       return true;
     } catch (error) {
@@ -638,32 +689,46 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
   }
 
   function sendCommand(action: Action, name?: string): boolean {
-    if (action !== "robot_stop" && action !== "manual_stop" && !fresh()) return false;
-    if (action === "nav_cancel") goalCancelUnconfirmed = true;
-    const id = identifier();
-    const payload = { id, action, name, owner: undefined as string | undefined };
-    if (action === "manual_start" || action === "manual_stop") {
-      payload.owner = owner;
+    if (action !== "robot_stop" && action !== "robot_resume" && action !== "manual_stop" && !fresh()) {
+      return false;
     }
-    const goalToken = action === "goal_send" ? status?.goalStageToken : undefined;
-    if (!write(topics.command, goalToken ? { ...payload, goal_stage_token: goalToken } : payload)) return false;
-    const timeout = action === "robot_stop" ? 4000 : action === "map_save" || action === "stop" ? 130_000 : 35_000;
+    const id = identifier();
+    const payload: Record<string, unknown> = { id, action };
+    if (name !== undefined) payload.name = name;
+    if (action === "manual_start" || action === "manual_stop") payload.owner = owner;
+    if (action === "goal_send" && status?.goalStageToken) {
+      payload.goal_stage_token = status.goalStageToken;
+    }
+    if (!write(topics.command, payload)) return false;
+    const timeout =
+      action === "robot_stop" || action === "robot_resume"
+        ? 4000
+        : action === "map_save" || action === "stop"
+          ? 130_000
+          : 35_000;
     pending.set(id, { action, deadline: performance.now() + timeout });
     if (action === "manual_start") manualRequested = true;
-    if (action !== "robot_stop") report(`${actionLabels[action]} · Awaiting acknowledgement`);
+    if (action !== "robot_stop" && action !== "robot_resume") {
+      report(`${actionLabels[action]} · Awaiting acknowledgement`);
+    }
     return true;
   }
 
+  let manualSpeedScale: DriveSpeedScale = defaultDriveSpeedScale;
+
   function sendDrive(drive: Drive, pan: CameraDirection = 0): boolean {
     const speed = status?.manualSpeedSupported === true ? { speed_scale: manualSpeedScale } : {};
-    if (status?.headPitchSupported !== true) {
-      // An older operator rejects unknown fields; send pitch only when it is supported.
-      const { pitch: _unused, ...chassis } = drive;
-      void _unused;
-      drive = chassis as Drive;
-    }
-    const camera = status?.cameraPanSupported === true ? { camera_pan: pan } : {};
-    if (write(topics.drive, { owner, seq: ++sequence, ...drive, ...speed, ...camera })) {
+    const body: Record<string, unknown> = {
+      owner,
+      seq: ++sequence,
+      forward: drive.forward,
+      left: drive.left,
+      turn: drive.turn,
+      ...speed,
+    };
+    if (status?.headPitchSupported === true) body.pitch = drive.pitch;
+    if (status?.cameraPanSupported === true) body.camera_pan = pan;
+    if (write(topics.drive, body)) {
       lastDriveAt = performance.now();
       return true;
     }
@@ -671,19 +736,14 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
   }
 
   function clearInput(): void {
-    space = false;
     keys.clear();
     pointers.clear();
   }
 
   function release(): void {
     clearInput();
-    cameraDirection = 0;
     moving = false;
-    cameraPan.release();
-    if (ownsManual() && advertised) {
-      sendDrive(zeroDrive);
-    }
+    if (ownsManual() && advertised) sendDrive(zeroDrive, 0);
   }
 
   function releaseManualControl(): void {
@@ -702,36 +762,33 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
     return keys.has(key) || Array.from(pointers.values()).includes(key);
   }
 
-  function cameraModeReady(): boolean {
-    return status?.mode === "idle" && !status.busy && !status.cameraPanInhibited;
+  function panDirectionClear(pan: CameraDirection): boolean {
+    if (pan === 0) return false;
+    if (demoOnly) return status?.cameraPanSupported === true && !status.cameraPanInhibited;
+    const { online, leftLimit, rightLimit } = headYaw.getHealth(500);
+    return (
+      status?.cameraPanSupported === true &&
+      !status.cameraPanInhibited &&
+      online === true &&
+      leftLimit !== undefined &&
+      rightLimit !== undefined &&
+      (pan < 0 ? !leftLimit : !rightLimit)
+    );
   }
 
-  function cameraAllowed(pan: CameraDirection): boolean {
-    const { online, leftLimit, rightLimit } = headYaw.getHealth(500);
-    return keepaliveAllowed() && document.hasFocus() && status?.cameraPanSupported === true &&
-      cameraModeReady() && online === true && leftLimit !== undefined && rightLimit !== undefined &&
-      (pan < 0 ? !leftLimit : !rightLimit);
+  function panAllowed(pan: CameraDirection): boolean {
+    return keepaliveAllowed() && document.hasFocus() && panDirectionClear(pan);
   }
 
   function driveAllowed(): boolean {
-    return cameraDirection === 0 && keepaliveAllowed() && status?.serial === true && document.hasFocus();
+    return keepaliveAllowed() && status?.serial === true && document.hasFocus();
   }
 
   function sendCurrentDrive(): void {
-    if (cameraDirection !== 0) {
-      if (cameraAllowed(cameraDirection) && sendDrive(zeroDrive, cameraDirection)) {
-        moving = true;
-      } else {
-        release();
-      }
-      return;
-    }
     if (!driveAllowed()) {
-      if (moving || space || keys.size > 0 || pointers.size > 0) {
-        release();
-      }
+      if (moving || keys.size > 0 || pointers.size > 0) release();
       if (keepaliveAllowed() && performance.now() - lastDriveAt >= keepaliveMs) {
-        sendDrive(zeroDrive);
+        sendDrive(zeroDrive, 0);
       }
       return;
     }
@@ -739,22 +796,18 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
     const left = Number(held("KeyA")) - Number(held("KeyD"));
     const turn = Number(held("KeyQ")) - Number(held("KeyE"));
     const pitch = status?.headPitchSupported === true ? Number(held("KeyI")) - Number(held("KeyK")) : 0;
-    const pan = (Number(held("KeyL")) - Number(held("KeyJ"))) as CameraDirection;
-    if (pan !== 0 && forward === 0 && left === 0 && turn === 0) {
-      // Head yaw (J/L) only while the chassis keys are released, as with the pan buttons.
-      if (sendDrive({ ...zeroDrive, pitch }, cameraAllowed(pan) ? pan : 0)) {
-        moving = true;
-      }
-      return;
-    }
-    if (forward === 0 && left === 0 && turn === 0 && pitch === 0) {
+    const rawPan = (Number(held("KeyL")) - Number(held("KeyJ"))) as CameraDirection;
+    const pan: CameraDirection =
+      rawPan !== 0 && forward === 0 && left === 0 && turn === 0 && panAllowed(rawPan) ? rawPan : 0;
+
+    if (forward === 0 && left === 0 && turn === 0 && pitch === 0 && pan === 0) {
       if (moving || performance.now() - lastDriveAt >= keepaliveMs) {
-        sendDrive(zeroDrive);
+        sendDrive(zeroDrive, 0);
         moving = false;
       }
       return;
     }
-    if (sendDrive({ forward, left, turn, pitch })) {
+    if (sendDrive({ forward, left, turn, pitch }, pan)) {
       moving = true;
     } else {
       clearInput();
@@ -762,329 +815,520 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
     }
   }
 
-  function textIfChanged(target: HTMLElement, value: string): void {
-    if (target.textContent !== value) target.textContent = value;
+  function ageLabel(ms: number | undefined): string {
+    if (ms === undefined || !Number.isFinite(ms)) return "—";
+    const clamped = Math.max(0, ms);
+    return clamped < 1000 ? `${Math.round(clamped / 25) * 25} ms` : `${(clamped / 1000).toFixed(1)} s`;
   }
 
-  function ageLabel(timestamp: number, now: number): string {
-    if (!Number.isFinite(timestamp)) return "—";
-    const age = Math.max(0, now - timestamp);
-    return age < 1000 ? `${Math.floor(age / 50) * 50} ms` : `${(age / 1000).toFixed(1)} s`;
+  function connectionHint(online: boolean, writable: boolean, noOperatorTopic: boolean): string {
+    if (demoOnly) return "";
+    if (noOperatorTopic) {
+      return `No ${topics.status} topic on this connection. Connect Foxglove to ${operatorEndpoint}.`;
+    }
+    if (!online) {
+      return status
+        ? "Operator heartbeat stopped. Check SSH tunnel and nyush-foxglove.service."
+        : `Waiting for operator at ${operatorEndpoint}.`;
+    }
+    if (!canPublish()) {
+      return `Connection is read-only. Connect to ${operatorEndpoint}.`;
+    }
+    return writable ? "" : "Advertising operator command topics…";
   }
 
-  function readScanSize(message: unknown): number | undefined {
-    const scan = record(message);
-    if (typeof scan?.point_num === "number" && Number.isSafeInteger(scan.point_num)) {
-      return scan.point_num;
-    }
-    const width = scan?.width;
-    const height = scan?.height;
-    if (typeof width === "number" && typeof height === "number" &&
-        Number.isSafeInteger(width * height) && width > 0 && height > 0) {
-      return width * height;
-    }
-    const ranges = scan?.ranges;
-    if (Array.isArray(ranges) || (ArrayBuffer.isView(ranges) && "length" in ranges)) {
-      return (ranges as ArrayLike<unknown>).length;
-    }
-    return undefined;
-  }
-
-  function drawSensors(online: boolean, connected: boolean, lidarStarting: boolean): void {
-    const state = status;
-    textIfChanged(modeElement, online && state ? modeLabels[state.mode] : "—");
-    healthView.update({ online, demo: demoOnly, serial: connected, health: state?.health });
-
-    const hasSample = Number.isFinite(lidarAt);
-    const receiving = performance.now() - lidarAt <= lidarStaleAfterMs;
-    // A withdrawn publisher is also a lost feed once a session has been ready.
-    const lostFeed = stackReachedReady && !mapWorkspace.isDemo() && lidarInputs.size === 0;
-    lidarElement.parentElement!.dataset.level = lidarStarting ? "idle"
-      : receiving ? "ready" : lidarInputs.size || lostFeed ? "warning" : "idle";
-    lidarLabel.hidden = lidarStarting;
-    textIfChanged(lidarElement, demoOnly ? "Simulated"
-      : lidarStarting ? "Starting LiDAR"
-      : lostFeed ? "Stale"
-      : lidarInputs.size === 0 ? "No topic"
-      : receiving ? "Online"
-      : hasSample ? "Stale" : "Waiting for frames");
-    lidarElement.title = latestLidarInput ?? Array.from(lidarInputs).join(", ");
-    if (runtimeDetails.open && !runtimeDetails.hidden) {
-      const now = performance.now();
-      textIfChanged(diagSource, context.dataSourceProfile?.toUpperCase() ?? "Disconnected");
-      textIfChanged(diagHeartbeat, ageLabel(lastStatusAt, now));
-      textIfChanged(diagLidar, (latestLidarInput ?? Array.from(lidarInputs).join(", ")) || "—");
-      textIfChanged(diagAge, ageLabel(lidarAt, now));
-      textIfChanged(diagSamples, lidarSamples === undefined ? "—" : formatCount.format(lidarSamples));
-    }
-  }
-
-  function drawTask(): void {
-    const simulated = mapWorkspace.isDemo();
-    liveTask.hidden = simulated;
-    demoTask.hidden = !simulated;
-    modeElement.hidden = simulated;
-    runtimeDetails.hidden = simulated;
-    const replayStats = mapWorkspace.replayStats();
-    if (replayStats) {
-      textIfChanged(replayReturns, formatCount.format(replayStats.sweepReturns));
-      textIfChanged(replayCells, formatCount.format(replayStats.observedCells));
-      textIfChanged(replayVoxels, formatCount.format(replayStats.occupiedVoxels));
-    }
-    const title = simulated ? "Replay inspector" : requestedTask === "mapping" ? "Mapping session" : "Navigation session";
-    if (taskTitle.textContent !== title) taskTitle.textContent = title;
-    const goalText = demoGoal
-      ? `${demoGoal.x.toFixed(2)}, ${demoGoal.y.toFixed(2)} m · ${Math.round(demoGoal.yaw * 180 / Math.PI)}°`
-      : "No goal selected";
-    if (demoGoalElement.textContent !== goalText) demoGoalElement.textContent = goalText;
-    demoPreview.disabled = demoGoal === undefined;
-  }
-
-  function selectTask(task: SceneMode): void {
-    requestedTask = task;
+  function selectIdleTask(task: IdleTask): void {
     for (const button of taskButtons) {
       button.setAttribute("aria-pressed", String(button.dataset.task === task));
     }
-    for (const pane of taskPanes) pane.hidden = pane.dataset.taskPane !== task;
-    drawTask();
+    for (const pane of idlePanes) {
+      pane.hidden = pane.dataset.idlePane !== task;
+    }
   }
 
   function draw(): void {
-    drawTask();
+    const now = performance.now();
     const online = fresh();
     const writable = online && canPublish() && advertised;
     const state = status;
-    const phase = state?.phase;
-    const idle = state?.mode === "idle" && (phase === "idle" || phase === "ready" || phase === "fault");
-    const mapping = state?.mode === "map";
-    const navigating = state?.mode === "nav";
+    const mode = state?.mode ?? "idle";
+    const phase = state?.phase ?? "idle";
+    const idle = mode === "idle" && (phase === "idle" || phase === "ready" || phase === "fault");
+    const mapping = mode === "map";
+    const navigating = mode === "nav";
     const manual = state?.manual === true;
     const serial = state?.serial === true;
     const owned = ownsManual();
     const inhibited = motionInhibited();
+
+    // Header: Operator connection & Stop/Resume
+    const noOperatorTopic =
+      !demoOnly && !online && (statusTopicListed === false || operatorTopicAdvertised === false);
+    const healthText = demoOnly
+      ? "Demo"
+      : online
+        ? writable
+          ? "Live"
+          : "Read-only"
+        : noOperatorTopic
+          ? "Not found"
+          : state
+            ? "Stale"
+            : "Waiting";
+    textIfChanged(healthElement, healthText);
+    const healthChip = healthElement.parentElement!;
+    healthChip.dataset.level = demoOnly
+      ? "ready"
+      : online
+        ? writable
+          ? "ready"
+          : "warning"
+        : noOperatorTopic
+          ? "offline"
+          : state
+            ? "warning"
+            : "idle";
+    const connProblem = connectionHint(online, writable, noOperatorTopic);
+    healthChip.title = connProblem || "Operator heartbeat live";
+
+    // Hardware health chips & pitch gauge
+    healthView.update({ online, demo: demoOnly, serial, health: state?.health });
+    const chassisProblem = healthView.chassisProblem();
+    pitchGauge.update(online && state?.health?.usb.fresh ? state.health.mcu?.pitch : undefined);
+
+    // LiDAR freshness from operator status (zero PointCloud subscription in Console Mode!)
+    const lidarLive =
+      demoOnly
+        ? true
+        : state?.lidarLive !== undefined
+          ? state.lidarLive
+          : now - fallbackScanAt <= lidarStaleAfterMs;
+    const lidarAge =
+      state?.lidarAgeMs !== undefined
+        ? state.lidarAgeMs
+        : Number.isFinite(fallbackScanAt)
+          ? now - fallbackScanAt
+          : undefined;
+    const sensorsPhase = state?.sensorsPhase;
+    const sensorsRunning = state?.sensorsSupported === true && state.sensorsRunning;
+    const sensorsStarting = sensorsPhase === "starting" || hasPending("sensors_start");
+    const sensorsStopping = sensorsPhase === "stopping" || hasPending("sensors_stop");
+    const stackStarting = (mapping || navigating) && phase === "starting";
+
+    const lidarLabelText = demoOnly
+      ? "Sim"
+      : !online
+        ? "—"
+        : lidarLive
+          ? "Live"
+          : sensorsStarting || (stackStarting && !lidarLive)
+            ? "Starting"
+            : sensorsPhase === "fault"
+              ? "Fault"
+              : mode === "idle" && !sensorsRunning
+                ? "Off"
+                : "Waiting";
+    textIfChanged(lidarElement, lidarLabelText);
+    lidarElement.parentElement!.dataset.level = demoOnly
+      ? "ready"
+      : !online
+        ? "idle"
+        : lidarLive
+          ? "ready"
+          : sensorsPhase === "fault"
+            ? "offline"
+            : sensorsStarting || stackStarting
+              ? "warning"
+              : "idle";
+
+    // Software E-Stop & Resume
     const stopActive = online && state?.motionStopActive === true;
     const stopPending = hasPending("robot_stop");
+    const resumePending = hasPending("robot_resume") || resumeRequested;
     const stopSupported = !demoOnly && state?.motionStopSupported === true;
-    robotStop.disabled = !stopSupported || !canPublish() || stopPending || stopActive;
-    robotStop.title = demoOnly ? "Software motion stop is unavailable in the offline demo."
-      : !stopSupported ? "Connect to an operator that supports software motion stop."
-      : !canPublish() ? "The operator connection is read-only or disconnected."
-      : "Assert the software motion stop for the chassis.";
-    const stopText = stopActive ? !state?.motionStopPublished ? "Stop latched · Retrying signal"
-      : serial ? "Software stop held" : "Stop held · No chassis feedback"
-      : stopPending && stopSupported ? "Stopping…" : inhibited ? "Stop unconfirmed" : "";
+    robotStop.disabled = (!stopSupported && !demoOnly) || !canPublish() || stopPending || stopActive;
+    robotResume.hidden = !stopActive;
+    robotResume.disabled = !canPublish() || resumePending;
+    const stopText = stopActive
+      ? !state?.motionStopPublished
+        ? "Stop retrying…"
+        : serial
+          ? "STOP HELD"
+          : "STOP · No MCU"
+      : stopPending
+        ? "Stopping…"
+        : inhibited
+          ? "Stop unconfirmed"
+          : "";
     textIfChanged(stopFeedback, stopText);
     stopFeedback.hidden = stopText === "";
+
+    // Mission Card header & state-driven panes
     const processReady = writable && !state?.busy && !operationPending();
-    const liveMapTask = processReady && activeTab === "navigation" && !mapWorkspace.isDemo();
-    const cancelPending = hasPending("nav_cancel");
-    const legacyStagePending = goalAwaitingStatus !== undefined && state?.goalStageToken === undefined;
-    liveGoalEnabled = liveMapTask && navigating && !manual && !inhibited && !goalCancelUnconfirmed && !legacyStagePending &&
-      (phase === "starting" || phase === "ready");
-    mapWorkspace.setLivePoseEnabled(liveGoalEnabled);
+    textIfChanged(
+      missionTitle,
+      navigating ? `Nav · ${state?.map ?? ""}` : mapping ? `Map · ${state?.map ?? ""}` : "Mission",
+    );
+    textIfChanged(
+      modeElement,
+      !online ? "Offline" : phase === "external" ? "External" : navigating ? phase : mapping ? phase : "Idle",
+    );
+    modeElement.dataset.mode = online && (mapping || navigating) ? mode : "";
+    modeElement.dataset.level = !online
+      ? "idle"
+      : phase === "fault"
+        ? "offline"
+        : phase === "ready"
+          ? "ready"
+          : phase === "starting" || phase === "saving" || phase === "stopping" || phase === "external"
+            ? "warning"
+            : "idle";
+
+    // Inline LiDAR preview toggle (only when Idle and supported)
+    const showLidarToggle = online && idle && state?.sensorsSupported === true && sensorsPhase !== "external";
+    lidarToggle.hidden = !showLidarToggle;
+    if (showLidarToggle) {
+      const busyLidar = !processReady || sensorsStarting || sensorsStopping;
+      const manualBlocks = manual && !state?.standaloneParallelSupported;
+      lidarToggle.disabled = busyLidar || (!sensorsRunning && manualBlocks);
+      lidarToggle.dataset.active = String(sensorsRunning);
+      lidarToggle.dataset.level = sensorsRunning ? (lidarLive ? "ready" : "warning") : "idle";
+      textIfChanged(
+        lidarToggleLabel,
+        sensorsStarting
+          ? "Starting LiDAR…"
+          : sensorsStopping
+            ? "Stopping LiDAR…"
+            : sensorsRunning
+              ? "Stop LiDAR"
+              : "LiDAR preview",
+      );
+    }
+
+    // Inline Stop nav button in header during active nav
+    const canEndSession = processReady && phase !== "external" && phase !== "stopping" && phase !== "saving";
+    stopInline.hidden = !navigating;
+    stopInline.disabled = !canEndSession;
+
+    // Session status banner (only shown for warnings/faults/external/starting notes)
+    let bannerText = "";
+    let bannerLevel = "";
+    if (!online && connProblem) {
+      bannerText = connProblem;
+      bannerLevel = noOperatorTopic ? "offline" : "warning";
+    } else if (phase === "external") {
+      bannerText = "A terminal session owns the ROS workspace. Stop it there before launching from Foxglove.";
+      bannerLevel = "warning";
+    } else if (phase === "fault") {
+      bannerText = state?.message || "Active stack exited unexpectedly. Check Logger & RTT.";
+      bannerLevel = "offline";
+    } else if (state?.sensorsDiscovering) {
+      bannerText = "Waiting for ROS LiDAR publishers to clear…";
+      bannerLevel = "warning";
+    }
+    textIfChanged(sessionBanner, bannerText);
+    sessionBanner.hidden = bannerText === "";
+    sessionBanner.dataset.level = bannerLevel;
+
+    // Show ONLY the active state's mission pane!
+    paneIdle.hidden = mapping || navigating;
+    paneNav.hidden = !navigating;
+    paneMap.hidden = !mapping;
+
+    // Maps dropdown sync
+    const list = state?.maps ?? [];
+    const newMapsKey = JSON.stringify(list);
+    if (mapsKey !== newMapsKey) {
+      const selected = mapSelect.value;
+      mapsKey = newMapsKey;
+      mapSelect.replaceChildren(
+        ...list.map((name) => {
+          const option = document.createElement("option");
+          option.value = option.textContent = name;
+          return option;
+        }),
+      );
+      if (list.includes(selected)) mapSelect.value = selected;
+    }
+
     const mapName = mapInput.value.trim();
     const validMap = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(mapName);
-    healthElement.dataset.online = String(writable);
-    const connectionText = demoOnly ? "Offline demo"
-      : !online ? (state ? "Operator heartbeat stale" : "Waiting for operator")
-      : writable ? "Operator connected" : "Read-only source";
-    if (healthElement.textContent !== connectionText) healthElement.textContent = connectionText;
-    const sensorsPhase = state?.sensorsPhase;
-    const sensorsSupported = state?.sensorsSupported === true;
-    const sensorsRunning = sensorsSupported && state.sensorsRunning;
-    const standaloneParallelSupported = state?.standaloneParallelSupported === true;
-    const sensorsDiscovering = sensorsSupported && state.sensorsDiscovering;
-    const mapStartPending = hasPending("map_start");
-    const navStartPending = hasPending("nav_start");
-    const lockedTask = mapping ? "mapping" : navigating ? "navigation"
-      : mapStartPending ? "mapping" : navStartPending ? "navigation" : undefined;
-    for (const button of taskButtons) {
-      button.disabled = lockedTask !== undefined && button.dataset.task !== lockedTask;
+    navStart.disabled = !processReady || !idle || manual || !mapSelect.value || hasPending("nav_start");
+    mapStart.disabled = !processReady || !idle || manual || !validMap || hasPending("map_start");
+    idleHint.hidden = phase === "external";
+    if (!idleHint.hidden) {
+      textIfChanged(
+        idleHint,
+        !online
+          ? `Waiting for NUC operator heartbeat at ${operatorEndpoint}.`
+          : sensorsRunning && lidarLive
+            ? "LiDAR preview live (10 Hz). In the 3D panel set display frame to base_link and enable /lidar/points_fused."
+            : sensorsRunning || sensorsStarting
+              ? "Starting dual MID-360 LiDAR drivers… waiting for fused frames."
+              : "NUC connected (Idle). LiDAR & Nav are stopped — click LiDAR preview above or Start navigation to stream to the 3D panel.",
+      );
     }
-    const stackStartPending = state?.mode === "idle" && (mapStartPending || navStartPending);
-    const switchingLiDAR = stackStartPending && (sensorsRunning || sensorsDiscovering || sensorsPhase === "stopping");
-    const startingStack = (mapping || navigating) && phase === "starting" && !stackReachedReady;
-    const waitingForNavScan = navigating && performance.now() - lidarAt > lidarStaleAfterMs;
-    const lidarStarting = !demoOnly && online && !mapWorkspace.isDemo() &&
-      (startingStack && (mapping || waitingForNavScan) || stackStartPending);
-    drawSensors(online, serial, lidarStarting);
-    mapWorkspace.setLiDARStarting(lidarStarting);
-    mapWorkspace.setRobotPoseReady(online && navigating && (phase === "ready" || localizationReady === true));
-    const sensorStartPending = hasPending("sensors_start");
-    const sensorStopPending = hasPending("sensors_stop");
-    const sensorStarting = (sensorsSupported && sensorsPhase === "starting") || sensorStartPending;
-    const sensorStopping = (sensorsSupported && sensorsPhase === "stopping") || sensorStopPending;
-    const parallelSensorsReady = standaloneParallelSupported && sensorsPhase === "ready";
-    const sensorsBlockStandalone = sensorsDiscovering || (idle &&
-      (sensorStarting || sensorStopping || (sensorsRunning && !parallelSensorsReady)));
-    sensorControls.hidden = activeTab !== "navigation" || mapWorkspace.isDemo() || !sensorsSupported;
-    sensorActions.hidden = sensorsPhase === "external";
-    const sensorControlsReady = liveMapTask && idle && !sensorControls.hidden && !sensorActions.hidden;
-    textIfChanged(sensorsPhaseElement, !online ? "Waiting for operator"
-      : switchingLiDAR ? "Switching LiDAR"
-      : lidarStarting ? "Starting LiDAR"
-      : mapping && phase !== "fault" ? "Managed by mapping"
-      : navigating && phase !== "fault" ? "Managed by navigation"
-      : sensorsDiscovering ? "Waiting for ROS LiDAR publishers to clear"
-      : sensorsPhase ? sensorsPhaseLabels[sensorsPhase] : "Unknown");
-    const manualBlocksSensors = manual && (!standaloneParallelSupported || sensorsDiscovering);
-    sensorsStart.disabled = !sensorControlsReady || manualBlocksSensors || sensorsRunning ||
-      sensorStartPending || sensorStopPending || (sensorsPhase !== "idle" && sensorsPhase !== "fault");
-    sensorsStop.disabled = !sensorControlsReady || !sensorsRunning || sensorStopPending ||
-      (sensorsPhase !== "starting" && sensorsPhase !== "ready" && sensorsPhase !== "fault");
-    const localizing = navigating && startingStack && !waitingForNavScan;
-    const recovering = navigating && stackReachedReady && phase === "starting";
-    const startupMessage = navigating && state.message.startsWith("nav starting with ");
-    textIfChanged(stateElement, online && state
-      ? [switchingLiDAR ? "Switching LiDAR" : stackStartPending ? "Starting LiDAR"
-        : recovering ? waitingForNavScan ? "Waiting for live scan" : "Navigation data unavailable"
-        : localizing ? localizationReady === true ? "Waiting for Nav2" : "Localizing"
-        : phaseLabels[state.phase] ?? state.phase, state.map,
-        navigating && !serial ? "Waiting for chassis feedback" : "",
-        state.message === "Ready" || startupMessage ? "" : state.message].filter(Boolean).join(" · ")
-      : "");
-    stateElement.hidden = mapWorkspace.isDemo() || stateElement.textContent === "";
-    const list = state?.maps ?? [];
-    const newKey = JSON.stringify(list);
-    if (mapsKey !== newKey) {
-      const selected = mapSelect.value;
-      mapsKey = newKey;
-      mapSelect.replaceChildren(...list.map((name) => {
-        const option = document.createElement("option");
-        option.value = option.textContent = name;
-        return option;
-      }));
-      if (list.includes(selected)) {
-        mapSelect.value = selected;
+
+    // Active Navigation pane
+    if (navigating) {
+      const localized = state?.localized !== undefined ? state.localized : fallbackLocalized === true;
+      const navReady = phase === "ready";
+      pipeLidar.dataset.level = lidarLive ? "ready" : "warning";
+      pipeIcp.dataset.level = localized ? "ready" : lidarLive ? "warning" : "idle";
+      pipeNav2.dataset.level = navReady ? "ready" : localized ? "warning" : "idle";
+
+      const goalState = state?.goal;
+      const inFlight = goalInFlight(goalState);
+      const goalFailed = goalState === "aborted" || goalState === "rejected";
+      const stagedPoseText = state?.goalPose
+        ? `${state.goalPose.x.toFixed(2)}, ${state.goalPose.y.toFixed(2)} m · ${Math.round(state.goalPose.yawDeg)}°`
+        : state?.goalTarget;
+
+      let goalDisplay = "No goal selected";
+      let boxState = "idle";
+      if (hasPending("nav_cancel") || goalState === "canceling") {
+        goalDisplay = "Canceling goal…";
+        boxState = "active";
+      } else if (inFlight) {
+        goalDisplay = `${goalLabels[goalState!] ?? goalState}${stagedPoseText ? ` · ${stagedPoseText}` : ""}`;
+        boxState = "active";
+      } else if (stagedPoseText) {
+        goalDisplay = `Staged · ${stagedPoseText}`;
+        boxState = "staged";
+      } else if (goalState && goalState !== "idle") {
+        goalDisplay = goalLabels[goalState] ?? goalState;
+        boxState = goalFailed ? "failed" : goalState === "succeeded" ? "active" : "idle";
       }
+      textIfChanged(goalElement, goalDisplay);
+      goalBox.dataset.state = boxState;
+      textIfChanged(
+        goalSub,
+        !localized ? "3D panel → 2D Pose Estimate" : "3D panel → 2D Pose",
+      );
+
+      const reasonParts: string[] = [];
+      if (goalFailed && state?.goalReason) reasonParts.push(state.goalReason);
+      if (goalFailed && chassisProblem) reasonParts.push(chassisProblem);
+      const reasonText = reasonParts.join(" ");
+      textIfChanged(goalReasonElement, reasonText);
+      goalReasonElement.hidden = reasonText === "";
+
+      const canExecute =
+        processReady &&
+        navReady &&
+        serial &&
+        !chassisProblem &&
+        !manual &&
+        !inhibited &&
+        Boolean(state?.goalTarget) &&
+        !inFlight;
+      goalSend.disabled = !canExecute;
+      navCancel.disabled = !writable || hasPending("nav_cancel") || (!inFlight && !state?.goalTarget);
+
+      let blocker = "";
+      if (inhibited) blocker = "Software motion stop is active. Press Resume in the top bar.";
+      else if (chassisProblem) blocker = chassisProblem;
+      else if (!serial) blocker = "Waiting for live chassis telemetry over USB.";
+      else if (manual) blocker = "Release Drive control before executing an autonomous goal.";
+      else if (!localized) blocker = "Waiting for ICP map lock. Use 2D Pose Estimate in the 3D panel if needed.";
+      else if (!navReady) blocker = "Waiting for Nav2 action server to finish starting…";
+      else if (!state?.goalTarget && !inFlight) blocker = "Click 2D Pose in the 3D panel to stage a destination.";
+      textIfChanged(goalBlocker, blocker);
+      goalBlocker.hidden = blocker === "";
     }
-    textIfChanged(goalElement, !online ? "Waiting for operator"
-      : cancelPending ? "Canceling goal…"
-      : goalCancelUnconfirmed ? "Goal cancellation unconfirmed"
-      : goalAwaitingStatus ? performance.now() > goalAwaitingStatus.deadline ? "Goal staging unconfirmed" : "Confirming goal…"
-      : state?.goalTarget ? `Staged · ${state.goalTarget}`
-      : state?.goal && state.goal !== "idle" ? goalLabels[state.goal] ?? state.goal : "No goal selected");
-    const goalFailed = online && (state?.goal === "aborted" || state?.goal === "rejected") && !state?.goalTarget;
-    const failureText = !goalFailed ? ""
-      : [state?.goalReason ?? (state?.goal === "rejected"
-          ? "Nav2 refused the goal. Wait until navigation reports Ready, then retry." : "Nav2 gave up on the goal."),
-        healthView.chassisProblem()].filter(Boolean).join(" ");
-    textIfChanged(goalReasonElement, failureText);
-    goalReasonElement.hidden = failureText === "";
-    goalElement.dataset.level = goalFailed ? "failed"
-      : online && !goalCancelUnconfirmed && !goalAwaitingStatus && state?.goalTarget ? "ready"
-      : online && goalInFlight(state?.goal) ? "active" : "idle";
+
+    // Active Mapping pane
+    if (mapping) {
+      const odomLive = state?.odomLive ?? phase === "ready";
+      const saveReady = phase === "ready";
+      mpipeLidar.dataset.level = lidarLive ? "ready" : "warning";
+      mpipeOdom.dataset.level = odomLive ? "ready" : lidarLive ? "warning" : "idle";
+      mpipeSave.dataset.level = saveReady ? "ready" : "idle";
+      mapSave.disabled = !processReady || !saveReady;
+      mapSaveStop.disabled = !canEndSession || !saveReady;
+      discard.disabled = !canEndSession;
+      if (discard.disabled) confirmDiscard = false;
+      discard.setAttribute("aria-expanded", String(confirmDiscard));
+      discardConfirmation.hidden = !confirmDiscard;
+      discardConfirm.disabled = discard.disabled;
+    }
+
+    // Drive & Gimbal Card
+    const sensorsBlockStandalone =
+      state?.sensorsDiscovering === true ||
+      (idle &&
+        (sensorsStarting ||
+          sensorsStopping ||
+          (sensorsRunning && state?.standaloneParallelSupported !== true)));
     const manualAvailable = idle || (serial && (phase === "starting" || phase === "ready"));
-    let manualMessage = "Control available";
-    if (!demoOnly && mapWorkspace.isDemo()) {
-      manualMessage = "Controls disabled in replay";
-    } else if (!online) {
-      manualMessage = state ? "Operator heartbeat stale" : "Waiting for operator";
+
+    let manualMsg = "Ready to drive";
+    let manualLevel = "ready";
+    let manualDetail = "";
+    if (!online) {
+      manualMsg = noOperatorTopic ? "No operator on this endpoint" : state ? "Operator stale" : "Waiting for operator";
+      manualLevel = noOperatorTopic ? "offline" : state ? "warning" : "idle";
+      manualDetail = connProblem;
     } else if (!writable) {
-      manualMessage = "Operator connection is read-only";
+      manualMsg = "Connection is read-only";
+      manualLevel = "warning";
+      manualDetail = connProblem;
     } else if (inhibited) {
-      manualMessage = state?.motionStopActive ? "Software motion stop is active" : "Stop unconfirmed";
+      manualMsg = "Software motion stop active";
+      manualLevel = "offline";
+      manualDetail = "Press Resume in the top bar to re-enable motion.";
+    } else if (chassisProblem && !idle) {
+      manualMsg = "Chassis disabled";
+      manualLevel = "offline";
+      manualDetail = chassisProblem;
     } else if (manualReleaseRequested) {
-      manualMessage = "Releasing control";
+      manualMsg = "Releasing control…";
+      manualLevel = "pending";
     } else if (manualRequested && !owned) {
-      manualMessage = "Acquiring control";
+      manualMsg = "Acquiring control…";
+      manualLevel = "pending";
+      manualDetail = mode === "idle" ? "Starting chassis bridge…" : "Claiming direct teleop lease…";
     } else if (owned) {
-      manualMessage = "Control held here";
+      manualMsg = "Control held here";
+      manualLevel = "active";
+      manualDetail = "Hold W A S D / Q E (and J L / I K for head). Release keys to stop.";
     } else if (manual) {
-      manualMessage = "Control held elsewhere";
+      manualMsg = "Held by another console";
+      manualLevel = "warning";
+      manualDetail = "Expires 2.5 s after the other operator stops sending heartbeats.";
     } else if (sensorsBlockStandalone) {
-      manualMessage = sensorsDiscovering ? "Waiting for ROS LiDAR publishers to clear"
-        : sensorStopping ? "Waiting for LiDAR to stop"
-        : sensorsRunning ? "Stop LiDAR to acquire standalone control" : "Waiting for LiDAR to start";
-    } else if (phase === "stopping" || phase === "saving") {
-      manualMessage = "Waiting for the previous session to finish";
-    } else if (state?.busy) {
-      manualMessage = "Operator is busy";
+      manualMsg = "Waiting for LiDAR transition";
+      manualLevel = "warning";
     } else if (phase === "external") {
-      manualMessage = "Another session owns the ROS workspace";
+      manualMsg = "External session owns workspace";
+      manualLevel = "warning";
     } else if (!manualAvailable) {
-      manualMessage = !serial ? "Waiting for live wheel feed" : "Current session is not ready";
+      manualMsg = !serial ? "Waiting for chassis telemetry" : "Session starting…";
+      manualLevel = "warning";
     }
-    textIfChanged(manualStatus, manualMessage);
-    const speedSupported = online && state?.manualSpeedSupported === true;
-    const displayedSpeed = String(speedSupported ? manualSpeedScale : defaultDriveSpeedScale);
-    if (manualSpeed.value !== displayedSpeed) manualSpeed.value = displayedSpeed;
-    manualSpeed.disabled = !manualDockActive() || !writable || !speedSupported;
-    pitchKeys.hidden = !(online && state?.headPitchSupported === true);
-    manualSpeedNote.hidden = !online || speedSupported || (!demoOnly && mapWorkspace.isDemo());
-    textIfChanged(manualSpeedNote, manualSpeedNote.hidden ? "" : "This operator uses a fixed 50% speed.");
-    const chassisProblem = online && !demoOnly ? healthView.chassisProblem() : undefined;
-    textIfChanged(driveSummary, owned ? "Control held" : manual ? "In use" : demoOnly ? "Simulation" :
-      !online ? "Waiting" : chassisProblem ? "Chassis disabled" : serial ? "Ready" : "Chassis offline");
-    driveSummary.title = chassisProblem ?? "";
-    pitchGauge.update(online && state?.headPitchSupported === true ? state.health?.mcu?.pitch : undefined);
-    mapStart.disabled = !liveMapTask || !idle || manual || !validMap || mapStartPending;
-    mapSave.disabled = !liveMapTask || !mapping || phase !== "ready";
-    navStart.disabled = !liveMapTask || !idle || manual || !mapSelect.value || navStartPending;
-    const canEndSession = liveMapTask && phase !== "external" && phase !== "stopping" &&
-      phase !== "saving";
-    stop.disabled = !canEndSession || !(navigating || (mapping && phase === "ready"));
-    const taskStopText = mapping ? "Save & stop mapping" : "Stop navigation";
-    textIfChanged(stop, taskStopText);
-    stop.hidden = activeTab !== "navigation" || mapWorkspace.isDemo() || !(mapping || navigating);
-    footerElement.hidden = stop.hidden && receiptElement.hidden;
-    discard.hidden = !mapping;
-    discard.disabled = !mapping || !canEndSession || mapWorkspace.isDemo();
-    if (discard.disabled) {
-      confirmDiscard = false;
-    }
-    discard.setAttribute("aria-expanded", String(confirmDiscard));
-    discardConfirmation.hidden = !confirmDiscard;
-    discardConfirm.disabled = discard.disabled;
-    goalSend.disabled = !liveGoalEnabled || phase !== "ready" || !serial || !state?.goalTarget ||
-      goalAwaitingStatus !== undefined || goalInFlight(state?.goal);
-    textIfChanged(goalBlocker, !goalSend.disabled ? "Ready: the robot drives to the staged goal."
-      : !online ? "Waiting for the operator."
-      : !writable ? "This connection is read-only."
-      : mapWorkspace.isDemo() ? "Goals are disabled in replay."
-      : !navigating ? "Start navigation with a saved map first."
-      : manual ? "Release WASD control first (Stop & release)."
-      : inhibited ? "Software motion stop is active."
-      : phase !== "ready" ? "Navigation is still starting (waiting for localization)."
-      : !serial ? healthView.chassisProblem() ?? "No chassis feedback from the MCU."
-      : goalInFlight(state?.goal) ? "A goal is running. Cancel it to send another."
-      : goalAwaitingStatus ? "Confirming the staged goal…"
-      : "Choose Place goal, then drag an arrow from the destination toward its heading.");
-    goalBlocker.dataset.level = goalSend.disabled && navigating && online && phase === "ready" && !serial ? "offline" : "";
-    navCancel.disabled = activeTab !== "navigation" || !writable || !navigating ||
-      mapWorkspace.isDemo() || cancelPending;
-    manualStart.disabled = !manualDockActive() || !processReady || inhibited || manualReleaseRequested ||
-      manual || !manualAvailable || sensorsBlockStandalone;
+
+    textIfChanged(manualStatus, manualMsg);
+    manualStatusBox.dataset.level = manualLevel;
+    textIfChanged(manualHint, manualDetail);
+    manualHint.hidden = manualDetail === "";
+
+    const acquiring = manualRequested && !owned;
+    const summaryText = owned
+      ? "Held here"
+      : acquiring
+        ? "Acquiring"
+        : manual
+          ? "In use"
+          : chassisProblem
+            ? "Motor fault"
+            : demoOnly
+              ? "Sim"
+              : !online
+                ? "Offline"
+                : serial
+                  ? "Ready"
+                  : "No MCU";
+    textIfChanged(driveSummary, summaryText);
+    driveSummary.dataset.level = owned
+      ? "active"
+      : acquiring
+        ? "pending"
+        : manual
+          ? "warning"
+          : chassisProblem
+            ? "offline"
+            : demoOnly || (online && serial)
+              ? "ready"
+              : online
+                ? "offline"
+                : "idle";
+
+    manualStart.disabled =
+      !manualDockActive() ||
+      !processReady ||
+      inhibited ||
+      manualReleaseRequested ||
+      manual ||
+      !manualAvailable ||
+      sensorsBlockStandalone;
     manualStop.disabled = !writable || !(owned || manualRequested) || manualReleaseRequested;
-    cameraPan.update({
-      active: manualDockActive() && (demoOnly || cameraModeReady()),
-      supported: online && state?.cameraPanSupported === true,
-      owned: writable && owned && !inhibited && !manualReleaseRequested,
-      ...headYaw.getHealth(500),
-    });
-    const allowMovement = cameraDirection === 0 && manualDockActive() && writable && owned && serial &&
-      !inhibited && !manualReleaseRequested;
-    keyboard.disabled = !allowMovement;
-    for (const button of movement) {
-      button.disabled = !allowMovement;
-      button.dataset.held = String(held(button.dataset.key as MoveKey));
+
+    const speedSupported = online && state?.manualSpeedSupported === true;
+    const displayedSpeed = speedSupported ? manualSpeedScale : defaultDriveSpeedScale;
+    const speedLocked = !manualDockActive() || !writable || !speedSupported;
+    for (const button of speedButtons) {
+      const checked = Number(button.dataset.speed) === displayedSpeed;
+      button.setAttribute("aria-checked", String(checked));
+      button.tabIndex = checked ? 0 : -1;
+      button.disabled = speedLocked;
     }
+
+    const showPitch = online && state?.headPitchSupported === true;
+    const showPan = online && state?.cameraPanSupported === true;
+    for (const b of pitchButtons) b.hidden = !showPitch;
+    for (const b of panButtons) b.hidden = !showPan;
+    headKeys.hidden = !showPitch && !showPan;
+    keypad.dataset.noHead = String(headKeys.hidden);
+
+    const allowChassis =
+      manualDockActive() && writable && owned && serial && !inhibited && !manualReleaseRequested;
+    for (const button of movement) {
+      const key = button.dataset.key as MoveKey;
+      const headType = button.dataset.head;
+      if (headType === "pan") {
+        const dir: CameraDirection = key === "KeyJ" ? -1 : 1;
+        button.disabled = !allowChassis || !panDirectionClear(dir);
+      } else {
+        button.disabled = !allowChassis;
+      }
+      button.dataset.held = String(held(key));
+    }
+
+    keyboard.disabled = !allowChassis;
+    const armed = allowChassis && document.hasFocus() && root.contains(root.ownerDocument.activeElement);
+    keyboard.dataset.armed = String(armed);
+    textIfChanged(
+      keyboardLabel,
+      !allowChassis
+        ? "Acquire control to arm keyboard"
+        : armed
+          ? "Keyboard armed · hold W A S D / Q E / J L / I K"
+          : "Click panel to arm keyboard",
+    );
+
+    // Stream diagnostics inside collapsible details
+    if (runtimeDetails.open) {
+      textIfChanged(diagSource, context.dataSourceProfile?.toUpperCase() ?? "Disconnected");
+      textIfChanged(diagHeartbeat, Number.isFinite(lastStatusAt) ? ageLabel(now - lastStatusAt) : "—");
+      textIfChanged(diagLidar, lidarLive ? `Live (${ageLabel(lidarAge)})` : lidarLabelText);
+      textIfChanged(diagLease, owned ? "This console" : manual ? "Another console" : "Free");
+    }
+
+    // Logger workspace
     loggerStart.disabled = !processReady || state?.logger === true || state?.loggerAttached === true;
     loggerStop.disabled = !processReady || state?.logger !== true;
     textIfChanged(loggerStatus, online && state?.loggerAttached ? "RTT connected" : "Waiting for RTT");
     if (activeTab === "logs") {
-      logWorkspace.update({ attached: online && state?.loggerAttached === true, mode: demoOnly ? "demo" : "live", logCount: logLines.length });
+      logWorkspace.update({
+        attached: online && state?.loggerAttached === true,
+        mode: demoOnly ? "demo" : "live",
+        logCount: logLines.length,
+      });
     }
   }
 
   function tick(): void {
     observeTransport();
     sendCurrentDrive();
+    const now = performance.now();
     for (const [id, command] of pending) {
-      if (performance.now() > command.deadline) {
+      if (now > command.deadline) {
         pending.delete(id);
         if (command.action === "manual_start") manualRequested = false;
-        if (command.action !== "robot_stop") report(`${actionLabels[command.action]} · No acknowledgement`, true);
+        if (command.action === "robot_resume") resumeRequested = false;
+        if (command.action !== "robot_stop" && command.action !== "robot_resume") {
+          report(`${actionLabels[command.action]} · Timed out`, true);
+        }
       }
     }
     draw();
@@ -1095,21 +1339,27 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
     if (manualRequested || ownsManual()) manualReleaseRequested = true;
     status = undefined;
     lastStatusAt = -Infinity;
-    stackReachedReady = false;
-    localizationReady = undefined;
-    goalCancelUnconfirmed = false;
-    goalAwaitingStatus = undefined;
-    for (const [id, { action }] of pending) {
-      if (action !== "manual_start" && action !== "robot_stop") pending.delete(id);
+    fallbackScanAt = -Infinity;
+    fallbackLocalized = undefined;
+    resumeRequested = false;
+    subscribedKey = "";
+    if (advertised) {
+      try {
+        context.unadvertise?.(topics.drive);
+        context.unadvertise?.(topics.command);
+      } catch {
+        // Ignore unadvertise errors on a closed socket
+      }
+      advertised = false;
     }
-    // The old lease expires at its operator. Do not send drive traffic into a new source.
+    for (const [id, { action }] of pending) {
+      if (action !== "manual_start" && action !== "robot_stop" && action !== "robot_resume") {
+        pending.delete(id);
+      }
+    }
     release();
-    mapWorkspace.resetLive();
     headYaw.reset();
     telemetry.reset();
-    latestLidarInput = undefined;
-    lidarAt = -Infinity;
-    lidarSamples = undefined;
     report("");
   }
 
@@ -1122,43 +1372,17 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
   function acceptStatus(message: Status): void {
     const wasOwner = ownsManual();
     const wasStopped = status?.motionStopActive === true;
-    const previous = status;
-    const previousMode = previous?.mode;
-    const newSession = message.mode !== previousMode || message.map !== status?.map;
-    if (newSession) {
-      stackReachedReady = false;
-      localizationReady = undefined;
-      goalCancelUnconfirmed = false;
-      goalAwaitingStatus = undefined;
-    }
-    // The backend can return to "starting" if a previously live input drops.
-    if (message.mode !== "idle" && message.phase === "ready") {
-      stackReachedReady = true;
-    }
+    const modeChanged = message.mode !== status?.mode;
     status = message;
-    if (goalAwaitingStatus && goalConfirmed(goalAwaitingStatus, message)) {
-      goalAwaitingStatus = undefined;
-    } else if (!goalAwaitingStatus) {
-      const cleared = !message.goalTarget && !goalInFlight(message.goal) &&
-        (previous?.goalTarget || goalInFlight(previous?.goal));
-      const replaced = previous?.goalTarget && message.goalTarget &&
-        (previous.goalTarget !== message.goalTarget || previous.goalStageToken !== message.goalStageToken);
-      if (cleared || replaced) mapWorkspace.clearLiveGoal();
-    }
+    lastStatusAt = performance.now();
+
     if (message.motionStopActive) {
       stopRequested = false;
-      if (!wasStopped) {
-        goalCancelUnconfirmed = false;
-        goalAwaitingStatus = undefined;
-        mapWorkspace.clearLiveGoal();
-        release();
-      }
+      if (!wasStopped) release();
+    } else if (wasStopped) {
+      resumeRequested = false;
     }
-    if (newSession) subscribeToInputs(knownTopics, true);
-    if (previousMode !== status.mode && status.mode !== "idle") {
-      selectTask(status.mode === "map" ? "mapping" : "navigation");
-    }
-    lastStatusAt = performance.now();
+
     if (!advertised && canPublish()) {
       try {
         publishers();
@@ -1166,40 +1390,72 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
         report(`Could not advertise operator topics: ${String(error)}`, true);
       }
     }
+
     if (wasOwner && !ownsManual()) {
       release();
       manualRequested = false;
     }
+
     for (const receipt of message.receipts) {
       const command = pending.get(receipt.id);
       if (command) {
         pending.delete(receipt.id);
-        if (command.action === "manual_start" || (command.action === "manual_stop" && receipt.ok)) manualRequested = false;
-        if (command.action === "nav_cancel" && receipt.ok) {
-          goalCancelUnconfirmed = false;
-          goalAwaitingStatus = undefined;
-          mapWorkspace.clearLiveGoal();
+        if (command.action === "manual_start" || (command.action === "manual_stop" && receipt.ok)) {
+          manualRequested = false;
         }
-        if (command.action !== "robot_stop") report(`${actionLabels[command.action]} · ${receipt.message}`, !receipt.ok);
+        if (command.action === "robot_resume") resumeRequested = false;
+        report(`${actionLabels[command.action]} · ${receipt.message}`, !receipt.ok);
       }
     }
+
+    if (modeChanged) subscribeToInputs(knownTopics);
     finishManualRelease();
+  }
+
+  // Zero-storm deterministic subscription manager: NEVER subscribes to PointCloud2, CustomMsg, or TF!
+  function subscribeToInputs(available: ReadonlyArray<{ name: string }>): void {
+    knownTopics = available;
+    const names = new Set(available.map((t) => t.name));
+    const desired = new Set<string>([topics.status, topics.log]);
+
+    // Subscribe to lightweight RTT + Head Yaw topics only when relevant
+    if (activeTab === "logs" || driveDock.open) {
+      for (const topic of rttTopics) {
+        if (names.has(topic)) desired.add(topic);
+      }
+    }
+    if (activeTab === "console" && driveDock.open) {
+      for (const topic of headYawHealthTopics) {
+        if (names.has(topic)) desired.add(topic);
+      }
+    }
+    // Lightweight fallback ONLY when talking to an older operator without lidar_live/localized in status
+    if (status === undefined || status.lidarLive === undefined) {
+      if (names.has(fallbackScanTopic)) desired.add(fallbackScanTopic);
+    }
+    if (status?.mode === "nav" && status.localized === undefined) {
+      if (names.has(fallbackLocalizedTopic)) desired.add(fallbackLocalizedTopic);
+    }
+
+    const sorted = Array.from(desired).sort();
+    const key = sorted.join("\n");
+    if (key === subscribedKey) return;
+    subscribedKey = key;
+    subscribedTopics = desired;
+    context.subscribe(sorted.map((topic) => ({ topic })));
   }
 
   function selectTab(button: HTMLButtonElement): void {
     const next = button.dataset.tab as OperatorTab;
-    if (activeTab === "navigation" && next !== activeTab && driveDock.open) {
+    if (activeTab === "console" && next !== activeTab && (manualRequested || ownsManual())) {
       releaseManualControl();
-      driveDock.open = false;
     }
     activeTab = next;
-    lidarElement.parentElement!.hidden = next === "logs";
     for (const content of tabContents) {
       content.hidden = content.id !== button.getAttribute("aria-controls");
     }
-    telemetry.setActive(next);
-    headYaw.setActive(next === "navigation" && driveDock.open);
-    mapWorkspace.setActive(next === "navigation");
+    telemetry.setActive(next === "logs" ? "logs" : "navigation");
+    headYaw.setActive(next === "console" && driveDock.open);
     subscribeToInputs(knownTopics);
     if (next === "logs") renderLogs();
     for (const tab of tabs) {
@@ -1210,102 +1466,35 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
     draw();
   }
 
-  for (const [index, tab] of tabs.entries()) {
-    tab.addEventListener("click", () => selectTab(tab));
-    tab.addEventListener("keydown", (event) => {
-      let next: number;
-      switch (event.key) {
-        case "ArrowLeft": next = (index + tabs.length - 1) % tabs.length; break;
-        case "ArrowRight": next = (index + 1) % tabs.length; break;
-        case "Home": next = 0; break;
-        case "End": next = tabs.length - 1; break;
-        default: return;
-      }
-      event.preventDefault();
-      selectTab(tabs[next]!);
-      tabs[next]!.focus();
-    });
-  }
-
-  function publishMapPose(point: LiveMapPose, isEstimate: boolean): boolean {
-    if (!isEstimate && goalAwaitingStatus && status?.goalStageToken === undefined) return false;
-    if (!fresh() || !liveGoalEnabled || activeTab !== "navigation" || mapWorkspace.isDemo() ||
-        point.frameId !== "map" || ![point.x, point.y, point.yaw].every(Number.isFinite)) {
-      report("Start a live navigation session before placing a pose.", true);
-      return false;
-    }
-    const topic = isEstimate ? topics.initialPose : topics.goal;
-    const schema = isEstimate ? estimateSchema : poseSchema;
-    const pose = {
-      position: { x: point.x, y: point.y, z: 0 },
-      orientation: { x: 0, y: 0, z: Math.sin(point.yaw / 2), w: Math.cos(point.yaw / 2) },
-    };
-    // The operator replaces this stamp at execution. It echoes the original for staging acknowledgement.
-    const now = isEstimate ? 0 : Date.now();
-    const sec = Math.floor(now / 1000);
-    const nanosec = isEstimate ? 0 : (now % 1000) * 1_000_000 + (crypto.getRandomValues(new Uint32Array(1))[0]! % 1_000_000);
-    const header = { frame_id: "map", stamp: { sec, nsec: nanosec, nanosec } };
-    try {
-      if (!advertisedPoses.has(topic)) {
-        context.advertise!(topic, schema, { datatypes });
-        advertisedPoses.add(topic);
-      }
-      if (isEstimate) {
-        const covariance = new Array<number>(36).fill(0);
-        covariance[0] = 0.25;
-        covariance[7] = 0.25;
-        covariance[35] = (Math.PI / 12) ** 2;
-        context.publish!(topic, { header, pose: { pose, covariance } });
-      } else {
-        context.publish!(topic, { header, pose });
-        goalAwaitingStatus = { token: `${sec}:${nanosec}`, x: point.x, y: point.y,
-          previousTarget: status?.goalTarget ?? null, deadline: performance.now() + 4000 };
-        draw();
-      }
-      report(isEstimate ? "Initial pose sent" : "Goal sent for staging");
-      return true;
-    } catch (error) {
-      report(`Could not send pose: ${String(error)}`, true);
-      return false;
-    }
-  }
-
-  demoPreview.addEventListener("click", () => {
-    const length = mapWorkspace.previewGoal();
-    demoRoute.textContent = length === undefined
-      ? "No route. See the map note for details."
-      : `Simulated route · ${length.toFixed(1)} m`;
-    demoRoute.hidden = false;
-  });
-
-  for (const button of taskButtons) {
-    button.addEventListener("click", () => {
-      if (!button.disabled) selectTask(button.dataset.task as SceneMode);
-    });
-  }
   function renderLogs(): void {
     const sources = Array.from(new Set(logLines.map((entry) => entry.source))).sort();
     const sourcesKey = JSON.stringify(sources);
     if (sourcesKey !== logSourcesKey) {
       logSourcesKey = sourcesKey;
       const selected = logSource.value;
-      logSource.replaceChildren(new Option("All sources", ""), ...sources.map((source) => new Option(source, source)));
+      logSource.replaceChildren(
+        new Option("All sources", ""),
+        ...sources.map((source) => new Option(source, source)),
+      );
       if (sources.includes(selected)) logSource.value = selected;
     }
     const query = logSearch.value.trim().toLowerCase();
     const sourceFilter = logSource.value;
     const severity = logWorkspace.severity();
-    const lines = logLines.filter(({ source, message }) =>
-      (!sourceFilter || source === sourceFilter) &&
-      (severity === "all" || detectLoggerSeverity(message) === severity) &&
-      `${source} ${message}`.toLowerCase().includes(query));
+    const lines = logLines.filter(
+      ({ source, message }) =>
+        (!sourceFilter || source === sourceFilter) &&
+        (severity === "all" || detectLoggerSeverity(message) === severity) &&
+        `${source} ${message}`.toLowerCase().includes(query),
+    );
     textIfChanged(logCount, `${lines.length} ${lines.length === 1 ? "entry" : "entries"}`);
 
     const displayed = document.createDocumentFragment();
     if (lines.length === 0) {
       const message = document.createElement("p");
       message.className = "log-empty";
-      message.textContent = query || sourceFilter || severity !== "all" ? "No matching log entries" : "Waiting for log entries";
+      message.textContent =
+        query || sourceFilter || severity !== "all" ? "No matching log entries" : "Waiting for log entries";
       displayed.append(message);
     } else {
       for (const event of lines) {
@@ -1328,6 +1517,46 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
     logElement.replaceChildren(displayed);
     logElement.scrollTop = logFollow.checked ? logElement.scrollHeight : scroll;
   }
+
+  // Event bindings
+  for (const [index, tab] of tabs.entries()) {
+    tab.addEventListener("click", () => selectTab(tab));
+    tab.addEventListener("keydown", (event) => {
+      let next: number;
+      switch (event.key) {
+        case "ArrowLeft":
+          next = (index + tabs.length - 1) % tabs.length;
+          break;
+        case "ArrowRight":
+          next = (index + 1) % tabs.length;
+          break;
+        case "Home":
+          next = 0;
+          break;
+        case "End":
+          next = tabs.length - 1;
+          break;
+        default:
+          return;
+      }
+      event.preventDefault();
+      selectTab(tabs[next]!);
+      tabs[next]!.focus();
+    });
+  }
+
+  for (const button of taskButtons) {
+    button.addEventListener("click", () => selectIdleTask(button.dataset.task as IdleTask));
+  }
+
+  for (const button of demoScenarioButtons) {
+    button.addEventListener("click", () => {
+      const scenario = button.dataset.scenario as DemoScenario;
+      for (const b of demoScenarioButtons) b.setAttribute("aria-pressed", String(b === button));
+      onDemoScenario?.(scenario);
+    });
+  }
+
   logSearch.addEventListener("input", renderLogs);
   logSource.addEventListener("change", renderLogs);
   logFollow.addEventListener("change", () => {
@@ -1335,6 +1564,8 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
   });
   mapInput.addEventListener("input", draw);
   mapSelect.addEventListener("change", draw);
+  runtimeDetails.addEventListener("toggle", draw);
+
   function bindCommand(button: HTMLButtonElement, action: Action, name?: () => string): void {
     button.addEventListener("click", () => {
       if (button.disabled) return;
@@ -1343,8 +1574,6 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
     });
   }
 
-  bindCommand(sensorsStart, "sensors_start");
-  bindCommand(sensorsStop, "sensors_stop");
   bindCommand(mapStart, "map_start", () => mapInput.value.trim());
   bindCommand(mapSave, "map_save");
   bindCommand(navStart, "nav_start", () => mapSelect.value);
@@ -1353,6 +1582,13 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
   bindCommand(manualStart, "manual_start");
   bindCommand(loggerStart, "logger_start");
   bindCommand(loggerStop, "logger_stop");
+
+  lidarToggle.addEventListener("click", () => {
+    if (lidarToggle.disabled) return;
+    sendCommand(status?.sensorsRunning ? "sensors_stop" : "sensors_start");
+    draw();
+  });
+
   robotStop.addEventListener("click", () => {
     if (robotStop.disabled) return;
     stopRequested = true;
@@ -1360,19 +1596,33 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
     release();
     draw();
   });
-  stop.addEventListener("click", () => {
-    if (stop.disabled || stop.hidden) return;
+
+  robotResume.addEventListener("click", () => {
+    if (robotResume.disabled) return;
+    resumeRequested = true;
+    sendCommand("robot_resume");
+    draw();
+  });
+
+  stopInline.addEventListener("click", () => {
+    if (stopInline.disabled) return;
     release();
     sendCommand("stop");
     draw();
   });
+
+  mapSaveStop.addEventListener("click", () => {
+    if (mapSaveStop.disabled) return;
+    release();
+    sendCommand("stop");
+    draw();
+  });
+
   discard.addEventListener("click", () => {
     if (discard.disabled) return;
     confirmDiscard = !confirmDiscard;
     draw();
-    if (confirmDiscard) {
-      discardCancel.focus();
-    }
+    if (confirmDiscard) discardCancel.focus();
   });
   discardConfirm.addEventListener("click", () => {
     if (confirmDiscard && !discardConfirm.disabled) {
@@ -1387,137 +1637,137 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
     draw();
     discard.focus();
   });
+
   driveDock.addEventListener("toggle", () => {
-    headYaw.setActive(activeTab === "navigation" && driveDock.open);
-    if (!driveDock.open && activeTab === "navigation" && (manualRequested || ownsManual())) {
+    headYaw.setActive(activeTab === "console" && driveDock.open);
+    if (!driveDock.open && activeTab === "console" && (manualRequested || ownsManual())) {
       releaseManualControl();
     }
+    subscribeToInputs(knownTopics);
     draw();
   });
-  manualSpeed.addEventListener("change", () => {
-    const selection = driveSpeedScales.find((scale) => scale === Number(manualSpeed.value));
-    if (!manualSpeed.disabled && manualDockActive() && fresh() &&
-        status?.manualSpeedSupported === true && selection !== undefined) {
-      manualSpeedScale = selection;
-    }
-    draw();
-  });
+
   manualStop.addEventListener("click", () => {
     if (manualStop.disabled) return;
     releaseManualControl();
     draw();
   });
 
+  for (const [index, button] of speedButtons.entries()) {
+    const choose = (target: HTMLButtonElement) => {
+      const selection = driveSpeedScales.find((scale) => scale === Number(target.dataset.speed));
+      if (!target.disabled && manualDockActive() && fresh() && status?.manualSpeedSupported && selection) {
+        manualSpeedScale = selection;
+      }
+      draw();
+    };
+    button.addEventListener("click", () => choose(button));
+    button.addEventListener("keydown", (event) => {
+      const step =
+        event.key === "ArrowRight" || event.key === "ArrowDown"
+          ? 1
+          : event.key === "ArrowLeft" || event.key === "ArrowUp"
+            ? -1
+            : 0;
+      if (step === 0) return;
+      event.preventDefault();
+      const next = speedButtons[(index + step + speedButtons.length) % speedButtons.length]!;
+      choose(next);
+      next.focus();
+    });
+  }
+
   for (const button of movement) {
     button.addEventListener("pointerdown", (event) => {
-      if (event.button !== 0 || !driveAllowed()) {
-        return;
-      }
+      if (event.button !== 0 || button.disabled) return;
       event.preventDefault();
-      button.setPointerCapture(event.pointerId);
+      root.focus({ preventScroll: true });
+      try {
+        button.setPointerCapture(event.pointerId);
+      } catch {
+        // Ignore capture rejection
+      }
       pointers.set(event.pointerId, button.dataset.key as MoveKey);
       tick();
     });
     const endPointer = (event: PointerEvent) => {
-      if (pointers.delete(event.pointerId)) {
-        tick();
-      }
+      if (pointers.delete(event.pointerId)) tick();
     };
     button.addEventListener("pointerup", endPointer);
     button.addEventListener("pointercancel", endPointer);
     button.addEventListener("lostpointercapture", endPointer);
   }
 
-  // Keys work anywhere in the panel once it has focus (click it), not only on the
-  // Keyboard control button. Text fields keep their keys.
+  keyboard.addEventListener("click", () => {
+    root.focus({ preventScroll: true });
+    draw();
+  });
+
   root.tabIndex = -1;
   const typing = (target: EventTarget | null): boolean =>
     target instanceof HTMLElement &&
     (target.isContentEditable || ["INPUT", "SELECT", "TEXTAREA"].includes(target.tagName));
+
   root.addEventListener("keydown", (event) => {
-    if ((!moveKeys.has(event.code) && event.code !== "Space") || typing(event.target) ||
-      event.altKey || event.ctrlKey || event.metaKey) {
+    if (event.key === "Escape") {
+      if (confirmDiscard) {
+        confirmDiscard = false;
+        draw();
+      } else if (healthView.isOpen()) {
+        healthView.close();
+      }
+      return;
+    }
+    if (
+      (!moveKeys.has(event.code) && event.code !== "Space") ||
+      typing(event.target) ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey
+    ) {
       return;
     }
     event.preventDefault();
     event.stopPropagation();
-    if (event.repeat || !driveAllowed()) {
-      return;
-    }
-    if (event.code === "Space") {
-      space = true;
-    } else {
-      keys.add(event.code);
-    }
+    if (event.repeat || !driveAllowed()) return;
+    if (event.code !== "Space") keys.add(event.code);
     tick();
   });
+
   root.addEventListener("keyup", (event) => {
-    if ((!moveKeys.has(event.code) && event.code !== "Space") || typing(event.target)) {
-      return;
-    }
+    if ((!moveKeys.has(event.code) && event.code !== "Space") || typing(event.target)) return;
     event.preventDefault();
     event.stopPropagation();
-    if (event.code === "Space") {
-      release();
-    } else {
-      keys.delete(event.code);
-    }
+    if (event.code === "Space") release();
+    else keys.delete(event.code);
     tick();
   });
+
+  root.addEventListener("focusin", draw);
   root.addEventListener("focusout", (event) => {
-    if (!(event.relatedTarget instanceof Node && root.contains(event.relatedTarget))) release();
+    if (!(event.relatedTarget instanceof Node && root.contains(event.relatedTarget))) {
+      release();
+      draw();
+    }
   });
   window.addEventListener("blur", release);
   const onVisibility = () => {
-    if (!visible()) {
-      release();
-    }
+    if (!visible()) release();
   };
   document.addEventListener("visibilitychange", onVisibility);
-
-  function subscribeToInputs(available: ReadonlyArray<{ name: string }>, newSession = false): void {
-    knownTopics = available;
-    const names = new Set(available.map((topic) => topic.name));
-    const liveMapVisible = activeTab === "navigation" && !mapWorkspace.isDemo();
-    const mode = status?.mode ?? "idle";
-    if (!liveMapVisible || mode !== "nav" || !names.has(localizationReadyTopic)) localizationReady = undefined;
-    const mappingGrid = mode === "map" && names.has(mappingScanTopic) && names.has("/tf");
-    // Nav2 can publish its single latched grid before the first navigation heartbeat.
-    const navigationGrid = mode !== "map";
-    mapWorkspace.setLiveGridSource(mode, mappingGrid || navigationGrid && names.has(navigationGridTopic), newSession);
-    const channels = liveCloudLayer === "compare" ? ["primary", "secondary", "fused"] as const
-      : liveCloudLayer === "both" ? ["primary", "secondary"] as const : [liveCloudLayer];
-    const selectedClouds = !mapWorkspace.isLiveCloudView() ? [] : channels.flatMap((channel) => {
-      const selected = cloudRoutes[channel].find((topic) => names.has(topic));
-      return selected ? [selected] : [];
-    });
-    const navTopics = mode === "nav" ? [localizationReadyTopic] : [];
-    const mapTopics = navigationGrid ? [navigationGridTopic, "/plan", ...scanAndTransforms, ...navTopics] : scanAndTransforms;
-    const inputs = liveMapVisible ? [...mapTopics, ...selectedClouds, ...rttTopics, ...headYawHealthTopics] : rttTopics;
-    const feeds = inputs.filter((topic) => names.has(topic));
-    // Navigation health follows its 2D scan even if the operator switches the displayed cloud.
-    lidarInputs = new Set(liveMapVisible && mode === "nav" ? feeds.filter((topic) => topic === mappingScanTopic)
-      : liveMapVisible && selectedClouds.length ? selectedClouds : feeds.filter((topic) => lidarTopics.includes(topic)));
-    if ((newSession && mode === "nav") || (latestLidarInput && !lidarInputs.has(latestLidarInput))) {
-      latestLidarInput = undefined;
-      lidarAt = -Infinity;
-      lidarSamples = undefined;
-    }
-    if (feeds.length === watchedInputs.size && feeds.every((topic) => watchedInputs.has(topic))) return;
-    watchedInputs = new Set(feeds);
-    context.subscribe([
-      { topic: topics.status },
-      { topic: topics.log },
-      ...feeds.map((topic) => ({ topic })),
-    ]);
-  }
 
   context.watch("currentFrame");
   context.watch("topics");
   context.watch("didSeek");
-  context.subscribe([{ topic: topics.status }, { topic: topics.log }]);
+  context.watch("colorScheme");
+  subscribeToInputs([]);
+
   context.onRender = (renderState, done) => {
     try {
+      if (renderState.colorScheme && renderState.colorScheme !== hostScheme) {
+        hostScheme = renderState.colorScheme;
+        applyTheme();
+      }
       observeTransport();
       let logged = false;
       if (renderState.didSeek) {
@@ -1527,14 +1777,15 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
       }
       if (renderState.topics) {
         const statusAvailable = renderState.topics.some(({ name }) => name === topics.status);
+        statusTopicListed = renderState.topics.length > 0 ? statusAvailable : undefined;
         if (operatorTopicAdvertised && !statusAvailable) invalidateOperator();
-        if (operatorTopicAdvertised !== undefined || statusAvailable) operatorTopicAdvertised = statusAvailable;
-        knownTopics = renderState.topics;
-        mapWorkspace.setAvailableCloudTopics(renderState.topics.map((topic) => topic.name));
+        if (operatorTopicAdvertised !== undefined || statusAvailable) {
+          operatorTopicAdvertised = statusAvailable;
+        }
         subscribeToInputs(renderState.topics);
       }
+
       const events = renderState.currentFrame ?? [];
-      // A mode change selects the grid input for the entire render batch.
       for (const event of events) {
         if (event.topic !== topics.status || operatorTopicAdvertised === false) continue;
         const message = jsonMessage(event.message);
@@ -1542,63 +1793,60 @@ function initPanel(context: PanelExtensionContext, demoOnly = false): () => void
         if (incoming) acceptStatus(incoming);
       }
       for (const event of events) {
-        if (watchedInputs.has(event.topic)) {
-          if (event.topic === localizationReadyTopic) {
-            const ready = record(event.message)?.data;
-            if (typeof ready === "boolean") localizationReady = ready;
-          }
-          mapWorkspace.ingest(event.topic, event.message);
-          const demoTime = demoOnly
-            ? performance.now() - (Date.now() - event.receiveTime.sec * 1000 - event.receiveTime.nsec / 1e6)
-            : undefined;
-          telemetry.ingest(event.topic, event.message, demoTime);
-          headYaw.ingest(event.topic, event.message);
-          if (lidarInputs.has(event.topic)) {
-            latestLidarInput = event.topic;
-            lidarAt = performance.now();
-            lidarSamples = readScanSize(event.message);
-          }
-          continue;
-        }
         if (event.topic === topics.log) {
           const message = jsonMessage(event.message);
           if (typeof message?.text !== "string") continue;
-          const time = new Date(event.receiveTime.sec * 1000 + event.receiveTime.nsec / 1e6)
-            .toLocaleTimeString("en-GB", { hour12: false });
-          logLines.push({ time, source: asText(message.source) ?? "operator", message: message.text.slice(0, 500) });
-          if (logLines.length > 200) {
-            logLines.shift();
-          }
+          const time = new Date(
+            event.receiveTime.sec * 1000 + event.receiveTime.nsec / 1e6,
+          ).toLocaleTimeString("en-GB", { hour12: false });
+          logLines.push({
+            time,
+            source: asText(message.source) ?? "operator",
+            message: message.text.slice(0, 500),
+          });
+          if (logLines.length > 200) logLines.shift();
           logged = true;
+          continue;
         }
+        if (!subscribedTopics.has(event.topic)) continue;
+        if (event.topic === fallbackScanTopic) {
+          fallbackScanAt = performance.now();
+          continue;
+        }
+        if (event.topic === fallbackLocalizedTopic) {
+          const ready = record(event.message)?.data;
+          if (typeof ready === "boolean") fallbackLocalized = ready;
+          continue;
+        }
+        const demoTime = demoOnly
+          ? performance.now() - (Date.now() - event.receiveTime.sec * 1000 - event.receiveTime.nsec / 1e6)
+          : undefined;
+        telemetry.ingest(event.topic, event.message, demoTime);
+        headYaw.ingest(event.topic, event.message);
       }
+
       if (logged && activeTab === "logs") renderLogs();
       draw();
     } finally {
       done();
     }
   };
+
   const timer = window.setInterval(tick, 50);
   draw();
 
   return () => {
     window.clearInterval(timer);
-    mapWorkspace.destroy();
     telemetry.destroy();
     logWorkspace.destroy();
     release();
-    cameraPan.destroy();
     headYaw.destroy();
-    if (manualRequested || ownsManual()) {
-      sendCommand("manual_stop");
-    }
+    if (manualRequested || ownsManual()) sendCommand("manual_stop");
     window.removeEventListener("blur", release);
     document.removeEventListener("visibilitychange", onVisibility);
+    schemeQuery?.removeEventListener?.("change", applyTheme);
     context.onRender = undefined;
     context.unsubscribeAll();
-    for (const topic of advertisedPoses) {
-      context.unadvertise?.(topic);
-    }
     if (advertised) {
       context.unadvertise?.(topics.drive);
       context.unadvertise?.(topics.command);
@@ -1616,7 +1864,7 @@ export function activate(context: ExtensionContext): void {
 
 export function mountOfflineDemo(panelElement: HTMLElement): () => void {
   const demo = createDemoTransport(panelElement);
-  const cleanup = initPanel(demo.context, true);
+  const cleanup = initPanel(demo.context, true, demo.setScenario);
   const timer = demo.start();
   return () => {
     window.clearInterval(timer);

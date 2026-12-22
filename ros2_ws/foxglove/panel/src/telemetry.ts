@@ -1,3 +1,5 @@
+import { token } from "./theme";
+
 const topics = {
   voltage: "/sentry/operator/rtt/chassis_voltage_v",
   power: "/sentry/operator/rtt/chassis_power_w",
@@ -15,9 +17,8 @@ const wheelNames = ["LF · Front left", "RF · Front right", "LB · Rear left", 
 const windowMs = 12_000;
 const staleMs = 1_800;
 const sampleLimit = 300;
-const actualColor = "#087765";
-const targetColor = "#62758c";
 const chartFont = "11px system-ui, sans-serif";
+const monoFont = "500 10.5px ui-monospace, monospace";
 const valueFont = "600 11px ui-monospace, monospace";
 const formatRpm = (value: number | undefined): string =>
   value === undefined ? "—" : String(Math.round(value));
@@ -113,6 +114,13 @@ export function createTelemetryView(root: HTMLElement): {
       canvas.height = pixelsHigh;
     }
 
+    // Read the theme each frame so the chart follows a light/dark switch.
+    const actualColor = token(canvas, "--chart-actual", "#3ddc97");
+    const targetColor = token(canvas, "--chart-target", "#8c9aab");
+    const labelColor = token(canvas, "--chart-label", "#8c9aab");
+    const inkColor = token(canvas, "--chart-ink", "#c9d3de");
+    const tileColor = token(canvas, "--chart-tile", "#0d1218");
+    const gridColor = token(canvas, "--chart-grid", "#1d2732");
     const now = performance.now();
     lastDrawAt = now;
     const firstTime = now - windowMs;
@@ -140,8 +148,8 @@ export function createTelemetryView(root: HTMLElement): {
       return;
     }
 
-    context.font = chartFont;
-    context.fillStyle = "#52677d";
+    context.font = monoFont;
+    context.fillStyle = labelColor;
     const chartLabel = width >= 300 ? `Last 12 s · ±${ceiling} rpm` : "Last 12 s · rpm";
     context.fillText(chartLabel, 1, 7);
     if (width >= 282) {
@@ -154,7 +162,7 @@ export function createTelemetryView(root: HTMLElement): {
         context.lineTo(x + 15, 7);
         context.stroke();
         context.setLineDash([]);
-        context.fillStyle = "#52677d";
+        context.fillStyle = labelColor;
         context.fillText(text, x + 19, 7);
       };
       legend("Actual", actualColor, width - 125, []);
@@ -171,8 +179,8 @@ export function createTelemetryView(root: HTMLElement): {
       const hasTrace = actual.some((sample) => sample.value[index] !== undefined) ||
         target.some((sample) => sample.value[index] !== undefined);
 
-      context.fillStyle = "#f6f9fc";
-      context.strokeStyle = "#dce4ed";
+      context.fillStyle = tileColor;
+      context.strokeStyle = gridColor;
       context.lineWidth = 1;
       context.beginPath();
       context.roundRect(x + 0.5, y + 0.5, tileWidth - 1, tileHeight - 1, 7);
@@ -189,12 +197,12 @@ export function createTelemetryView(root: HTMLElement): {
         : formatRpm(rpm);
       context.font = valueFont;
       const labelSpace = right - left - context.measureText(readout).width - 8;
-      context.fillStyle = rpm === undefined ? "#62758c" : actualColor;
+      context.fillStyle = rpm === undefined ? labelColor : actualColor;
       context.textAlign = "right";
       context.fillText(readout, right, y + 12);
       context.textAlign = "left";
       context.font = chartFont;
-      context.fillStyle = "#354a60";
+      context.fillStyle = inkColor;
       context.fillText(labelSpace >= context.measureText(name).width ? name : name.slice(0, 2), left, y + 12);
 
       if (bottom - top < 12) {
@@ -202,11 +210,11 @@ export function createTelemetryView(root: HTMLElement): {
       }
       if (!hasTrace) {
         context.font = chartFont;
-        context.fillStyle = "#62758c";
+        context.fillStyle = labelColor;
         context.fillText("No wheel data", left, (top + bottom) / 2);
         return;
       }
-      context.strokeStyle = "#dce4ed";
+      context.strokeStyle = gridColor;
       context.lineWidth = 1;
       context.beginPath();
       for (let step = 0; step <= 4; step++) {

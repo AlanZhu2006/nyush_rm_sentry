@@ -3,6 +3,10 @@ set -eo pipefail
 
 directory="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 project="$(cd -- "$directory/../.." && pwd)"
+if [[ -r "$directory/../system/ros_env.sh" ]]; then
+  # shellcheck disable=SC1091
+  source "$directory/../system/ros_env.sh"
+fi
 export ROBOT_WS="${ROBOT_WS:-$HOME/robot_ws}"
 ros_setup="${ROS_SETUP:-/opt/ros/${ROS_DISTRO:-humble}/setup.bash}"
 if [[ ! -r "$ros_setup" || ! -r "$ROBOT_WS/install/setup.bash" ]]; then
@@ -31,7 +35,7 @@ fi
 export PYTHONPATH="$project:${PYTHONPATH:+$PYTHONPATH:}/usr/lib/python3/dist-packages"
 export PYTHONDONTWRITEBYTECODE=1
 if ! "$SENTRY_OPERATOR_PYTHON" -c 'from websockets.asyncio.client import connect' >/dev/null 2>&1; then
-  printf 'The Foxglove backend requires websockets 15 or later in its Python environment.\n' >&2
+  printf 'The Foxglove gateway requires websockets 15 or later in its Python environment.\n' >&2
   exit 2
 fi
 exec ros2 launch "$directory/console.launch.py"

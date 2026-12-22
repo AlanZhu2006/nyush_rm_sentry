@@ -2,15 +2,26 @@ foxglove_bridge:
   ros__parameters:
     address: 127.0.0.1
     port: 18766
-    num_threads: 2
+    # Read-only bridge behind zero-compression ws_filter.py on 127.0.0.1:8766.
+    # foxglove_bridge 3.6.3 does not enforce client_topic_whitelist on local
+    # WebSocket clientAdvertise, so ws_filter.py remains the hard 4-topic write gate.
     capabilities: [connectionGraph]
     topic_whitelist:
       - '^/(tf|tf_static|robot_description|map|scan|odom|Odometry|wheel/odom|plan|local_plan|rosout)$'
       - '^/lidar/(points_fused|points_primary|points_secondary)$'
       - '^/livox/lidar_192_168_1_(182|3)$'
       - '^/(global_costmap/costmap|local_costmap/costmap|icp_probe/ready)$'
-      - '^/sentry/operator/(status|log)$'
-      - '^/sentry/head_yaw_(online|left_limit|right_limit)$'
+      - '^/sentry/operator/(status|log|staged_goal)$'
+      - '^/sentry/(health|head_yaw_(online|left_limit|right_limit|feedback))$'
       - '^/sentry/operator/rtt/(chassis_power_w|chassis_voltage_v|wheel_rpm|wheel_target_rpm)$'
+    best_effort_qos_topic_whitelist:
+      - '^/lidar/.*'
+      - '^/livox/.*'
+      - '^/scan$'
     service_whitelist: ['(?!)']
-    message_backlog_size: 128
+    use_compression: false
+    send_buffer_limit: 4000000
+    message_backlog_size: 32
+    min_qos_depth: 1
+    max_qos_depth: 50
+    sysinfo: false
