@@ -158,9 +158,16 @@ static volatile int16_t rx_head_pitch_mrad_s;
 static volatile uint8_t rx_head_enable;
 static volatile uint8_t rx_lower_spin_request;
 static volatile uint8_t rx_head_vision_fast;
+static volatile uint32_t rx_head_ms;
 static volatile uint16_t rx_head_sequence;
 static uint16_t handled_head_sequence;
 static uint32_t last_head_command_ms;
+static uint8_t manual_head_seen;
+static int16_t snap_head_yaw_mrad_s;
+static int16_t snap_head_pitch_mrad_s;
+static uint8_t snap_head_enable;
+static uint8_t snap_lower_spin_request;
+static uint8_t snap_head_vision_fast;
 static uint32_t last_head_update_ms;
 static float head_yaw_origin_deg;
 static float head_yaw_target_deg;
@@ -186,6 +193,15 @@ static SentryVisionState_s vision_state;
 static SentryVisionFeedback_s vision_feedback;
 static float vision_yaw_zero_deg;
 static uint8_t vision_yaw_zero_valid;
+static float vision_ins_yaw_offset_rad;
+static uint8_t vision_ins_offset_valid;
+static uint8_t vision_ins_was_online;
+static uint8_t vision_ins_fault_revoke;
+static float chassis_gyro_z_rad_s;
+static float vision_referee_piece_speed;
+static uint32_t vision_referee_speed_ms;
+static uint16_t vision_referee_shot_count;
+static uint8_t vision_last_shot_seq;
 /* RX ISR owns mailbox writes. Task copies the latest complete frame atomically. */
 static uint8_t vision_rx_command[SENTRY_VISION_COMMAND_SIZE];
 static volatile uint16_t vision_rx_sequence;
@@ -637,6 +653,7 @@ static void DecodeCommandFrame(const uint8_t *frame)
         rx_head_enable = frame[12] & NAV2_COMMAND_ENABLE_FLAG;
         rx_lower_spin_request = frame[12] & 0x02u;
         rx_head_vision_fast = (frame[12] & 0x04u) != 0u;
+        rx_head_ms = (uint32_t)(xTaskGetTickCountFromISR() * portTICK_PERIOD_MS);
         rx_head_sequence = (uint16_t)(rx_head_sequence + 1u);
         return;
     }
@@ -781,11 +798,12 @@ static void UpdateHeadYawMotor(float dt_s, uint8_t enabled)
     UpdateHeadYawLimitFlags(ecd);
 
     const float previous_target = head_yaw_active ? head_yaw_target_deg : current;
-    float motor_rate = (float)rx_head_yaw_mrad_s * (float)SENTRY_HEAD_YAW_COMMAND_SIGN;
+    float motor_rate = (float)snap_head_yaw_mrad_s * (float)SENTRY_HEAD_YAW_COMMAND_SIGN;
     if (vision_state.active)
     {
         const uint32_t vision_now = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
-        if ((uint32_t)(vision_now - vision_state.command_ms) > SENTRY_VISION_TIMEOUT_MS ||
+        const int32_t age_ms = (int32_t)(vision_now - vision_state.command_ms);
+        if (age_ms < -10 || age_ms > (int32_t)SENTRY_VISION_TIMEOUT_MS ||
             !isfinite(relative) || !isfinite(vision_feedback.yaw))
         {
             vision_state.active = 0u;
@@ -797,7 +815,7 @@ static void UpdateHeadYawMotor(float dt_s, uint8_t enabled)
         }
         else
         {
-            const float age = ClampFloat((float)(uint32_t)(vision_now - vision_state.command_ms) * 0.001f,
+            const float age = ClampFloat(age_ms > 0 ? (float)age_ms * 0.001f : 0.0f,
                                          0.0f, 0.2f);
             const float sp_target = vision_state.command.yaw +
                                     vision_state.command.yaw_rate * age +
@@ -815,7 +833,8 @@ static void UpdateHeadYawMotor(float dt_s, uint8_t enabled)
             /* Smooth damped C1 time-optimal reference tracker:
                - Soft gain taper inside +-0.4 deg (0.007 rad) quiets single-frame PnP jitter.
                - brake_traj=26 stays at half of profile brake=52 for near-zero overshoot.
-               - Same-direction FF tapers off on large steps (>3 deg) to avoid switch overshoot. */
+               - Same-direction FF tapers off on large steps (>3 deg) to avoid switch overshoot.
+               - Counter-rotates chassis INS yaw rate for zero-lag beyblade / moving lock! */
             const float kp_traj = 28.0f;
             const float brake_traj = 26.0f;
             const float taper_rad = 0.007f;
@@ -825,7 +844,10 @@ static void UpdateHeadYawMotor(float dt_s, uint8_t enabled)
                                      : kp_traj;
             const float v_p_mag = fminf(kp_eff * abs_err, sqrtf(2.0f * brake_traj * abs_err));
             const float v_p = err_ref_rad >= 0.0f ? v_p_mag : -v_p_mag;
-            float v_ff = ClampFloat(sp_vel * (float)HEAD_YAW_SP_COMMAND_SIGN,
+            const float chassis_sp_rate =
+                isfinite(vision_feedback.chassis_yaw_rate) ? vision_feedback.chassis_yaw_rate : 0.0f;
+            const float rel_sp_vel = sp_vel - chassis_sp_rate;
+            float v_ff = ClampFloat(rel_sp_vel * (float)HEAD_YAW_SP_COMMAND_SIGN,
                                     -max_rate_rad_s, max_rate_rad_s);
             if (abs_err > 0.05f && ((v_ff > 0.0f && err_ref_rad > 0.0f) || (v_ff < 0.0f && err_ref_rad < 0.0f)))
             {
@@ -839,7 +861,7 @@ static void UpdateHeadYawMotor(float dt_s, uint8_t enabled)
             motor_rate = requested_rate * 1000.0f;
         }
     }
-    const uint8_t fast_profile = vision_state.active || (enabled && rx_head_vision_fast);
+    const uint8_t fast_profile = vision_state.active || (enabled && snap_head_vision_fast);
     const float max_rate_mrad_s = fast_profile ? SENTRY_HEAD_YAW_VISION_MAX_RATE_MRAD_S
                                                : SENTRY_HEAD_YAW_MAX_RATE_MRAD_S;
     const float accel_rad_s2 = fast_profile ? SENTRY_HEAD_YAW_VISION_ACCEL_RAD_S2
@@ -997,30 +1019,41 @@ static void UpdateManualHead(uint32_t now_ms)
         else
             LOGWARNING("[steer-nav2] head yaw offline");
     }
+    /* Atomically snapshot the entire manual head RX mailbox + ISR receipt timestamp. */
+    taskENTER_CRITICAL();
     if (handled_head_sequence != rx_head_sequence)
     {
         handled_head_sequence = rx_head_sequence;
-        last_head_command_ms = now_ms;
+        last_head_command_ms = rx_head_ms;
+        manual_head_seen = 1u;
+        snap_head_yaw_mrad_s = rx_head_yaw_mrad_s;
+        snap_head_pitch_mrad_s = rx_head_pitch_mrad_s;
+        snap_head_enable = rx_head_enable;
+        snap_lower_spin_request = rx_lower_spin_request;
+        snap_head_vision_fast = rx_head_vision_fast;
     }
-    const uint8_t enabled = rx_head_enable &&
-        (now_ms - last_head_command_ms) <= SENTRY_HEAD_COMMAND_TIMEOUT_MS;
+    taskEXIT_CRITICAL();
+    const int32_t head_age_ms = (int32_t)(now_ms - last_head_command_ms);
+    const uint8_t enabled = manual_head_seen && snap_head_enable &&
+        head_age_ms >= -10 && head_age_ms <= (int32_t)SENTRY_HEAD_COMMAND_TIMEOUT_MS;
     float dt_s = 0.005f;
     if (last_head_update_ms != 0u)
         dt_s = ClampFloat((float)(now_ms - last_head_update_ms) * 0.001f,
                           0.0f, 0.05f);
     last_head_update_ms = now_ms;
     const uint8_t manual_active = enabled &&
-        (rx_head_yaw_mrad_s != 0 || rx_head_pitch_mrad_s != 0 || rx_lower_spin_request);
+        (snap_head_yaw_mrad_s != 0 || snap_head_pitch_mrad_s != 0 || snap_lower_spin_request);
     UpdateVisionLink(now_ms, manual_active);
-    UpdateHeadYawMotor(dt_s, enabled || vision_state.active);
+    UpdateHeadYawMotor(dt_s, enabled || (vision_state.active && (vision_feedback.capabilities & SENTRY_VISION_YAW)));
 #if SENTRY_HEAD_PITCH_ENABLED
     UpdateHeadMotor(head_pitch_motor, &head_pitch_origin_deg, &head_pitch_target_deg,
-                   &head_pitch_origin_valid, &head_pitch_active, rx_head_pitch_mrad_s,
+                   &head_pitch_origin_valid, &head_pitch_active, snap_head_pitch_mrad_s,
                    SENTRY_HEAD_PITCH_TRAVEL_DEG, dt_s, enabled);
 #endif
-    if (vision_state.active)
+    if (vision_state.active && (vision_feedback.capabilities & SENTRY_VISION_PITCH))
     {
-        const float v_age = ClampFloat((float)(uint32_t)(now_ms - vision_state.command_ms) * 0.001f,
+        const int32_t v_age_ms = (int32_t)(now_ms - vision_state.command_ms);
+        const float v_age = ClampFloat(v_age_ms > 0 ? (float)v_age_ms * 0.001f : 0.0f,
                                        0.0f, 0.2f);
         const float sp_pitch = vision_state.command.pitch +
                                vision_state.command.pitch_rate * v_age +
@@ -1031,13 +1064,13 @@ static void UpdateManualHead(uint32_t now_ms)
     }
     else
     {
-        SentryPitchUpdate(now_ms, dt_s, enabled, rx_head_pitch_mrad_s);
+        SentryPitchUpdate(now_ms, dt_s, enabled, snap_head_pitch_mrad_s);
     }
     if (lower_yaw_motor == NULL)
         return;
 
     const uint8_t lower_online = DMMotorIsOnline(lower_yaw_motor);
-    const uint8_t lower_request = enabled && rx_lower_spin_request && !lower_yaw_can_conflict;
+    const uint8_t lower_request = enabled && snap_lower_spin_request && !lower_yaw_can_conflict;
     if (lower_online != lower_yaw_last_online)
     {
         lower_yaw_last_online = lower_online;
@@ -1109,8 +1142,9 @@ uint8_t SentryVisionReadFeedback(SentryVisionFeedback_s *f)
         return 0u;
 
     const uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
-    float yaw_rad = 0.0f;
-    float yaw_rate_rad_s = 0.0f;
+    float sp_yaw_rad = 0.0f;
+    float sp_yaw_rate_rad_s = 0.0f;
+    float chassis_sp_rate = 0.0f;
     if (yaw_online)
     {
         taskENTER_CRITICAL();
@@ -1122,53 +1156,96 @@ uint8_t SentryVisionReadFeedback(SentryVisionFeedback_s *f)
             vision_yaw_zero_deg = total_angle;
             vision_yaw_zero_valid = 1u;
         }
+        float head_rel_yaw = 0.0f;
+        float head_rel_rate = 0.0f;
         if (vision_yaw_zero_valid && isfinite(total_angle))
-            yaw_rad = remainderf((total_angle - vision_yaw_zero_deg) * DEGREE_2_RAD, 6.283185307f);
+            head_rel_yaw = remainderf((total_angle - vision_yaw_zero_deg) * DEGREE_2_RAD, 6.283185307f);
         if (isfinite(speed_aps))
-            yaw_rate_rad_s = ClampFloat(speed_aps * DEGREE_2_RAD, -90.0f, 90.0f);
+            head_rel_rate = ClampFloat(speed_aps * DEGREE_2_RAD, -90.0f, 90.0f);
+
+        /* Fuse chassis INS world yaw (CCW positive -> negate into SP wire CW-positive frame)
+           so stationary targets stay stationary in world frame while driving or beyblading.
+           If INS drops after previously contributing, trigger an explicit frame discontinuity
+           revocation so the tracker resets cleanly instead of chasing a shifted world frame. */
+        float chassis_sp_yaw = 0.0f;
+        if (telemetry.ins_online && isfinite(yaw_rad))
+        {
+            if (!vision_ins_offset_valid)
+            {
+                vision_ins_yaw_offset_rad = yaw_rad;
+                vision_ins_offset_valid = 1u;
+                if (vision_ins_was_online)
+                    vision_ins_fault_revoke = 1u;
+            }
+            vision_ins_was_online = 1u;
+            chassis_sp_yaw = remainderf(-(yaw_rad - vision_ins_yaw_offset_rad), 6.283185307f);
+            if (isfinite(chassis_gyro_z_rad_s))
+                chassis_sp_rate = ClampFloat(-chassis_gyro_z_rad_s, -90.0f, 90.0f);
+        }
+        else
+        {
+            if (vision_ins_was_online)
+                vision_ins_fault_revoke = 1u;
+            vision_ins_offset_valid = 0u;
+        }
+        sp_yaw_rad = remainderf(head_rel_yaw + chassis_sp_yaw, 6.283185307f);
+        sp_yaw_rate_rad_s = ClampFloat(head_rel_rate + chassis_sp_rate, -90.0f, 90.0f);
     }
 
     float pitch_rad = 0.0f;
     float pitch_rate_rad_s = 0.0f;
+    uint8_t pitch_measured = 0u;
     SentryPitchStatus_s pstat;
     SentryPitchGetStatus(&pstat);
-    if (pitch_avail && pstat.feedback_count > 0u && isfinite(pstat.position_rad))
+    if (pitch_avail && SentryPitchOnline() && pstat.feedback_count > 0u && isfinite(pstat.position_rad))
     {
         pitch_rad = ClampFloat((pstat.position_rad - SENTRY_PITCH_DM_ZERO_RAD) * SENTRY_PITCH_DM_UP_SIGN,
                                -1.5f, 1.5f);
         if (isfinite(pstat.velocity_rad_s))
             pitch_rate_rad_s = ClampFloat(pstat.velocity_rad_s * SENTRY_PITCH_DM_UP_SIGN, -90.0f, 90.0f);
+        pitch_measured = 1u;
     }
 
-    const float cz = cosf(yaw_rad * 0.5f);
-    const float sz = sinf(yaw_rad * 0.5f);
+    const float cz = cosf(sp_yaw_rad * 0.5f);
+    const float sz = sinf(sp_yaw_rad * 0.5f);
     const float cx = cosf(pitch_rad * 0.5f);
     const float sx = sinf(pitch_rad * 0.5f);
 
     f->timestamp_ms = now_ms;
-    f->capabilities = SENTRY_VISION_ATTITUDE | SENTRY_VISION_PIECE_SPEED;
+    f->capabilities = SENTRY_VISION_PIECE_SPEED | SENTRY_VISION_PIECE_COUNT;
+    if (!vision_ins_fault_revoke)
+        f->capabilities |= SENTRY_VISION_ATTITUDE;
     if (yaw_online)
         f->capabilities |= SENTRY_VISION_YAW;
-    if (pitch_avail)
+    if (pitch_measured)
         f->capabilities |= SENTRY_VISION_PITCH;
-    f->armed = 1u;
-    f->work_mode = 1u;
+    f->armed = vision_ins_fault_revoke ? 0u : 1u;
+    f->work_mode = vision_ins_fault_revoke ? 0u : 1u;
+    if (vision_ins_fault_revoke && telemetry.ins_online && vision_ins_offset_valid)
+        vision_ins_fault_revoke = 0u;
     f->quaternion[0] = cz * cx;
     f->quaternion[1] = cz * sx;
     f->quaternion[2] = sz * sx;
     f->quaternion[3] = sz * cx;
-    f->yaw = yaw_rad;
+    f->yaw = sp_yaw_rad;
     f->pitch = pitch_rad;
     f->roll = 0.0f;
-    f->yaw_rate = yaw_rate_rad_s;
+    f->yaw_rate = sp_yaw_rate_rad_s;
     f->pitch_rate = pitch_rate_rad_s;
-    f->piece_speed = 25.0f;
-    f->piece_count = 0u;
+    f->chassis_yaw_rate = chassis_sp_rate;
+    const uint8_t speed_fresh =
+        (vision_referee_speed_ms != 0u) && ((uint32_t)(now_ms - vision_referee_speed_ms) <= 60000u);
+    f->piece_speed = (speed_fresh && isfinite(vision_referee_piece_speed) &&
+                      vision_referee_piece_speed >= 14.0f && vision_referee_piece_speed <= 30.0f)
+                         ? vision_referee_piece_speed
+                         : 25.0f;
+    f->piece_count = vision_referee_shot_count;
     return 1u;
 }
 
 static void UpdateVisionLink(uint32_t now_ms, uint8_t manual)
 {
+    (void)now_ms;
     SentryVisionFeedback_s sample = {0};
     if (!SentryVisionReadFeedback(&sample))
         memset(&sample, 0, sizeof(sample));
@@ -1177,7 +1254,7 @@ static void UpdateVisionLink(uint32_t now_ms, uint8_t manual)
                             SENTRY_VISION_PIECE_SPEED | SENTRY_VISION_PIECE_COUNT);
     if (!HeadMotorOnline(head_yaw_motor))
         sample.capabilities &= (uint8_t)~SENTRY_VISION_YAW;
-    if (!SentryPitchAvailable())
+    if (!SentryPitchAvailable() || !SentryPitchOnline())
         sample.capabilities &= (uint8_t)~SENTRY_VISION_PITCH;
     vision_feedback = sample;
     uint8_t frame[SENTRY_VISION_COMMAND_SIZE];
@@ -1194,6 +1271,8 @@ static void UpdateVisionLink(uint32_t now_ms, uint8_t manual)
         received = 1u;
     }
     taskEXIT_CRITICAL();
+    /* Take evaluation timestamp AFTER snapshotting feedback & RX mailbox so eval_ms >= both. */
+    const uint32_t eval_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
     if (invalid_count != vision_handled_invalid)
     {
         vision_state.rejected_count += (uint16_t)(invalid_count - vision_handled_invalid);
@@ -1205,10 +1284,10 @@ static void UpdateVisionLink(uint32_t now_ms, uint8_t manual)
     }
     if (received)
     {
-        SentryVisionAccept(&vision_state, frame, sizeof(frame), now_ms, &vision_feedback);
+        SentryVisionAccept(&vision_state, frame, sizeof(frame), eval_ms, &vision_feedback);
         vision_state.command_ms = received_ms;
     }
-    SentryVisionUpdate(&vision_state, &vision_feedback, now_ms, manual);
+    SentryVisionUpdate(&vision_state, &vision_feedback, eval_ms, manual);
 }
 
 static void Nav2UsbTxCallback(uint16_t length)
@@ -1523,8 +1602,9 @@ static void SendTelemetry(uint32_t now_ms, uint8_t command_fresh)
         status |= NAV2_STATUS_LOWER_YAW_ONLINE;
     if (DMMotorIsEnabled(lower_yaw_motor))
         status |= NAV2_STATUS_LOWER_YAW_ENABLED;
-    if (rx_lower_spin_request && rx_head_enable &&
-        (now_ms - last_head_command_ms) <= SENTRY_HEAD_COMMAND_TIMEOUT_MS)
+    const int32_t head_age_ms = (int32_t)(now_ms - last_head_command_ms);
+    if (manual_head_seen && snap_lower_spin_request && snap_head_enable &&
+        head_age_ms >= -10 && head_age_ms <= (int32_t)SENTRY_HEAD_COMMAND_TIMEOUT_MS)
         status |= NAV2_STATUS_LOWER_SPIN_REQUEST;
 
     frame[0] = NAV2_PROTOCOL_MAGIC_0;
@@ -1921,6 +2001,7 @@ static void UpdateChassisSensors(uint32_t now_ms)
         telemetry.ins_online = 1;
         degrees = remainderf(degrees, 360.0f);
         yaw_rad = degrees * DEGREE_2_RAD;
+        chassis_gyro_z_rad_s = isfinite(gyro[2]) ? gyro[2] : 0.0f;
         telemetry.mcu_yaw_cdeg = (int16_t)lroundf(degrees * 100.0f);
     }
     else if (!fresh || updated || now_ms - last_yaw_ms > SENTRY_STEER_NAV2_INS_TIMEOUT_MS)
@@ -1928,6 +2009,7 @@ static void UpdateChassisSensors(uint32_t now_ms)
         telemetry.ins_online = 0;
         telemetry.mcu_yaw_cdeg = 0;
         yaw_rad = 0;
+        chassis_gyro_z_rad_s = 0.0f;
     }
 #endif
     float limit = SENTRY_STEER_NAV2_OFFLINE_BUDGET_W, buffer = 40;
@@ -1987,6 +2069,18 @@ static void UpdateChassisSensors(uint32_t now_ms)
         feed_ref.barrel_heat_limit = state.feed_barrel_heat_limit;
         feed_ref.cooling_value = state.feed_barrel_cooling_value;
         feed_ref.bullet_speed = feed_data.piece_speed;
+        if (shot_seq != vision_last_shot_seq)
+        {
+            const uint8_t delta_shots = (uint8_t)(shot_seq - vision_last_shot_seq);
+            vision_last_shot_seq = shot_seq;
+            vision_referee_shot_count = (uint16_t)(vision_referee_shot_count + delta_shots);
+            if (isfinite(feed_data.piece_speed) && feed_data.piece_speed >= 14.0f &&
+                feed_data.piece_speed <= 30.0f)
+            {
+                vision_referee_piece_speed = feed_data.piece_speed;
+                vision_referee_speed_ms = now_ms;
+            }
+        }
         boost = SentryBoostAllowed(command_flags, telemetry.referee_online);
         if (telemetry.referee_online)
         {
@@ -2016,8 +2110,6 @@ void SentrySteerNav2Task(void)
     float vy_mm_s;
     float wz_mrad_s;
 
-    UpdateManualHead(now_ms);
-
     taskENTER_CRITICAL();
     if (handled_rx_sequence != rx_sequence)
     {
@@ -2035,8 +2127,9 @@ void SentrySteerNav2Task(void)
     wz_mrad_s = rx_wz_mrad_s;
     taskEXIT_CRITICAL();
 
-    /* Refresh INS and referee power/heat BEFORE feed task consumes them. */
+    /* Refresh INS and referee power/heat/piece_speed BEFORE head vision & feed consume them. */
     UpdateChassisSensors(now_ms);
+    UpdateManualHead(now_ms);
 
     taskENTER_CRITICAL();
     if (handled_feed_sequence != rx_feed_sequence || rx_feed_disable_seen != 0u)
