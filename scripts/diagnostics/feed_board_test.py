@@ -34,13 +34,18 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 DEFAULT_ELF = REPO / "build" / "nyush_rm_control_h723.elf"
 MAGIC = 0x46454544  # "FEED"
+DIAG_MAGIC = 0x46444947  # "FDIG"
 CMD_FMT = "<IIBBBBff"            # SentryFeedCommand_s (20 bytes)
 MOTOR_FMT = "<BBBBHHfffhBBI"     # SentryFeedMotorStatus_s (28 bytes)
 STATUS_HEAD_FMT = "<IIIIIIf"     # SentryFeedStatus_s up to motor[] (28 bytes)
 STATUS_SIZE = 112
+DIAG_FMT = "<IIBBBBBBBBIIIIfffffffffff"  # SentryFeedDiag_s (76 bytes)
+DIAG_SIZE = struct.calcsize(DIAG_FMT)
 MODE_STOP, MODE_SPEED, MODE_STEP = 0, 1, 2
 NAMES = ("indexer", "roller_L", "roller_R")
 REG = {0: "disabled", 1: "ok", 2: "ID CONFLICT (not registered)", 3: "registration failed"}
+UNJAM_STATES = {0: "normal", 1: "backoff", 2: "settle", 3: "HARD_JAM"}
+SOURCES = {0: "none", 1: "jlink", 2: "usb"}
 
 
 def symbol_addresses(elf: Path) -> dict[str, int]:
@@ -48,7 +53,7 @@ def symbol_addresses(elf: Path) -> dict[str, int]:
     found = {}
     for line in out.splitlines():
         parts = line.split()
-        if len(parts) == 3 and parts[2] in ("sentry_feed_cmd", "sentry_feed_status"):
+        if len(parts) == 3 and parts[2] in ("sentry_feed_cmd", "sentry_feed_status", "sentry_feed_diag"):
             found[parts[2]] = int(parts[0], 16)
     return found
 
@@ -70,11 +75,31 @@ def open_jlink(serial: int | None, speed: int):
 
 
 class Board:
-    def __init__(self, jl, cmd_addr: int, status_addr: int):
+    def __init__(self, jl, cmd_addr: int, status_addr: int, diag_addr: int = 0):
         self.jl = jl
         self.cmd_addr = cmd_addr
         self.status_addr = status_addr
+        self.diag_addr = diag_addr
         self.heartbeat = 0
+
+    def read_diag(self) -> dict | None:
+        if not self.diag_addr:
+            return None
+        header = bytes(self.jl.memory_read8(self.diag_addr, 8))
+        magic, version = struct.unpack_from("<II", header, 0)
+        if magic != DIAG_MAGIC or version != 1:
+            return None
+        raw = header + bytes(self.jl.memory_read8(self.diag_addr + 8, DIAG_SIZE - 8))
+        vals = struct.unpack_from(DIAG_FMT, raw, 0)
+        return dict(zip((
+            "magic", "version", "unjam_state", "unjam_level", "unjam_attempts",
+            "inhibit_flags", "rollers_ready", "command_source", "pmm_latched_off",
+            "dob_actuate_enabled", "total_unjams", "roller_shots_detected",
+            "high_water_shots", "ref_shots_seen", "indexer_logical_rpm",
+            "indexer_logical_current", "indexer_logical_output", "dob_load",
+            "dob_spike", "jam_energy", "rev_jam_energy", "est_heat",
+            "heat_limit", "cooling_rate", "ref_bullet_speed",
+        ), vals))
 
     def read_status(self) -> dict:
         raw = bytes(self.jl.memory_read8(self.status_addr, STATUS_SIZE))
@@ -91,10 +116,10 @@ class Board:
         return st
 
     def write_cmd(self, mode: int, step: int, rollers_on: bool, indexer_rpm: float, roller_rpm: float,
-                  magic: int = MAGIC) -> None:
+                  magic: int = MAGIC, clear_fault: bool = False) -> None:
         self.heartbeat = (self.heartbeat + 1) & 0xFFFFFFFF
-        body = struct.pack(CMD_FMT, magic, 0, mode, step & 0xFF, 1 if rollers_on else 0, 0,
-                           float(indexer_rpm), float(roller_rpm))
+        body = struct.pack(CMD_FMT, magic, 0, mode, step & 0xFF, 1 if rollers_on else 0,
+                           1 if clear_fault else 0, float(indexer_rpm), float(roller_rpm))
         # Write everything except the heartbeat first, then the heartbeat, so the
         # firmware never acts on a half-written command with a fresh heartbeat.
         self.jl.memory_write8(self.cmd_addr + 8, list(body[8:]))
@@ -126,7 +151,7 @@ def connect(args) -> Board:
     if "sentry_feed_status" not in syms:
         sys.exit("sentry_feed_status not in ELF: is this a sentry_swerve build with sentry_feed.c?")
     jl = open_jlink(args.serial, args.speed)
-    board = Board(jl, syms.get("sentry_feed_cmd", 0), syms["sentry_feed_status"])
+    board = Board(jl, syms.get("sentry_feed_cmd", 0), syms["sentry_feed_status"], syms.get("sentry_feed_diag", 0))
     st = board.read_status()
     if st["magic"] != MAGIC:
         jl.close()
@@ -139,6 +164,15 @@ def cmd_status(args) -> int:
     board = connect(args)
     try:
         print_status(board.read_status())
+        dg = board.read_diag()
+        if dg and dg["magic"] == DIAG_MAGIC:
+            print(f"  diag v{dg['version']} src={SOURCES.get(dg['command_source'], dg['command_source'])}"
+                  f" unjam={UNJAM_STATES.get(dg['unjam_state'], dg['unjam_state'])}"
+                  f"(L{dg['unjam_level']}, att={dg['unjam_attempts']}, tot={dg['total_unjams']})"
+                  f" inhibit=0x{dg['inhibit_flags']:02X} ready={dg['rollers_ready']}"
+                  f" dob={dg['dob_load']:+.0f} spike={dg['dob_spike']:+.0f}"
+                  f" E_jam={dg['jam_energy']:.1f} heat={dg['est_heat']:.1f}/{dg['heat_limit']:.0f}"
+                  f" roller_shots={dg['roller_shots_detected']} ref_shots={dg['ref_shots_seen']}")
     finally:
         board.jl.close()
     return 0
@@ -166,6 +200,7 @@ def run(args, mode: int, rollers_on: bool, indexer_rpm: float, roller_rpm: float
     samples = {i: [] for i in range(3)}
     start_angle = st["motor"][0]["total_angle_deg"]
     step_counter = 0
+    saw_stall = False
     try:
         board.write_cmd(MODE_STOP, 0, False, 0.0, 0.0)  # arm the heartbeat with everything stopped
         time.sleep(0.06)
@@ -188,7 +223,8 @@ def run(args, mode: int, rollers_on: bool, indexer_rpm: float, roller_rpm: float
                 print(f"t={now - t0:4.1f}s", end=" ")
                 print_status(st)
             if st["indexer_stalled"]:
-                print("!! indexer stalled (output saturated, rotor not turning): jam or wrong direction")
+                saw_stall = True
+                print("!! indexer stalled (L3 hard jam latched): run `clear` after clearing jam")
                 break
             time.sleep(0.05)
     finally:
@@ -201,7 +237,12 @@ def run(args, mode: int, rollers_on: bool, indexer_rpm: float, roller_rpm: float
 
     print("\n== result ==")
     print_status(st)
-    ok = True
+    all_stopped = all(m["enabled"] == 0 for m in st["motor"])
+    if not all_stopped:
+        print("  !! FAIL: one or more feed motors remained enabled after release()")
+    if saw_stall or st["indexer_stalled"]:
+        print("  !! FAIL: indexer L3 hard-jam latch triggered during run")
+    ok = all_stopped and not saw_stall and not st["indexer_stalled"]
     for i in targets:
         vals = samples[i]
         m = st["motor"][i]
@@ -209,7 +250,7 @@ def run(args, mode: int, rollers_on: bool, indexer_rpm: float, roller_rpm: float
             moved = m["total_angle_deg"] - start_angle
             print(f"  indexer travel {moved:+.0f} rotor deg for {step_counter} steps"
                   f" (expected about {step_counter * args.piece_rotor_deg:+.0f})")
-            ok &= abs(moved) > 0.5 * step_counter * args.piece_rotor_deg
+            ok &= moved > 0.5 * step_counter * args.piece_rotor_deg
             continue
         target = indexer_rpm * args.indexer_ratio if i == 0 else roller_rpm
         mean = statistics.fmean(vals) if vals else 0.0
@@ -221,6 +262,39 @@ def run(args, mode: int, rollers_on: bool, indexer_rpm: float, roller_rpm: float
     return 0 if ok else 1
 
 
+def cmd_clear(args) -> int:
+    board = connect(args)
+    st = board.read_status()
+    if not st["build_enabled"] or board.cmd_addr == 0:
+        board.jl.close()
+        sys.exit("firmware was built with SENTRY_FEED_ENABLED 0; enable it, rebuild and flash first.")
+    try:
+        # Arm J-Link session with clear_fault=False first so the firmware sees a clean rising edge.
+        for _ in range(2):
+            board.write_cmd(MODE_STOP, 0, False, 0.0, 0.0, clear_fault=False)
+            time.sleep(0.06)
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            board.write_cmd(MODE_STOP, 0, False, 0.0, 0.0, clear_fault=True)
+            time.sleep(0.05)
+            st = board.read_status()
+            if not st["indexer_stalled"]:
+                break
+    finally:
+        try:
+            board.release()
+            time.sleep(0.2)
+            st = board.read_status()
+        finally:
+            board.jl.close()
+    print_status(st)
+    if st["indexer_stalled"]:
+        print("FAIL: indexer_stalled still latched (check cooldown or jam)")
+        return 1
+    print("OK: indexer hard-jam latch cleared")
+    return 0
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--elf", default=str(DEFAULT_ELF))
@@ -230,6 +304,7 @@ def main() -> int:
     p.add_argument("--piece-rotor-deg", type=float, default=36.0 * 36.0)
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status").set_defaults(func=cmd_status)
+    sub.add_parser("clear").set_defaults(func=cmd_clear)
     r = sub.add_parser("rollers")
     r.add_argument("--rpm", type=float, required=True, help="rotor rpm (firmware clamps to 4000)")
     r.add_argument("--seconds", type=float, default=3.0)

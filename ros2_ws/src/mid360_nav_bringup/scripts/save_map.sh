@@ -57,19 +57,29 @@ if [ "$#" -ne 0 ]; then
   exit 2
 fi
 
-if ! pcd2pgm_prefix="$(ros2 pkg prefix pcd2pgm 2>/dev/null)"; then
-  echo "Error: upstream pcd2pgm is not installed in $workspace_root/install." >&2
-  echo "Build $workspace_root/src/pcd2pgm before saving a map." >&2
-  exit 1
+converter_mode="${MAP_SAVE_CONVERTER:-traversability}"
+pcd_to_pgm_bin=""
+if icp_probe_prefix="$(ros2 pkg prefix icp_probe 2>/dev/null)" &&
+   [ -x "$icp_probe_prefix/lib/icp_probe/pcd_to_pgm" ]; then
+  pcd_to_pgm_bin="$icp_probe_prefix/lib/icp_probe/pcd_to_pgm"
 fi
-pcd2pgm_node="$pcd2pgm_prefix/lib/pcd2pgm/pcd2pgm_node"
-if [ ! -x "$pcd2pgm_node" ]; then
-  echo "Error: installed PCD converter executable is missing: $pcd2pgm_node" >&2
-  exit 1
-fi
-if [ ! -r "$pcd2pgm_params" ]; then
-  echo "Error: pcd2pgm parameter file is missing: $pcd2pgm_params" >&2
-  exit 1
+
+pcd2pgm_node=""
+if [[ "$converter_mode" == "legacy" || -z "$pcd_to_pgm_bin" ]]; then
+  if ! pcd2pgm_prefix="$(ros2 pkg prefix pcd2pgm 2>/dev/null)"; then
+    echo "Error: neither icp_probe/pcd_to_pgm nor upstream pcd2pgm is installed in $workspace_root/install." >&2
+    exit 1
+  fi
+  pcd2pgm_node="$pcd2pgm_prefix/lib/pcd2pgm/pcd2pgm_node"
+  if [ ! -x "$pcd2pgm_node" ]; then
+    echo "Error: installed PCD converter executable is missing: $pcd2pgm_node" >&2
+    exit 1
+  fi
+  if [ ! -r "$pcd2pgm_params" ]; then
+    echo "Error: pcd2pgm parameter file is missing: $pcd2pgm_params" >&2
+    exit 1
+  fi
+  converter_mode="legacy"
 fi
 
 # Lock the maps directory itself so a concurrent manual or automatic save
@@ -153,30 +163,167 @@ if ! map_mode="$(python3 "$script_dir/request_map_save.py" "$pcd_path")" ||
   exit 1
 fi
 
-echo ">>> Filtering PCD and publishing the occupancy grid with upstream pcd2pgm"
-"$pcd2pgm_node" --ros-args \
-  --params-file "$pcd2pgm_params" \
-  -p pcd_file:="$pcd_path" \
-  -p map_topic_name:="$map_topic" &
-pcd2pgm_pid=$!
+if [[ "$converter_mode" == "traversability" ]]; then
+  echo ">>> Converting PCD to 2.5D traversability occupancy grid (pcd_to_pgm --traversability-mode)"
+  traversability_args=(
+    --input "$pcd_path"
+    --output "$staged_base"
+    --resolution "${MAP_SAVE_RESOLUTION:-0.05}"
+    --traversability-mode
+    --dilation-cells "${MAP_SAVE_DILATION_CELLS:-0}"
+    --seed-x 0.0
+    --seed-y 0.0
+  )
+  if [[ "${MAP_SAVE_MARK_UNREACHABLE_UNKNOWN:-1}" != "0" ]]; then
+    traversability_args+=(--mark-unreachable-unknown)
+  fi
+  "$pcd_to_pgm_bin" "${traversability_args[@]}"
+  if [ ! -s "$staged_base.pgm" ] || [ ! -s "$staged_base.yaml" ]; then
+    echo "Error: pcd_to_pgm --traversability-mode did not create both PGM and YAML files." >&2
+    exit 1
+  fi
+else
+  echo ">>> Filtering PCD and publishing the occupancy grid with upstream pcd2pgm (legacy mode)"
+  "$pcd2pgm_node" --ros-args \
+    --params-file "$pcd2pgm_params" \
+    -p pcd_file:="$pcd_path" \
+    -p map_topic_name:="$map_topic" &
+  pcd2pgm_pid=$!
 
-# Subscribe while the converter is still filtering. Transient-local durability
-# also covers a first grid published before the saver discovers the topic.
-echo ">>> Saving the filtered occupancy grid as Nav2 PGM/YAML"
-ros2 run nav2_map_server map_saver_cli \
-  -t "$map_topic" \
-  -f "$staged_base" \
-  --fmt pgm \
-  --mode trinary \
-  --ros-args -p map_subscribe_transient_local:=true -p save_map_timeout:=75.0
+  # Subscribe while the converter is still filtering. Transient-local durability
+  # also covers a first grid published before the saver discovers the topic.
+  echo ">>> Saving the filtered occupancy grid as Nav2 PGM/YAML"
+  ros2 run nav2_map_server map_saver_cli \
+    -t "$map_topic" \
+    -f "$staged_base" \
+    --fmt pgm \
+    --mode trinary \
+    --ros-args -p map_subscribe_transient_local:=true -p save_map_timeout:=75.0
 
-stop_pcd2pgm
-pcd2pgm_pid=""
+  stop_pcd2pgm
+  pcd2pgm_pid=""
 
-if [ ! -s "$staged_base.pgm" ] || [ ! -s "$staged_base.yaml" ]; then
-  echo "Error: map_saver_cli did not create both the PGM and YAML files." >&2
-  exit 1
+  if [ ! -s "$staged_base.pgm" ] || [ ! -s "$staged_base.yaml" ]; then
+    echo "Error: map_saver_cli did not create both the PGM and YAML files." >&2
+    exit 1
+  fi
+
+  # pcd2pgm marks one fixed z band, which turns a slightly tilted or thick floor
+  # into walls. Re-grid the same PCD with obstacle heights measured from the local
+  # floor, on the same origin and size. Keep the pcd2pgm grid if that fails.
+  if [[ "${MAP_SAVE_FLOOR_RELATIVE:-1}" != "0" ]]; then
+    echo ">>> Re-gridding obstacles relative to the local floor"
+    if ! python3 "$script_real_dir/pcd_floor_grid.py" "$pcd_path" "$staged_base" \
+         --like "$staged_base.yaml" --report; then
+      echo "Warning: floor-relative grid failed; keeping the pcd2pgm grid." >&2
+    fi
+  fi
+
+  if [[ "${MAP_SAVE_MARK_UNREACHABLE_UNKNOWN:-1}" != "0" ]]; then
+    echo ">>> Marking cells unreachable from mapping origin (0, 0) as unknown (205)"
+    python3 - "$staged_base.pgm" "$staged_base.yaml" <<'PY'
+from collections import deque
+import math
+import pathlib
+import sys
+import yaml
+
+pgm_path = pathlib.Path(sys.argv[1])
+yaml_path = pathlib.Path(sys.argv[2])
+meta = yaml.safe_load(yaml_path.read_text(encoding='utf-8')) or {}
+resolution = float(meta.get('resolution', 0.05))
+origin = meta.get('origin', [0.0, 0.0, 0.0])
+ox, oy = float(origin[0]), float(origin[1])
+
+raw = pgm_path.read_bytes()
+idx = 0
+tokens = []
+while len(tokens) < 4 and idx < len(raw):
+    while idx < len(raw) and raw[idx] in b' \t\r\n':
+        idx += 1
+    if idx < len(raw) and raw[idx:idx + 1] == b'#':
+        while idx < len(raw) and raw[idx:idx + 1] != b'\n':
+            idx += 1
+        continue
+    start = idx
+    while idx < len(raw) and raw[idx] not in b' \t\r\n#':
+        idx += 1
+    if idx > start:
+        tokens.append(raw[start:idx].decode('ascii'))
+
+if len(tokens) < 4 or tokens[0] != 'P5':
+    print('Warning: skipping unreachable-unknown pass (unsupported PGM header).', file=sys.stderr)
+    sys.exit(0)
+if idx < len(raw) and raw[idx] in b' \t\r\n':
+    idx += 1
+
+width, height, maxval = int(tokens[1]), int(tokens[2]), int(tokens[3])
+if maxval != 255 or len(raw) - idx < width * height:
+    print('Warning: skipping unreachable-unknown pass (unexpected PGM payload size).', file=sys.stderr)
+    sys.exit(0)
+
+header = raw[:idx]
+pixels = bytearray(raw[idx:idx + width * height])
+
+seed_gx = int(math.floor((0.0 - ox) / resolution))
+seed_gy = int(math.floor((0.0 - oy) / resolution))
+seed_px = seed_gx
+seed_py = (height - 1) - seed_gy
+
+def is_free(px, py):
+    return 0 <= px < width and 0 <= py < height and pixels[py * width + px] >= 250
+
+start_cell = None
+if is_free(seed_px, seed_py):
+    start_cell = (seed_px, seed_py)
+else:
+    for radius in range(1, 12):
+        for dy in range(-radius, radius + 1):
+            for dx in range(-radius, radius + 1):
+                if max(abs(dx), abs(dy)) != radius:
+                    continue
+                if is_free(seed_px + dx, seed_py + dy):
+                    start_cell = (seed_px + dx, seed_py + dy)
+                    break
+            if start_cell is not None:
+                break
+        if start_cell is not None:
+            break
+
+if start_cell is None:
+    print('Warning: mapping origin (0, 0) is not near a free cell; leaving PGM unchanged.', file=sys.stderr)
+    sys.exit(0)
+
+visited = bytearray(width * height)
+queue = deque([start_cell])
+visited[start_cell[1] * width + start_cell[0]] = 1
+reachable = 0
+while queue:
+    cx, cy = queue.popleft()
+    reachable += 1
+    for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
+        if 0 <= nx < width and 0 <= ny < height:
+            pos = ny * width + nx
+            if not visited[pos] and pixels[pos] >= 250:
+                visited[pos] = 1
+                queue.append((nx, ny))
+
+if reachable < 100:
+    print(f'Warning: reachable free area around (0, 0) is too small ({reachable} cells); leaving PGM unchanged.', file=sys.stderr)
+    sys.exit(0)
+
+converted = 0
+for pos in range(width * height):
+    if pixels[pos] >= 250 and not visited[pos]:
+        pixels[pos] = 205
+        converted += 1
+
+pgm_path.write_bytes(header + bytes(pixels))
+print(f'    Reachable free cells: {reachable}, exterior/unreachable marked unknown: {converted}')
+PY
+  fi
 fi
+
 printf '%s\n' "$map_mode" > "$staged_base.lidar-mode"
 for extension in pgm yaml lidar-mode; do
   mv -T -- "$staged_base.$extension" "$map_base.$extension"

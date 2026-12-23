@@ -38,6 +38,12 @@
 #ifndef SENTRY_PITCH_DM_HOLD_WITHOUT_COMMAND
 #define SENTRY_PITCH_DM_HOLD_WITHOUT_COMMAND 1
 #endif
+#ifndef SENTRY_PITCH_DM_ZERO_RAD
+#define SENTRY_PITCH_DM_ZERO_RAD (-0.50f)
+#endif
+#ifndef SENTRY_PITCH_DM_VISION_MAX_RATE_RAD_S
+#define SENTRY_PITCH_DM_VISION_MAX_RATE_RAD_S 2.0f
+#endif
 #define SENTRY_PITCH_ARM_TIMEOUT_MS 500u
 #define SENTRY_PITCH_ARM_MIN_FEEDBACK 5u
 #define SENTRY_PITCH_RETRY_MS 1000u
@@ -122,6 +128,7 @@ static void Publish(void)
     STATUS.soft_upper_rad = upper_soft;
     STATUS.soft_lower_rad = lower_soft;
     STATUS.feedback_count = pitch_motor != NULL ? pitch_motor->rx_count : 0u;
+    STATUS.velocity_rad_s = pitch_motor != NULL ? pitch_motor->measure.velocity : 0.0f;
     SCB_CleanDCache_by_Addr((uint32_t *)(void *)&sentry_pitch_status, sizeof(sentry_pitch_status));
 }
 
@@ -216,6 +223,12 @@ void SentryPitchUpdate(uint32_t now_ms, float dt_s, uint8_t enabled, int16_t rat
         break;
 
     case SENTRY_PITCH_ARMING:
+        if (!enabled && !SENTRY_PITCH_DM_HOLD_WITHOUT_COMMAND)
+        {
+            Stop();
+            state = SENTRY_PITCH_IDLE;
+            break;
+        }
         DMMotorSetRef(pitch_motor, 0.0f);
         if (pitch_motor->rx_count - arm_rx_count >= SENTRY_PITCH_ARM_MIN_FEEDBACK &&
             DMMotorIsEnabled(pitch_motor))
@@ -237,7 +250,7 @@ void SentryPitchUpdate(uint32_t now_ms, float dt_s, uint8_t enabled, int16_t rat
 
     case SENTRY_PITCH_ACTIVE:
     {
-        if (!DMMotorIsOnline(pitch_motor))
+        if (!DMMotorIsOnline(pitch_motor) || !DMMotorIsEnabled(pitch_motor))
         {
             Fail(SENTRY_PITCH_FAULT_LOST, now_ms);
             break;
@@ -279,6 +292,139 @@ void SentryPitchUpdate(uint32_t now_ms, float dt_s, uint8_t enabled, int16_t rat
     Publish();
 }
 
+void SentryPitchUpdateVision(uint32_t now_ms, float dt_s, uint8_t active,
+                             float sp_pitch_rad, float sp_pitch_vel_rad_s)
+{
+    if (pitch_motor == NULL)
+        return;
+
+    const uint8_t rising = active && !last_enabled;
+    last_enabled = active;
+    const float position = pitch_motor->measure.position;
+
+    switch (state)
+    {
+    case SENTRY_PITCH_IDLE:
+        if (!active)
+            break;
+        DMMotorEnable(pitch_motor);
+        DMMotorSetRef(pitch_motor, 0.0f);
+        last_speed_cmd = 0.0f;
+        last_rate_cmd = 0.0f;
+        arm_start_ms = now_ms;
+        arm_rx_count = pitch_motor->rx_count;
+        STATUS.arm_count += 1u;
+        state = SENTRY_PITCH_ARMING;
+        break;
+
+    case SENTRY_PITCH_ARMING:
+        if (!active)
+        {
+            Stop();
+            state = SENTRY_PITCH_IDLE;
+            break;
+        }
+        DMMotorEnable(pitch_motor);
+        DMMotorSetRef(pitch_motor, 0.0f);
+        if (DMMotorIsOnline(pitch_motor) && DMMotorIsEnabled(pitch_motor) &&
+            (pitch_motor->rx_count - arm_rx_count) >= SENTRY_PITCH_ARM_MIN_FEEDBACK)
+        {
+            if (!PositionPlausible(position))
+            {
+                Fail(SENTRY_PITCH_FAULT_OUT_OF_RANGE, now_ms);
+                break;
+            }
+            target_rad = ClampF(position, soft_min_rad, soft_max_rad);
+            state = SENTRY_PITCH_ACTIVE;
+            LOGINFO("[pitch] vision armed at %ld mrad (target %ld)",
+                    (long)lroundf(position * 1000.0f), (long)lroundf(target_rad * 1000.0f));
+        }
+        else if ((now_ms - arm_start_ms) > SENTRY_PITCH_ARM_TIMEOUT_MS)
+        {
+            Fail(SENTRY_PITCH_FAULT_NO_FEEDBACK, now_ms);
+        }
+        break;
+
+    case SENTRY_PITCH_FAULT:
+        Stop();
+        if (rising && (int32_t)(now_ms - retry_after_ms) >= 0)
+        {
+            DMMotorEnable(pitch_motor);
+            DMMotorSetRef(pitch_motor, 0.0f);
+            arm_start_ms = now_ms;
+            arm_rx_count = pitch_motor->rx_count;
+            STATUS.arm_count += 1u;
+            fault = SENTRY_PITCH_FAULT_NONE;
+            state = SENTRY_PITCH_ARMING;
+        }
+        break;
+
+    case SENTRY_PITCH_ACTIVE:
+    {
+        if (!DMMotorIsOnline(pitch_motor))
+        {
+            Fail(SENTRY_PITCH_FAULT_LOST, now_ms);
+            break;
+        }
+        if (!PositionPlausible(position))
+        {
+            Fail(SENTRY_PITCH_FAULT_OUT_OF_RANGE, now_ms);
+            break;
+        }
+        if (!active && !SENTRY_PITCH_DM_HOLD_WITHOUT_COMMAND)
+        {
+            Stop();
+            state = SENTRY_PITCH_IDLE;
+            break;
+        }
+
+        const float clamped_dt = ClampF(dt_s, 0.0f, 0.05f);
+        const float prev_target = target_rad;
+        if (active && isfinite(sp_pitch_rad))
+        {
+            const float desired_dm = ClampF(
+                SENTRY_PITCH_DM_ZERO_RAD + SENTRY_PITCH_DM_UP_SIGN * sp_pitch_rad,
+                soft_min_rad, soft_max_rad);
+            const float err_dm = desired_dm - target_rad;
+            float v_ff_dm = isfinite(sp_pitch_vel_rad_s)
+                                ? (SENTRY_PITCH_DM_UP_SIGN * sp_pitch_vel_rad_s)
+                                : 0.0f;
+            if ((desired_dm <= soft_min_rad && v_ff_dm < 0.0f) ||
+                (desired_dm >= soft_max_rad && v_ff_dm > 0.0f))
+                v_ff_dm = 0.0f;
+            const float abs_p = fabsf(err_dm);
+            const float kp_p = abs_p < 0.007f ? 22.0f * (0.25f + 0.75f * (abs_p / 0.007f)) : 22.0f;
+            const float rate_dm = ClampF(kp_p * err_dm + v_ff_dm,
+                                         -SENTRY_PITCH_DM_VISION_MAX_RATE_RAD_S,
+                                         SENTRY_PITCH_DM_VISION_MAX_RATE_RAD_S);
+            target_rad = ClampF(target_rad + rate_dm * clamped_dt, soft_min_rad, soft_max_rad);
+        }
+        const float target_vel = (clamped_dt > 1e-4f) ? ((target_rad - prev_target) / clamped_dt) : 0.0f;
+        last_rate_cmd = SENTRY_PITCH_DM_UP_SIGN * target_vel;
+
+        float speed = ClampF(SENTRY_PITCH_DM_POSITION_KP * (target_rad - position) +
+                                 SENTRY_PITCH_DM_VEL_FF * target_vel,
+                             -SENTRY_PITCH_DM_MAX_SPEED_RAD_S, SENTRY_PITCH_DM_MAX_SPEED_RAD_S);
+        if ((position <= soft_min_rad && speed < 0.0f) || (position >= soft_max_rad && speed > 0.0f))
+            speed = 0.0f;
+        last_speed_cmd = speed;
+        DMMotorSetRef(pitch_motor, speed);
+        break;
+    }
+
+    case SENTRY_PITCH_OFF:
+    default:
+        break;
+    }
+
+    Publish();
+}
+
+uint8_t SentryPitchAvailable(void)
+{
+    return pitch_motor != NULL && state != SENTRY_PITCH_OFF && state != SENTRY_PITCH_FAULT;
+}
+
 uint8_t SentryPitchOnline(void)
 {
     return pitch_motor != NULL && DMMotorIsOnline(pitch_motor);
@@ -310,6 +456,12 @@ void SentryPitchUpdate(uint32_t now_ms, float dt_s, uint8_t enabled, int16_t rat
 {
     (void)now_ms; (void)dt_s; (void)enabled; (void)rate_mrad_s;
 }
+void SentryPitchUpdateVision(uint32_t now_ms, float dt_s, uint8_t active,
+                             float sp_pitch_rad, float sp_pitch_vel_rad_s)
+{
+    (void)now_ms; (void)dt_s; (void)active; (void)sp_pitch_rad; (void)sp_pitch_vel_rad_s;
+}
+uint8_t SentryPitchAvailable(void) { return 0u; }
 uint8_t SentryPitchOnline(void) { return 0u; }
 uint8_t SentryPitchActive(void) { return 0u; }
 uint8_t SentryPitchAtUpperLimit(void) { return 0u; }
@@ -334,4 +486,5 @@ void SentryPitchGetStatus(SentryPitchStatus_s *out)
     out->soft_lower_rad = STATUS.soft_lower_rad;
     out->feedback_count = STATUS.feedback_count;
     out->arm_count = STATUS.arm_count;
+    out->velocity_rad_s = STATUS.velocity_rad_s;
 }

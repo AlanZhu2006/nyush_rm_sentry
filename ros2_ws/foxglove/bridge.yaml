@@ -8,9 +8,14 @@ foxglove_bridge:
     capabilities: [connectionGraph]
     topic_whitelist:
       - '^/(tf|tf_static|robot_description|map|scan|odom|Odometry|wheel/odom|plan|local_plan|rosout)$'
-      - '^/lidar/(points_fused|points_primary|points_secondary)$'
+      - '^/lidar/(points_fused|points_primary|points_secondary|points_primary_clear|points_secondary_clear|points_vis)$'
       - '^/livox/lidar_192_168_1_(182|3)$'
-      - '^/(global_costmap/costmap|local_costmap/costmap|icp_probe/ready)$'
+      - '^/perception/(ground|non_ground|dynamic_cloud|dynamic_markers|dynamic_obstacles)$'
+      - '^/(global_costmap/costmap|local_costmap/costmap|icp_probe/(ready|pose|aligned))$'
+      - '^/sota_slam/(localization_status|traversability_stats)$'
+      - '^/decision/(state|spin_profile|threat_bearing)$'
+      - '^/(referee/state|sentry_control/.*)$'
+      - '^/collision_monitor/polygon_(stop|slowdown)$'
       - '^/sentry/operator/(status|log|staged_goal)$'
       - '^/sentry/(health|head_yaw_(online|left_limit|right_limit|feedback))$'
       - '^/sentry/operator/rtt/(chassis_power_w|chassis_voltage_v|wheel_rpm|wheel_target_rpm)$'
@@ -18,6 +23,7 @@ foxglove_bridge:
     best_effort_qos_topic_whitelist:
       - '^/lidar/.*'
       - '^/livox/.*'
+      - '^/perception/(ground|non_ground|dynamic_cloud)$'
       - '^/scan$'
       - '^/hik_camera/(image_raw/compressed|camera_info)$'
     service_whitelist: ['(?!)']

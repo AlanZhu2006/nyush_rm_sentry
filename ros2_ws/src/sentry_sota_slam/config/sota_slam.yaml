@@ -1,0 +1,79 @@
+sota_relocalizer_node:
+  ros__parameters:
+    use_sim_time: false
+    map_path: ""
+    input_topic: /lidar/points_fused
+    map_frame: map
+    odom_frame: odom
+    base_frame: base_link
+    publish_map_to_odom: true
+    auto_start: true
+    tf_publish_rate: 30.0
+    # 10 Hz continuous VGICP scan-to-map localization (1-6 ms/scan on NUC13)
+    tracking_period_s: 0.08
+    wall_min_z_above_ground: 0.12
+    wall_max_z_above_ground: 2.00
+    # Principled SE(3) Information-Matrix ESKF + SuperLoc localizability + 0.5 s multi-frame BBS
+    use_eskf_fusion: true
+    eskf_max_uncertainty_xy_m: 0.45
+    eskf_map_info_scale: 0.15
+    eskf_null_info_gain_floor: 0.18
+    min_info_gain_lock: 0.42
+    bayes_dominance_margin: 0.04
+    submap_accum_frames: 5
+    submap_window_s: 0.60
+    min_lock_overlap: 0.55
+    cold_start_min_overlap: 0.62
+    max_lock_rmse: 0.18
+    divergence_frames_trigger: 4
+    required_consistent_relocks: 2
+    localization_watchdog_s: 3.0
+    tracking_blend_alpha: 0.45
+    max_tracking_xy_jump: 0.60
+    max_tracking_yaw_jump_deg: 15.0
+    vgicp_voxel_resolution: 0.35
+    vgicp_source_leaf: 0.15
+    vgicp_max_corr_dist: 0.80
+    vgicp_eval_inlier_dist: 0.20
+    vgicp_cauchy_scale: 2.5
+    vgicp_max_iterations: 20
+    num_threads: 4
+    enforce_planar: true
+    bbs_base_resolution: 0.10
+    bbs_num_levels: 5
+    bbs_yaw_step_deg: 2.0
+    bbs_scan_voxel_leaf: 0.16
+    bbs_hit_sigma_m: 0.12
+    bbs_top_k: 8
+    bbs_time_budget_ms: 1200.0
+    use_referee_start_zone: false
+    red_start_x: 3.4
+    red_start_y: 9.5
+    blue_start_x: 25.6
+    blue_start_y: 6.45
+    team_roi_radius: 5.0
+
+online_traversability_node:
+  ros__parameters:
+    use_sim_time: false
+    mode: map_free
+    map_frame: map
+    sensor_origin_frame: livox_frame
+    sensor_height_fallback_m: 0.40
+    input_topic: /lidar/points_fused
+    map_topic: /map
+    prior_pcd_path: ""
+    publish_rate_hz: 2.0
+    compute_esdf: false
+    resolution: 0.10
+    width_m: 64.0
+    height_m: 40.0
+    origin_x: -32.0
+    origin_y: -20.0
+    max_slope_deg: 24.0
+    max_step_m: 0.10
+    obstacle_min_h: 0.08
+    robot_headroom_m: 0.70
+    max_ray_range: 12.0
+    static_confirm_frames: 4
+    prior_min_obstacle_pts: 2

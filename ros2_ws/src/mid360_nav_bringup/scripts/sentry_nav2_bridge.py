@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bridge ROS 2 body velocity commands and the sentry swerve controller over USB CDC."""
+"""Bridge ROS 2 body and INS-world velocity commands and the sentry swerve controller over USB CDC."""
 
 import json
 import math
@@ -20,6 +20,7 @@ import serial
 from serial.tools import list_ports
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from sentry_vision_transport import SharedVisionTransport, RELEASE
+from std_msgs import msg as std_msgs
 from std_msgs.msg import Bool, Float64MultiArray, String
 
 
@@ -38,11 +39,16 @@ HEAD_TELEMETRY_TYPE = 0x82
 HEALTH_TELEMETRY_TYPE = 0x83
 # See HEALTH_TELEMETRY_TYPE in application/sentry/sentry_steer_nav2.c.
 HEALTH_BODY = struct.Struct("<2sBBHBBBBBhhhhBBBBBHB")
+REFEREE_BODY = struct.Struct("<2sBBHBBHHHHHBBBHHh")
+REFEREE_INS_ONLINE = 0x02
 CHASSIS_STATES = ("motor_offline", "no_command", "stabilizing", "holding", "moving")
 PITCH_STATES = ("off", "idle", "arming", "active", "fault")
 PITCH_FAULTS = ("none", "no_feedback", "out_of_range", "feedback_lost", "can_id_conflict", "register")
 WHEELS = ("LF", "RF", "LB", "RB")
 COMMAND_ENABLE = 0x01
+COMMAND_WORLD_FRAME = 0x02
+COMMAND_POWER_BOOST = 0x04
+COMMAND_SPIN_PRIORITY = 0x08
 STATUS_HEAD_YAW_ONLINE = 0x04
 STATUS_HEAD_YAW_FEEDBACK_SUPPORTED = 0x40
 STATUS_HEAD_YAW_RIGHT_LIMIT = 0x80
@@ -57,23 +63,12 @@ MOTOR_COUNT = 4
 ECD_FULL_RANGE = 8192
 WHEEL_RADIUS_M = 0.060
 WHEEL_REDUCTION_RATIO = 19.0
-WHEEL_BASE_M = 0.350
-TRACK_WIDTH_M = 0.300
 STEER_ZERO_ECD = (6141, 6814, 4081, 1358)
 STEER_DIRECTION_SIGN = (1, 1, 1, 1)
 DRIVE_FEEDBACK_SIGN = (-1, 1, -1, 1)
-MODULE_X_M = (
-    0.5 * WHEEL_BASE_M,
-    0.5 * WHEEL_BASE_M,
-    -0.5 * WHEEL_BASE_M,
-    -0.5 * WHEEL_BASE_M,
-)
-MODULE_Y_M = (
-    0.5 * TRACK_WIDTH_M,
-    -0.5 * TRACK_WIDTH_M,
-    0.5 * TRACK_WIDTH_M,
-    -0.5 * TRACK_WIDTH_M,
-)
+# Encoder order LF, RF, LR, RR, expressed in the measured W-forward frame.
+MODULE_X_M = (0.150, -0.150, 0.150, -0.150)
+MODULE_Y_M = (-0.175, -0.175, 0.175, 0.175)
 
 
 def crc16_ccitt(data: bytes) -> int:
@@ -86,29 +81,75 @@ def crc16_ccitt(data: bytes) -> int:
     return crc
 
 
+def decode_referee(body: bytes, stamp_s: float) -> dict:
+    """Decode a CRC-checked 0x84 body into the shared referee state schema."""
+    (_, _, _, _, flags, robot_id, stage_time, hp, max_hp, limit, power_dw,
+     energy, hurt, count, heat, heat_limit, yaw_cdeg) = REFEREE_BODY.unpack(body)
+    ins_online = bool(flags & REFEREE_INS_ONLINE) and -18000 <= yaw_cdeg <= 18000
+    return {
+        "stamp_s": stamp_s,
+        "referee_online": bool(flags & 1),
+        "ins_online": ins_online,
+        "power_limit_active": bool(flags & 4),
+        "team": ("blue" if flags & 8 else "red") if robot_id else "unknown",
+        "robot_id": robot_id,
+        "game_progress": flags >> 4,
+        "stage_remain_time_s": stage_time,
+        "current_hp": hp,
+        "max_hp": max_hp,
+        "chassis_power_limit_w": limit,
+        "chassis_power_w": power_dw / 10.0,
+        "buffer_energy_j": energy,
+        "hurt_armor_id": hurt & 0x0F,
+        "hurt_type": hurt >> 4,
+        "hurt_counter": count,
+        "barrel_heat": heat,
+        "barrel_heat_limit": heat_limit,
+        "mcu_yaw_rad": math.radians(yaw_cdeg * 0.01) if ins_online else 0.0,
+    }
+
+
 def wrap_angle(angle: float) -> float:
     return math.atan2(math.sin(angle), math.cos(angle))
 
 
-def choose_port(requested: str) -> str:
+def choose_port(requested: str, allow_any_acm: bool = False) -> str:
     if requested:
         return requested
 
+    udev_alias = Path("/dev/sentry-controller")
+    if udev_alias.exists():
+        return str(udev_alias)
+
+    ports = list(list_ports.comports())
     nyush_ports = [
         port.device
-        for port in list_ports.comports()
+        for port in ports
         if port.vid == 0x0483 and port.pid == 0x00CA
     ]
     if len(nyush_ports) == 1:
         return nyush_ports[0]
+    if len(nyush_ports) > 1:
+        raise RuntimeError(
+            f"Multiple NYUSH USB controllers found (0483:00ca): {', '.join(nyush_ports)}; "
+            "set the 'port' parameter."
+        )
 
-    acm_ports = [port.device for port in list_ports.comports() if "ttyACM" in port.device]
-    if len(acm_ports) == 1:
-        return acm_ports[0]
-    if not acm_ports:
-        raise RuntimeError("No USB CDC controller found; set the 'port' parameter.")
+    acm_ports = [port for port in ports if "ttyACM" in port.device]
+    if allow_any_acm and len(acm_ports) == 1:
+        return acm_ports[0].device
+    if acm_ports:
+        details = ", ".join(
+            f"{p.device} ({p.vid or 0:04x}:{p.pid or 0:04x} {p.description})"
+            for p in acm_ports
+        )
+        raise RuntimeError(
+            "No NYUSH STM32 controller (VID:PID 0483:00ca or /dev/sentry-controller) found. "
+            f"Refusing to open unrelated CDC device(s): {details}. "
+            "Pass 'port' or 'allow_any_acm:=true' to override."
+        )
     raise RuntimeError(
-        f"Multiple USB CDC devices found: {', '.join(acm_ports)}; set the 'port' parameter."
+        "No NYUSH USB CDC controller (0483:00ca) found; connect the controller or set 'port'."
     )
 
 
@@ -118,6 +159,7 @@ class SentryNav2Bridge(Node):
     def __init__(self) -> None:
         super().__init__("sentry_nav2_bridge")
         self.declare_parameter("port", "")
+        self.declare_parameter("allow_any_acm", False)
         self.declare_parameter("vision_pty", "/tmp/nyush-rm-sentry-vision")
         self.declare_parameter("command_topic", "/cmd_vel")
         self.declare_parameter("odom_topic", "/wheel/odom")
@@ -129,6 +171,7 @@ class SentryNav2Bridge(Node):
         self.declare_parameter("max_angular_rad_s", 2.40)
 
         self._requested_port = str(self.get_parameter("port").value)
+        self._allow_any_acm = bool(self.get_parameter("allow_any_acm").value)
         command_topic = str(self.get_parameter("command_topic").value)
         odom_topic = str(self.get_parameter("odom_topic").value)
         command_rate_hz = float(self.get_parameter("command_rate_hz").value)
@@ -158,8 +201,13 @@ class SentryNav2Bridge(Node):
         self._last_motor_status: int | None = None
         self._command_sequence = 0
         self._latest_twist = Twist()
+        self._world_frame = False
+        self._control_flags = 0
+        self._last_flags_monotonic: float | None = None
         self._last_twist_monotonic: float | None = None
         self._emergency_stop = False
+        self._estop_latched = False
+        self._estop_volatile = False
         self._latest_gimbal = Vector3()
         self._last_gimbal_monotonic: float | None = None
         self._latest_feed: dict | None = None
@@ -174,6 +222,8 @@ class SentryNav2Bridge(Node):
         self._yaw = 0.0
 
         self._odom_publisher = self.create_publisher(Odometry, odom_topic, 20)
+        self._referee_publisher = self.create_publisher(String, "/referee/state", 10)
+        self._imu_yaw_publisher = self.create_publisher(std_msgs.Float64, "/sentry/mcu_imu_yaw", 10)
         self._head_yaw_online_publisher = self.create_publisher(
             Bool, "/sentry/head_yaw_online", 10
         )
@@ -187,16 +237,26 @@ class SentryNav2Bridge(Node):
             Float64MultiArray, "/sentry/head_yaw_feedback", 10
         )
         self.create_subscription(Twist, command_topic, self._twist_callback, 1)
-        # Subscribe with BOTH VOLATILE (matches CLI/tests/wasd_web_teleop) and TRANSIENT_LOCAL
-        # (catches latched operator Motion Stop on late bridge startup); callback is idempotent.
-        self.create_subscription(Bool, "/emergency_stop", self._emergency_stop_callback, 10)
+        self.create_subscription(
+            Twist, "/cmd_vel_world", lambda msg: self._twist_callback(msg, world_frame=True), 1
+        )
+        self.create_subscription(std_msgs.UInt8, "/sentry/control_flags", self._flags_callback, 10)
+        # Subscribe with BOTH VOLATILE (CLI/tests/teleop) and TRANSIENT_LOCAL (latched operator Stop).
+        # Track each source independently so a stale volatile False cannot clear an active latched True.
+        self.create_subscription(
+            Bool, "/emergency_stop",
+            lambda msg: self._set_estop_source("volatile", bool(msg.data)), 10,
+        )
         if QoSProfile is not None:
             estop_qos = QoSProfile(
                 depth=1,
                 durability=DurabilityPolicy.TRANSIENT_LOCAL,
                 reliability=ReliabilityPolicy.RELIABLE,
             )
-            self.create_subscription(Bool, "/emergency_stop", self._emergency_stop_callback, estop_qos)
+            self.create_subscription(
+                Bool, "/emergency_stop",
+                lambda msg: self._set_estop_source("latched", bool(msg.data)), estop_qos,
+            )
         self.create_subscription(Vector3, "/sentry/gimbal_manual", self._gimbal_callback, 20)
         self.create_subscription(String, "/sentry/feed_command", self._feed_callback, 10)
         self.create_timer(1.0 / command_rate_hz, self._send_command)
@@ -223,7 +283,7 @@ class SentryNav2Bridge(Node):
 
         reconnect_delay = float(self.get_parameter("serial_reconnect_delay_s").value)
         try:
-            port = choose_port(self._requested_port)
+            port = choose_port(self._requested_port, self._allow_any_acm)
             connection = serial.Serial(
                 port=port,
                 baudrate=115200,
@@ -248,7 +308,7 @@ class SentryNav2Bridge(Node):
         self._latest_feed = None
         self._last_feed_monotonic = None
         self._feed_active_on_wire = False
-        self._feed_stop_burst = 0
+        self._feed_stop_burst = 4 if self._emergency_stop else max(self._feed_stop_burst, 0)
         self._serial = connection
         self._serial_port = port
         self._connected_monotonic = now
@@ -271,8 +331,9 @@ class SentryNav2Bridge(Node):
         self._last_gimbal_monotonic = None
         self._latest_feed = None
         self._last_feed_monotonic = None
+        if self._feed_active_on_wire or self._emergency_stop:
+            self._feed_stop_burst = max(self._feed_stop_burst, 4)
         self._feed_active_on_wire = False
-        self._feed_stop_burst = 0
         connection = self._serial
         port = self._serial_port
         self._serial = None
@@ -294,13 +355,31 @@ class SentryNav2Bridge(Node):
             "automatic reconnect enabled"
         )
 
-    def _twist_callback(self, message: Twist) -> None:
+    def _flags_callback(self, message) -> None:
+        self._control_flags = message.data & (COMMAND_POWER_BOOST | COMMAND_SPIN_PRIORITY)
+        self._last_flags_monotonic = time.monotonic()
+
+    def _twist_callback(self, message: Twist, *, world_frame: bool = False) -> None:
         if not self._emergency_stop:
             self._latest_twist = message
+            self._world_frame = world_frame
             self._last_twist_monotonic = time.monotonic()
+
+    def _set_estop_source(self, source: str, stopped: bool) -> None:
+        if source == "latched":
+            self._estop_latched = stopped
+        else:
+            self._estop_volatile = stopped
+        combined = bool(getattr(self, "_estop_latched", False)) or bool(getattr(self, "_estop_volatile", False))
+        SentryNav2Bridge._apply_emergency_stop(self, combined)
 
     def _emergency_stop_callback(self, message: Bool) -> None:
         stopped = bool(message.data)
+        self._estop_volatile = stopped
+        combined = bool(getattr(self, "_estop_latched", False)) or self._estop_volatile
+        SentryNav2Bridge._apply_emergency_stop(self, combined)
+
+    def _apply_emergency_stop(self, stopped: bool) -> None:
         if stopped == self._emergency_stop:
             return
         self._emergency_stop = stopped
@@ -308,14 +387,21 @@ class SentryNav2Bridge(Node):
         self._last_gimbal_monotonic = None
         self._latest_feed = None
         self._last_feed_monotonic = None
-        if self._emergency_stop and self._serial is not None:
-            now = time.monotonic()
-            if not hasattr(self, "_vision"):
-                self._vision = SharedVisionTransport(None)
-            # Drop all unsent frames before enqueueing stop frames so stale feed/vision enables never flush first.
-            self._vision.tx.cancel_unsent()
-            self._vision.release(now)
-            self._feed_stop_burst = 4
+        now = time.monotonic()
+        if not hasattr(self, "_vision"):
+            self._vision = SharedVisionTransport(None)
+        if not self._emergency_stop:
+            # Drain any pre-resume vision bytes before re-enabling normal polling.
+            self._vision.poll(now, inhibit=True)
+            return
+        self._feed_stop_burst = max(getattr(self, "_feed_stop_burst", 0), 4)
+        if self._serial is not None:
+            # Invalidate any half-written frame tail (guaranteed bad CRC on MCU) and drop all
+            # unsent frames before enqueueing vision RELEASE + zero stop frames (Codex P0-2!).
+            self._vision.tx.abort_in_flight()
+            self._vision.active = False
+            self._vision.tx.put(RELEASE, now, "vision")
+            self._vision.poll(now, inhibit=True)
             self._send_command(chassis_only=False)
 
     def _gimbal_callback(self, message: Vector3) -> None:
@@ -338,23 +424,29 @@ class SentryNav2Bridge(Node):
             return None
         roller_rpm = payload.get("roller_rpm", 0.0)
         indexer_rpm = payload.get("indexer_rpm", 0.0)
-        if (isinstance(roller_rpm, bool) or not isinstance(roller_rpm, (int, float))
-                or not math.isfinite(float(roller_rpm))):
+        if isinstance(roller_rpm, bool) or not isinstance(roller_rpm, (int, float)):
             return None
-        if (isinstance(indexer_rpm, bool) or not isinstance(indexer_rpm, (int, float))
-                or not math.isfinite(float(indexer_rpm))):
+        if isinstance(indexer_rpm, bool) or not isinstance(indexer_rpm, (int, float)):
+            return None
+        try:
+            roller_rpm_f = float(roller_rpm)
+            indexer_rpm_f = float(indexer_rpm)
+        except (OverflowError, ValueError):
+            return None
+        if (not math.isfinite(roller_rpm_f) or not math.isfinite(indexer_rpm_f)
+                or abs(roller_rpm_f) > 100000.0 or abs(indexer_rpm_f) > 10000.0):
             return None
         step_request = payload.get("step_request", 0)
-        if isinstance(step_request, bool) or not isinstance(step_request, int):
+        if isinstance(step_request, bool) or not isinstance(step_request, int) or not (0 <= step_request <= 255):
             return None
         return {
             "enabled": enabled,
             "rollers_on": rollers_on,
             "clear_fault": clear_fault,
-            "roller_rpm": float(roller_rpm),
+            "roller_rpm": roller_rpm_f,
             "indexer_mode": indexer_mode,
-            "indexer_rpm": float(indexer_rpm),
-            "step_request": step_request & 0xFF,
+            "indexer_rpm": indexer_rpm_f,
+            "step_request": step_request,
         }
 
     def _feed_callback(self, message: String) -> None:
@@ -363,9 +455,21 @@ class SentryNav2Bridge(Node):
         try:
             payload = json.loads(message.data)
         except (ValueError, TypeError):
+            # Fail safe on malformed JSON: clear any active feed command and emit stop burst (Codex P1).
+            self._latest_feed = None
+            self._last_feed_monotonic = None
+            self._feed_stop_burst = max(getattr(self, "_feed_stop_burst", 0), 4)
             return
         validated = self._validate_feed_payload(payload)
         if validated is None:
+            self._latest_feed = None
+            self._last_feed_monotonic = None
+            self._feed_stop_burst = max(getattr(self, "_feed_stop_burst", 0), 4)
+            return
+        if not validated["enabled"]:
+            self._latest_feed = None
+            self._last_feed_monotonic = None
+            self._feed_stop_burst = max(getattr(self, "_feed_stop_burst", 0), 4)
             return
         self._latest_feed = validated
         self._last_feed_monotonic = time.monotonic()
@@ -382,8 +486,8 @@ class SentryNav2Bridge(Node):
         mode_code = FEED_MODE_CODES.get(str(indexer_mode), 0)
         irpm = float(indexer_rpm) if math.isfinite(float(indexer_rpm)) else 0.0
         rrpm = float(roller_rpm) if math.isfinite(float(roller_rpm)) else 0.0
-        irpm = max(-60.0, min(60.0, irpm))
-        rrpm = max(-4000.0, min(4000.0, rrpm))
+        irpm = max(-180.0, min(180.0, irpm))
+        rrpm = max(-9000.0, min(9000.0, rrpm))
         step = int(step_request) & 0xFF
         flags = (
             FEED_FLAG_ENABLE
@@ -403,7 +507,7 @@ class SentryNav2Bridge(Node):
             return
         now = time.monotonic()
         try:
-            frame = self._pack_feed_frame(False, False, 0.0, "stop", 0.0, 0)
+            frame = SentryNav2Bridge._pack_feed_frame(self, False, False, 0.0, "stop", 0.0, 0)
             self._vision.tx.put(frame, now, "feed")
             self._vision.tx.flush(connection.write, now)
         except (OSError, serial.SerialException, BufferError, TimeoutError):
@@ -417,7 +521,8 @@ class SentryNav2Bridge(Node):
             return
 
         now = time.monotonic()
-        timeout = float(self.get_parameter("command_timeout_s").value)
+        raw_timeout = float(self.get_parameter("command_timeout_s").value)
+        timeout = max(0.05, min(1.0, raw_timeout)) if math.isfinite(raw_timeout) else 0.3
         enabled = (
             not self._emergency_stop
             and self._last_twist_monotonic is not None
@@ -439,6 +544,13 @@ class SentryNav2Bridge(Node):
             vy *= scale
         wz = max(-max_angular, min(max_angular, wz))
 
+        flags = 0
+        if enabled:
+            last_flags_t = getattr(self, "_last_flags_monotonic", None)
+            flags_fresh = last_flags_t is None or (now - last_flags_t <= timeout)
+            flags = COMMAND_ENABLE | (getattr(self, "_control_flags", 0) if flags_fresh else 0)
+            if getattr(self, "_world_frame", False):
+                flags |= COMMAND_WORLD_FRAME
         body = COMMAND_BODY.pack(
             MAGIC,
             PROTOCOL_VERSION,
@@ -447,7 +559,7 @@ class SentryNav2Bridge(Node):
             round(vx * 1000.0),
             round(vy * 1000.0),
             round(wz * 1000.0),
-            COMMAND_ENABLE if enabled else 0,
+            flags,
         )
         self._command_sequence = (self._command_sequence + 1) & 0xFFFF
         frame = body + CRC.pack(crc16_ccitt(body))
@@ -492,7 +604,8 @@ class SentryNav2Bridge(Node):
                 if feed_fresh:
                     self._feed_active_on_wire = True
                     self._feed_stop_burst = 4
-                    feed_frame = self._pack_feed_frame(
+                    feed_frame = SentryNav2Bridge._pack_feed_frame(
+                        self,
                         True,
                         latest_feed["rollers_on"],
                         latest_feed["roller_rpm"],
@@ -504,7 +617,7 @@ class SentryNav2Bridge(Node):
                     self._vision.tx.put(feed_frame, now, "feed")
                 elif (self._emergency_stop or getattr(self, "_feed_active_on_wire", False)
                       or getattr(self, "_feed_stop_burst", 0) > 0):
-                    feed_frame = self._pack_feed_frame(False, False, 0.0, "stop", 0.0, 0)
+                    feed_frame = SentryNav2Bridge._pack_feed_frame(self, False, False, 0.0, "stop", 0.0, 0)
                     self._vision.tx.put(feed_frame, now, "feed")
                     self._feed_stop_burst = max(0, getattr(self, "_feed_stop_burst", 1) - 1)
                     if self._feed_stop_burst == 0:
@@ -537,6 +650,13 @@ class SentryNav2Bridge(Node):
         self._discarded_byte_count = self._vision.parser.discarded
         for kind, frame in frames:
             body = frame[:-CRC.size]
+            if kind == "referee":
+                state = decode_referee(body, self.get_clock().now().nanoseconds * 1e-9)
+                self._valid_frame_count += 1
+                self._referee_publisher.publish(String(data=json.dumps(state, allow_nan=False)))
+                if state["ins_online"]:
+                    self._imu_yaw_publisher.publish(std_msgs.Float64(data=state["mcu_yaw_rad"]))
+                continue
             if body[3] == HEALTH_TELEMETRY_TYPE:
                 self._valid_frame_count += 1
                 self._handle_health(body)
@@ -585,10 +705,10 @@ class SentryNav2Bridge(Node):
     def _handle_health(self, body: bytes) -> None:
         # f: magic, version, type, seq, [6] online, [7] chassis, [8] feed, [9] pitch
         # state/fault, [10] pitch flags, [11..18] four int16 mrad, [19..21] TEC, [22] bus flags,
-        # [23] feed runtime flags, [24..25] feed steps_done, [26] roller avg abs RPM / 25.
+        # [23] feed runtime flags, [24..25] feed steps_done, [26] roller avg abs RPM / 40.
         (_, _, _, _, online, chassis, feed, pitch_sf, pitch_flags,
          position, target, soft_upper, soft_lower, tec1, tec2, tec3, bus_flags,
-         feed_flags, feed_steps, roller_rpm_25) = HEALTH_BODY.unpack(body)
+         feed_flags, feed_steps, roller_rpm_40) = HEALTH_BODY.unpack(body)
         steer, drive = online & 0x0F, online >> 4
         pick = lambda names, i: names[i] if i < len(names) else f"unknown_{i}"
         mrad = lambda value: round(value * 0.001, 3)
@@ -608,7 +728,7 @@ class SentryNav2Bridge(Node):
                 "mode": pick(FEED_MODES, (feed_flags >> 4) & 0x03),
                 "inhibited": bool(feed_flags & 0x40),
                 "steps_done": int(feed_steps),
-                "roller_rpm": int(roller_rpm_25) * 25,
+                "roller_rpm": int(roller_rpm_40) * 40,
             },
             "pitch": {
                 "state": pick(PITCH_STATES, pitch_sf & 0x0F),

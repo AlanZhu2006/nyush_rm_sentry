@@ -1,0 +1,54 @@
+collision_monitor:
+  ros__parameters:
+    use_sim_time: false
+    base_frame_id: "base_link"
+    odom_frame_id: "odom"
+    cmd_vel_in_topic: "/cmd_vel_nav_smoothed"
+    cmd_vel_out_topic: "/cmd_vel_nav_monitored"
+    transform_tolerance: 0.30
+    source_timeout: 0.50
+    # /lidar/points_fused is already motion-compensated in base_link at 10 Hz;
+    # disabling base_shift_correction avoids future-extrapolation TF errors
+    # between 20 Hz cmd_vel callbacks and 10 Hz FAST-LIO odom TF updates.
+    base_shift_correction: false
+    stop_pub_timeout: 1.0
+    # Use directional velocity-projected Approach on the live robot footprint
+    # instead of an omnidirectional stop box so escaping sideways away from a
+    # nearby obstacle is never deadlocked, while approaching any obstacle still
+    # brakes smoothly within time_before_collision.
+    polygons: ["FootprintApproach", "PolygonSlow"]
+    FootprintApproach:
+      type: "polygon"
+      action_type: "approach"
+      footprint_topic: "/local_costmap/published_footprint"
+      time_before_collision: 0.65
+      simulation_time_step: 0.05
+      max_points: 12
+      visualize: true
+      polygon_pub_topic: "/collision_monitor/polygon_stop"
+      enabled: true
+    # Omnidirectional slowdown downstream of velocity_smoother causes unsmoothed
+    # 55%<->100% step-jerking near parallel corridor walls; OmniMpcController
+    # already modulates speed smoothly upstream of velocity_smoother.
+    PolygonSlow:
+      type: "polygon"
+      points: [0.45, 0.45, 0.45, -0.45, -0.45, -0.45, -0.45, 0.45]
+      action_type: "slowdown"
+      max_points: 12
+      slowdown_ratio: 0.55
+      visualize: true
+      polygon_pub_topic: "/collision_monitor/polygon_slowdown"
+      enabled: false
+    observation_sources: ["pointcloud"]
+    pointcloud:
+      type: "pointcloud"
+      # Use ground-segmented non-ground cloud (base_link) so 20 deg RMUC ramps do not
+      # falsely trip obstacle braking above min_height (fixes Claude P2 #10).
+      topic: "/perception/non_ground"
+      min_height: 0.10
+      max_height: 0.65
+      enabled: true
+    scan:
+      type: "scan"
+      topic: "/scan"
+      enabled: true

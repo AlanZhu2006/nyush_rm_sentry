@@ -1,0 +1,5 @@
+<library path="sentry_control_plugin">
+  <class type="sentry_control::OmniMpcController" base_class_type="nav2_core::Controller">
+    <description>50 Hz omnidirectional swerve trajectory controller with predictive braking.</description>
+  </class>
+</library>

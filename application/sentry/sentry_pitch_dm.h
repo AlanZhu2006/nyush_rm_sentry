@@ -61,11 +61,15 @@ typedef struct
     float soft_lower_rad;
     uint32_t feedback_count;
     uint32_t arm_count;
+    float velocity_rad_s;
 } SentryPitchStatus_s;
 
 void SentryPitchInit(SentryPitchRxIdTakenFn rx_id_taken);
 /* enabled: a fresh head command with the enable flag. rate_mrad_s: positive = up. */
 void SentryPitchUpdate(uint32_t now_ms, float dt_s, uint8_t enabled, int16_t rate_mrad_s);
+/* Direct SP-frame vision angle+velocity tracking (sp_pitch_rad positive = up). */
+void SentryPitchUpdateVision(uint32_t now_ms, float dt_s, uint8_t active, float sp_pitch_rad, float sp_pitch_vel_rad_s);
+uint8_t SentryPitchAvailable(void);
 uint8_t SentryPitchOnline(void);
 uint8_t SentryPitchActive(void);
 uint8_t SentryPitchAtUpperLimit(void);

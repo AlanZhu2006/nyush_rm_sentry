@@ -1,4 +1,5 @@
 #include "sentry_steer_nav2.h"
+#include "sentry_swerve_kinematics.h"
 #include "sentry_vision.h"
 #include "sentry_feed.h"
 #include "sentry_pitch_dm.h"
@@ -14,6 +15,12 @@
 #include "led.h"
 #include "message_center.h"
 #include "robot_def.h"
+#if defined(ROBOT_TYPE_sentry_swerve) && SENTRY_STEER_NAV2_INS_ENABLED
+#include "ins_task.h"
+#endif
+#if defined(ROBOT_TYPE_sentry_swerve) && SENTRY_STEER_NAV2_REFEREE_ENABLED
+#include "rm_referee.h"
+#endif
 #include "sentry_head_yaw_limit.h"
 #include "sentry_head_yaw_profile.h"
 #include "task.h"
@@ -51,6 +58,7 @@ typedef enum
 #define FEED_COMMAND_TYPE 0x03u
 #define FEED_FLAG_ENABLE 0x01u
 #define FEED_FLAG_ROLLERS_ON 0x08u
+#define FEED_FLAG_CLEAR_FAULT 0x10u
 #define NAV2_TELEMETRY_TYPE 0x81u
 #define HEAD_TELEMETRY_TYPE 0x82u
 /* 0x83 health frame, 29 bytes, CRC like 0x81:
@@ -61,7 +69,9 @@ typedef enum
    [11..12] pitch position, [13..14] target, [15..16] soft upper, [17..18] soft lower:
             int16 mrad, DaMiao frame (upward is decreasing)
    [19..21] TEC of FDCAN1..3   [22] bus-off bits 0..2, error-passive bits 3..5
-   [23..26] reserved 0 */
+   [23] feed runtime flags (bit0 active, bit1 rollers, bit2 indexer, bit3 stall,
+        bits4..5 mode, bit6 inhibited, bit7 usb_supported)
+   [24..25] feed steps_done (uint16 LE)   [26] avg roller abs RPM / 25 */
 #define HEALTH_TELEMETRY_TYPE 0x83u
 #define NAV2_CHASSIS_MOTOR_OFFLINE 0u /* a steer or drive motor is offline: all disabled */
 #define NAV2_CHASSIS_NO_COMMAND 1u    /* no fresh enabled command from the NUC */
@@ -70,7 +80,6 @@ typedef enum
 #define NAV2_CHASSIS_MOVING 4u
 #define NAV2_COMMAND_FRAME_SIZE 15u
 #define NAV2_TELEMETRY_FRAME_SIZE 29u
-#define NAV2_COMMAND_ENABLE_FLAG 0x01u
 #define NAV2_STATUS_CONTROL_ENABLED 0x01u
 #define NAV2_STATUS_COMMAND_FRESH 0x02u
 #define NAV2_STATUS_HEAD_YAW_ONLINE 0x04u
@@ -114,12 +123,6 @@ _Static_assert(GIMBAL_YAW_MOTOR_REVERSE == MOTOR_DIRECTION_NORMAL,
 #error "Swerve flip hysteresis must straddle the 90-degree encoder position"
 #endif
 
-#if CHASSIS_STEER_NAV2_DRIVE_FULL_ALIGNMENT_ECD >= \
-        CHASSIS_STEER_NAV2_DRIVE_START_ALIGNMENT_ECD || \
-    CHASSIS_STEER_NAV2_DRIVE_START_ALIGNMENT_ECD >= DJI_ECD_QUARTER_RANGE
-#error "Swerve drive alignment thresholds must satisfy 0 < full < start < 90 degrees"
-#endif
-
 #if CHASSIS_STEER_NAV2_BOOST_START_ECD <= 0 || \
     CHASSIS_STEER_NAV2_BOOST_START_ECD >= CHASSIS_STEER_NAV2_BOOST_FULL_ECD || \
     CHASSIS_STEER_NAV2_BOOST_FULL_ECD >= DJI_ECD_QUARTER_RANGE
@@ -154,6 +157,7 @@ static volatile int16_t rx_head_yaw_mrad_s;
 static volatile int16_t rx_head_pitch_mrad_s;
 static volatile uint8_t rx_head_enable;
 static volatile uint8_t rx_lower_spin_request;
+static volatile uint8_t rx_head_vision_fast;
 static volatile uint16_t rx_head_sequence;
 static uint16_t handled_head_sequence;
 static uint32_t last_head_command_ms;
@@ -180,6 +184,8 @@ static void UpdateVisionLink(uint32_t now_ms, uint8_t manual);
 static SentryVisionStream_s vision_stream;
 static SentryVisionState_s vision_state;
 static SentryVisionFeedback_s vision_feedback;
+static float vision_yaw_zero_deg;
+static uint8_t vision_yaw_zero_valid;
 /* RX ISR owns mailbox writes. Task copies the latest complete frame atomically. */
 static uint8_t vision_rx_command[SENTRY_VISION_COMMAND_SIZE];
 static volatile uint16_t vision_rx_sequence;
@@ -189,15 +195,36 @@ static volatile uint32_t vision_rx_ms;
 static volatile int16_t rx_vx_mm_s;
 static volatile int16_t rx_vy_mm_s;
 static volatile int16_t rx_wz_mrad_s;
-static volatile uint8_t rx_enable;
+static volatile uint8_t rx_flags;
+static uint8_t command_flags;
+static float yaw_rad;
+static SentryRefereeTelemetry_s telemetry;
+#if SENTRY_STEER_NAV2_INS_ENABLED
+static Subscriber_t *yaw_sub;
+#endif
+#if SENTRY_STEER_NAV2_REFEREE_ENABLED
+static referee_info_t *referee;
+#endif
+
+/* Robot task publishes the limits together for the 1 kHz motor hook. */
+typedef struct
+{
+    float limit_w, buffer_j;
+    float spin_fraction[SENTRY_STEER_NAV2_MOTOR_COUNT];
+    bool boost;
+} PowerSettings_s;
+static PowerSettings_s power_settings = {.limit_w = SENTRY_STEER_NAV2_OFFLINE_BUDGET_W, .buffer_j = 40};
+static volatile uint8_t power_limited;
 static volatile uint16_t rx_sequence;
+static uint16_t handled_rx_sequence;
 static volatile int16_t rx_feed_indexer_rpm_x10;
 static volatile int16_t rx_feed_roller_rpm;
 static volatile uint8_t rx_feed_step_request;
 static volatile uint8_t rx_feed_flags;
+static volatile uint8_t rx_feed_disable_seen;
+static volatile uint32_t rx_feed_ms;
 static volatile uint16_t rx_feed_sequence;
 static uint16_t handled_feed_sequence;
-static uint16_t handled_rx_sequence;
 static uint16_t telemetry_sequence;
 static uint32_t last_command_ms;
 static uint32_t online_stable_start_ms;
@@ -208,15 +235,13 @@ static uint32_t telemetry_recovery_count;
 static uint32_t last_telemetry_recovery_log_ms;
 static uint32_t last_log_ms;
 static uint32_t last_slew_ms;
-static uint32_t drive_brake_start_ms;
-static uint32_t drive_brake_settle_start_ms;
+static SentryDriveBrake_s drive_brake;
 static uint8_t online_timer_started;
 static uint8_t chassis_state = NAV2_CHASSIS_NO_COMMAND;
 static uint8_t command_seen;
 static volatile uint8_t telemetry_tx_pending;
 static uint8_t drive_flip_bitmap;
 static uint8_t steer_target_valid_bitmap;
-static uint8_t drive_brake_active;
 static SteerNav2ControlMode_e control_mode;
 static uint16_t drive_common_scale_permille;
 static float slewed_vx_mm_s;
@@ -262,21 +287,6 @@ static const int8_t steer_direction_sign[SENTRY_STEER_NAV2_MOTOR_COUNT] = {
     [STEER_NAV2_RF] = CHASSIS_STEER_KEYBOARD_RF_DIRECTION_SIGN,
     [STEER_NAV2_LR] = CHASSIS_STEER_KEYBOARD_LR_DIRECTION_SIGN,
     [STEER_NAV2_RR] = CHASSIS_STEER_KEYBOARD_RR_DIRECTION_SIGN,
-};
-
-static const float module_x_mm[SENTRY_STEER_NAV2_MOTOR_COUNT] = {
-    [STEER_NAV2_LF] = 0.5f * WHEEL_BASE,
-    [STEER_NAV2_RF] = 0.5f * WHEEL_BASE,
-    [STEER_NAV2_LR] = -0.5f * WHEEL_BASE,
-    [STEER_NAV2_RR] = -0.5f * WHEEL_BASE,
-};
-
-/* ROS uses +y to the left. */
-static const float module_y_mm[SENTRY_STEER_NAV2_MOTOR_COUNT] = {
-    [STEER_NAV2_LF] = 0.5f * TRACK_WIDTH,
-    [STEER_NAV2_RF] = -0.5f * TRACK_WIDTH,
-    [STEER_NAV2_LR] = 0.5f * TRACK_WIDTH,
-    [STEER_NAV2_RR] = -0.5f * TRACK_WIDTH,
 };
 
 static int16_t ReadI16Le(const uint8_t *data)
@@ -448,7 +458,10 @@ static void PublishDashboardTelemetry(uint8_t command_fresh)
             LogicalDriveValue(i, (float)drive_motors[i]->measure.real_current);
     }
 
+    /* PubPushMessage shares its queue iterator with the INS publisher. */
+    taskENTER_CRITICAL();
     PubPushMessage(dashboard_pub, &dashboard_telemetry);
+    taskEXIT_CRITICAL();
 }
 
 static void ResetPidState(PIDInstance *pid)
@@ -504,13 +517,6 @@ static void PrepareClosedLoop(void)
     ResetAllMotorControllers();
 }
 
-static void CancelDriveBrake(void)
-{
-    drive_brake_active = 0u;
-    drive_brake_start_ms = 0u;
-    drive_brake_settle_start_ms = 0u;
-}
-
 static void DisableAllMotors(void)
 {
     for (uint8_t i = 0u; i < SENTRY_STEER_NAV2_MOTOR_COUNT; ++i)
@@ -536,7 +542,7 @@ static void DisableAllMotors(void)
     last_slew_ms = 0u;
     drive_flip_bitmap = 0u;
     steer_target_valid_bitmap = 0u;
-    CancelDriveBrake();
+    drive_brake = (SentryDriveBrake_s){0};
     drive_common_scale_permille = 0u;
     sentry_steer_nav2_state.command_vx_mm_s = 0;
     sentry_steer_nav2_state.command_vy_mm_s = 0;
@@ -545,64 +551,29 @@ static void DisableAllMotors(void)
     control_mode = STEER_NAV2_CONTROL_DISABLED;
 }
 
-static uint8_t DriveMotorsSettled(void)
-{
-    for (uint8_t i = 0u; i < SENTRY_STEER_NAV2_MOTOR_COUNT; ++i)
-    {
-        if (abs(MotorRpm(drive_motors[i])) >
-            CHASSIS_STEER_NAV2_DRIVE_BRAKE_SETTLE_RPM)
-            return 0u;
-    }
-
-    return 1u;
-}
-
-static void UpdateDriveBrake(uint32_t now_ms)
-{
-    if (!drive_brake_active)
-        return;
-
-    if ((now_ms - drive_brake_start_ms) >=
-        CHASSIS_STEER_NAV2_DRIVE_BRAKE_MAX_MS)
-    {
-        CancelDriveBrake();
-        return;
-    }
-
-    if (!DriveMotorsSettled())
-    {
-        drive_brake_settle_start_ms = 0u;
-        return;
-    }
-
-    if (drive_brake_settle_start_ms == 0u)
-    {
-        drive_brake_settle_start_ms = now_ms;
-        return;
-    }
-
-    if ((now_ms - drive_brake_settle_start_ms) >=
-        CHASSIS_STEER_NAV2_DRIVE_BRAKE_SETTLE_MS)
-        CancelDriveBrake();
-}
-
-static void HoldZeroMotion(uint32_t now_ms)
+static void HoldZeroMotion(uint32_t now_ms, bool enabled)
 {
     uint8_t aligned_bitmap = 0u;
-
-    if (control_mode == STEER_NAV2_CONTROL_MOTION)
+    const bool moving = control_mode == STEER_NAV2_CONTROL_MOTION;
+    if (moving || drive_brake.active)
     {
-        drive_brake_active = 1u;
-        drive_brake_start_ms = now_ms;
-        drive_brake_settle_start_ms = 0u;
+        int16_t rpm[SENTRY_STEER_NAV2_MOTOR_COUNT];
+        for (uint8_t i = 0u; i < SENTRY_STEER_NAV2_MOTOR_COUNT; ++i)
+            rpm[i] = MotorRpm(drive_motors[i]);
+        const bool settled = SentryWheelsSettled(rpm, CHASSIS_STEER_NAV2_DRIVE_BRAKE_SETTLE_RPM);
+        SentryUpdateDriveBrake(&drive_brake, now_ms, moving, enabled, settled,
+                               CHASSIS_STEER_NAV2_DRIVE_BRAKE_SETTLE_MS,
+                               CHASSIS_STEER_NAV2_DRIVE_BRAKE_MAX_MS);
+        if (!drive_brake.active && !settled)
+            LOGWARNING("[steer-nav2] brake deadline reached with wheels moving");
     }
-    else if (control_mode == STEER_NAV2_CONTROL_DISABLED)
+    if (!drive_brake.active && (!enabled || drive_brake.disable_pending))
     {
-        CancelDriveBrake();
+        DisableAllMotors();
+        sentry_steer_nav2_state.aligned_bitmap = 0u;
+        return;
     }
-
     PrepareClosedLoop();
-    UpdateDriveBrake(now_ms);
 
     for (uint8_t i = 0u; i < SENTRY_STEER_NAV2_MOTOR_COUNT; ++i)
     {
@@ -620,7 +591,7 @@ static void HoldZeroMotion(uint32_t now_ms)
         DJIMotorSetRef(steer_motors[i], target_total_angle_deg[i]);
         DJIMotorEnable(steer_motors[i]);
         DJIMotorSetRef(drive_motors[i], 0.0f);
-        if (drive_brake_active)
+        if (drive_brake.active)
             DJIMotorEnable(drive_motors[i]);
         else
             DJIMotorStop(drive_motors[i]);
@@ -665,6 +636,7 @@ static void DecodeCommandFrame(const uint8_t *frame)
         rx_head_pitch_mrad_s = ReadI16Le(&frame[8]);
         rx_head_enable = frame[12] & NAV2_COMMAND_ENABLE_FLAG;
         rx_lower_spin_request = frame[12] & 0x02u;
+        rx_head_vision_fast = (frame[12] & 0x04u) != 0u;
         rx_head_sequence = (uint16_t)(rx_head_sequence + 1u);
         return;
     }
@@ -674,6 +646,12 @@ static void DecodeCommandFrame(const uint8_t *frame)
         rx_feed_roller_rpm = ReadI16Le(&frame[8]);
         rx_feed_step_request = frame[10];
         rx_feed_flags = frame[12];
+        if ((frame[12] & FEED_FLAG_ENABLE) == 0u)
+        {
+            rx_feed_disable_seen = 1u;
+            SentryFeedNotifyUsbDisableFromIsr();
+        }
+        rx_feed_ms = (uint32_t)(xTaskGetTickCountFromISR() * portTICK_PERIOD_MS);
         rx_feed_sequence = (uint16_t)(rx_feed_sequence + 1u);
         return;
     }
@@ -683,7 +661,7 @@ static void DecodeCommandFrame(const uint8_t *frame)
     rx_vx_mm_s = ReadI16Le(&frame[6]);
     rx_vy_mm_s = ReadI16Le(&frame[8]);
     rx_wz_mrad_s = ReadI16Le(&frame[10]);
-    rx_enable = frame[12] & NAV2_COMMAND_ENABLE_FLAG;
+    rx_flags = frame[12] & 0x0fu;
     rx_sequence = (uint16_t)(rx_sequence + 1u);
 }
 
@@ -736,6 +714,49 @@ static void LimitHeadYawOutput(void)
         head_yaw_motor->motor_controller.pre_current_ref = 0.0f;
 }
 
+static void LimitMotorOutputs(void)
+{
+    SentryFeedMotorTick((uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS));
+    LimitHeadYawOutput();
+    taskENTER_CRITICAL();
+    const PowerSettings_s settings = power_settings;
+    taskEXIT_CRITICAL();
+    SentrySwervePowerRequest_s request = {
+        .steer_losses = SENTRY_STEER_LOSSES,
+        .drive_losses = SENTRY_DRIVE_LOSSES,
+        .limit_w = settings.limit_w,
+        .buffer_j = settings.buffer_j,
+        .boost = settings.boost,
+    };
+    for (size_t i = 0; i < SENTRY_STEER_NAV2_MOTOR_COUNT; ++i)
+    {
+        const DJIMotorInstance *steer = steer_motors[i], *drive = drive_motors[i];
+        /* DJI has already applied motor reversal to the speed reference.
+           Direct speed-PI pre_current_ref is the C620 current command and
+           shares encoder polarity with shaft speed. */
+        const float demand = ClampFloat(drive->motor_controller.pre_current_ref,
+                                        -CHASSIS_STEER_NAV2_DRIVE_SPEED_PID_MAX_OUT,
+                                        CHASSIS_STEER_NAV2_DRIVE_SPEED_PID_MAX_OUT);
+        request.drive[i].torque_nm = drive->stop_flag == MOTOR_STOP ? 0.0f :
+            demand * SENTRY_DRIVE_NM_PER_UNIT;
+        request.steer[i].torque_nm = steer->stop_flag == MOTOR_STOP ? 0.0f :
+            steer->motor_controller.pre_current_ref * SENTRY_STEER_NM_PER_UNIT;
+        request.steer[i].omega_rad_s = steer->measure.speed_aps * DEGREE_2_RAD;
+        request.drive[i].omega_rad_s = drive->measure.speed_aps * DEGREE_2_RAD;
+        request.spin_fraction[i] = settings.spin_fraction[i];
+    }
+    SentrySwervePower_s power;
+    const bool valid = SentrySwerveAllocatePower(&request, &power);
+    power_limited = !valid || power.steer_scale < 1 || power.alpha < 1 || power.estimated_w > power.budget_w;
+    for (size_t i = 0; i < SENTRY_STEER_NAV2_MOTOR_COUNT; ++i)
+    {
+        Motor_Controller_s *steer = &steer_motors[i]->motor_controller;
+        Motor_Controller_s *drive = &drive_motors[i]->motor_controller;
+        steer->pre_current_ref = valid ? steer->pre_current_ref * power.steer_scale : 0.0f;
+        drive->pre_current_ref = valid ? drive->pre_current_ref * power.drive_scale[i] : 0.0f;
+    }
+}
+
 static void UpdateHeadYawMotor(float dt_s, uint8_t enabled)
 {
     if (!HeadMotorOnline(head_yaw_motor))
@@ -763,29 +784,68 @@ static void UpdateHeadYawMotor(float dt_s, uint8_t enabled)
     float motor_rate = (float)rx_head_yaw_mrad_s * (float)SENTRY_HEAD_YAW_COMMAND_SIGN;
     if (vision_state.active)
     {
-        float requested_rate = 0.0f;
         const uint32_t vision_now = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
-        if (!SentryVisionYawRate(&vision_state, &vision_feedback, relative,
-                                -HEAD_YAW_LEFT_TRAVEL_DEG, -HEAD_YAW_RIGHT_GUARD_DEG,
-                                HEAD_YAW_SP_COMMAND_SIGN,
-                                SENTRY_HEAD_YAW_VISION_MAX_RATE_MRAD_S * .001f,
-                                vision_now, &requested_rate))
+        if ((uint32_t)(vision_now - vision_state.command_ms) > SENTRY_VISION_TIMEOUT_MS ||
+            !isfinite(relative) || !isfinite(vision_feedback.yaw))
         {
             vision_state.active = 0u;
             vision_state.seen = 0u;
             vision_state.flags = (vision_state.flags & (uint8_t)~SENTRY_VISION_ACTIVE) |
-                                  SENTRY_VISION_REJECTED;
-            ++vision_state.rejected_count;
+                                  SENTRY_VISION_TIMEOUT;
             enabled = 0u;
+            motor_rate = 0.0f;
         }
-        motor_rate = requested_rate * 1000.0f;
+        else
+        {
+            const float age = ClampFloat((float)(uint32_t)(vision_now - vision_state.command_ms) * 0.001f,
+                                         0.0f, 0.2f);
+            const float sp_target = vision_state.command.yaw +
+                                    vision_state.command.yaw_rate * age +
+                                    0.5f * vision_state.command.yaw_accel * age * age;
+            const float sp_vel = vision_state.command.yaw_rate +
+                                 vision_state.command.yaw_accel * age;
+            const float err_meas_rad = remainderf(sp_target - vision_feedback.yaw, 6.283185307f);
+            const float raw_rel_deg = relative + err_meas_rad * RAD_2_DEGREE * (float)HEAD_YAW_SP_COMMAND_SIGN;
+            const float desired_rel_deg = ClampFloat(raw_rel_deg,
+                                                     -HEAD_YAW_LEFT_TRAVEL_DEG,
+                                                     -HEAD_YAW_RIGHT_GUARD_DEG);
+            const float prev_rel_deg = previous_target - head_yaw_origin_deg;
+            const float err_ref_rad = (desired_rel_deg - prev_rel_deg) * DEGREE_2_RAD;
+            const float max_rate_rad_s = SENTRY_HEAD_YAW_VISION_MAX_RATE_MRAD_S * 0.001f;
+            /* Smooth damped C1 time-optimal reference tracker:
+               - Soft gain taper inside +-0.4 deg (0.007 rad) quiets single-frame PnP jitter.
+               - brake_traj=26 stays at half of profile brake=52 for near-zero overshoot.
+               - Same-direction FF tapers off on large steps (>3 deg) to avoid switch overshoot. */
+            const float kp_traj = 28.0f;
+            const float brake_traj = 26.0f;
+            const float taper_rad = 0.007f;
+            const float abs_err = fabsf(err_ref_rad);
+            const float kp_eff = abs_err < taper_rad
+                                     ? kp_traj * (0.25f + 0.75f * (abs_err / taper_rad))
+                                     : kp_traj;
+            const float v_p_mag = fminf(kp_eff * abs_err, sqrtf(2.0f * brake_traj * abs_err));
+            const float v_p = err_ref_rad >= 0.0f ? v_p_mag : -v_p_mag;
+            float v_ff = ClampFloat(sp_vel * (float)HEAD_YAW_SP_COMMAND_SIGN,
+                                    -max_rate_rad_s, max_rate_rad_s);
+            if (abs_err > 0.05f && ((v_ff > 0.0f && err_ref_rad > 0.0f) || (v_ff < 0.0f && err_ref_rad < 0.0f)))
+            {
+                const float blend = ClampFloat(1.0f - (abs_err - 0.05f) / 0.07f, 0.0f, 1.0f);
+                v_ff *= blend;
+            }
+            if ((desired_rel_deg <= -HEAD_YAW_LEFT_TRAVEL_DEG && v_ff < 0.0f) ||
+                (desired_rel_deg >= -HEAD_YAW_RIGHT_GUARD_DEG && v_ff > 0.0f))
+                v_ff = 0.0f;
+            const float requested_rate = ClampFloat(v_p + v_ff, -max_rate_rad_s, max_rate_rad_s);
+            motor_rate = requested_rate * 1000.0f;
+        }
     }
-    const float max_rate_mrad_s = vision_state.active ? SENTRY_HEAD_YAW_VISION_MAX_RATE_MRAD_S
-                                                      : SENTRY_HEAD_YAW_MAX_RATE_MRAD_S;
-    const float accel_rad_s2 = vision_state.active ? SENTRY_HEAD_YAW_VISION_ACCEL_RAD_S2
-                                                   : SENTRY_HEAD_YAW_ACCEL_RAD_S2;
-    const float brake_rad_s2 = vision_state.active ? SENTRY_HEAD_YAW_VISION_BRAKE_RAD_S2
-                                                   : SENTRY_HEAD_YAW_BRAKE_RAD_S2;
+    const uint8_t fast_profile = vision_state.active || (enabled && rx_head_vision_fast);
+    const float max_rate_mrad_s = fast_profile ? SENTRY_HEAD_YAW_VISION_MAX_RATE_MRAD_S
+                                               : SENTRY_HEAD_YAW_MAX_RATE_MRAD_S;
+    const float accel_rad_s2 = fast_profile ? SENTRY_HEAD_YAW_VISION_ACCEL_RAD_S2
+                                            : SENTRY_HEAD_YAW_ACCEL_RAD_S2;
+    const float brake_rad_s2 = fast_profile ? SENTRY_HEAD_YAW_VISION_BRAKE_RAD_S2
+                                            : SENTRY_HEAD_YAW_BRAKE_RAD_S2;
     const SentryYawProfileResult_s profile = SentryYawProfileStep(
         motor_rate * 0.001f * RAD_2_DEGREE, head_yaw_profile_rate_deg_s,
         relative, previous_target - head_yaw_origin_deg,
@@ -958,7 +1018,21 @@ static void UpdateManualHead(uint32_t now_ms)
                    &head_pitch_origin_valid, &head_pitch_active, rx_head_pitch_mrad_s,
                    SENTRY_HEAD_PITCH_TRAVEL_DEG, dt_s, enabled);
 #endif
-    SentryPitchUpdate(now_ms, dt_s, enabled, rx_head_pitch_mrad_s);
+    if (vision_state.active)
+    {
+        const float v_age = ClampFloat((float)(uint32_t)(now_ms - vision_state.command_ms) * 0.001f,
+                                       0.0f, 0.2f);
+        const float sp_pitch = vision_state.command.pitch +
+                               vision_state.command.pitch_rate * v_age +
+                               0.5f * vision_state.command.pitch_accel * v_age * v_age;
+        const float sp_pitch_vel = vision_state.command.pitch_rate +
+                                   vision_state.command.pitch_accel * v_age;
+        SentryPitchUpdateVision(now_ms, dt_s, 1u, sp_pitch, sp_pitch_vel);
+    }
+    else
+    {
+        SentryPitchUpdate(now_ms, dt_s, enabled, rx_head_pitch_mrad_s);
+    }
     if (lower_yaw_motor == NULL)
         return;
 
@@ -1024,16 +1098,87 @@ static void Nav2UsbRxCallback(uint16_t length)
     SentryVisionStreamPush(&vision_stream, usb_rx_buffer, length, MixedCommandFrame, NULL);
 }
 
+uint8_t SentryVisionReadFeedback(SentryVisionFeedback_s *f)
+{
+    if (f == NULL)
+        return 0u;
+    memset(f, 0, sizeof(*f));
+    const uint8_t yaw_online = HeadMotorOnline(head_yaw_motor);
+    const uint8_t pitch_avail = SentryPitchAvailable();
+    if (!yaw_online && !pitch_avail)
+        return 0u;
+
+    const uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    float yaw_rad = 0.0f;
+    float yaw_rate_rad_s = 0.0f;
+    if (yaw_online)
+    {
+        taskENTER_CRITICAL();
+        const float total_angle = head_yaw_motor->measure.total_angle;
+        const float speed_aps = head_yaw_motor->measure.speed_aps;
+        taskEXIT_CRITICAL();
+        if (!vision_yaw_zero_valid && isfinite(total_angle))
+        {
+            vision_yaw_zero_deg = total_angle;
+            vision_yaw_zero_valid = 1u;
+        }
+        if (vision_yaw_zero_valid && isfinite(total_angle))
+            yaw_rad = remainderf((total_angle - vision_yaw_zero_deg) * DEGREE_2_RAD, 6.283185307f);
+        if (isfinite(speed_aps))
+            yaw_rate_rad_s = ClampFloat(speed_aps * DEGREE_2_RAD, -90.0f, 90.0f);
+    }
+
+    float pitch_rad = 0.0f;
+    float pitch_rate_rad_s = 0.0f;
+    SentryPitchStatus_s pstat;
+    SentryPitchGetStatus(&pstat);
+    if (pitch_avail && pstat.feedback_count > 0u && isfinite(pstat.position_rad))
+    {
+        pitch_rad = ClampFloat((pstat.position_rad - SENTRY_PITCH_DM_ZERO_RAD) * SENTRY_PITCH_DM_UP_SIGN,
+                               -1.5f, 1.5f);
+        if (isfinite(pstat.velocity_rad_s))
+            pitch_rate_rad_s = ClampFloat(pstat.velocity_rad_s * SENTRY_PITCH_DM_UP_SIGN, -90.0f, 90.0f);
+    }
+
+    const float cz = cosf(yaw_rad * 0.5f);
+    const float sz = sinf(yaw_rad * 0.5f);
+    const float cx = cosf(pitch_rad * 0.5f);
+    const float sx = sinf(pitch_rad * 0.5f);
+
+    f->timestamp_ms = now_ms;
+    f->capabilities = SENTRY_VISION_ATTITUDE | SENTRY_VISION_PIECE_SPEED;
+    if (yaw_online)
+        f->capabilities |= SENTRY_VISION_YAW;
+    if (pitch_avail)
+        f->capabilities |= SENTRY_VISION_PITCH;
+    f->armed = 1u;
+    f->work_mode = 1u;
+    f->quaternion[0] = cz * cx;
+    f->quaternion[1] = cz * sx;
+    f->quaternion[2] = sz * sx;
+    f->quaternion[3] = sz * cx;
+    f->yaw = yaw_rad;
+    f->pitch = pitch_rad;
+    f->roll = 0.0f;
+    f->yaw_rate = yaw_rate_rad_s;
+    f->pitch_rate = pitch_rate_rad_s;
+    f->piece_speed = 25.0f;
+    f->piece_count = 0u;
+    return 1u;
+}
+
 static void UpdateVisionLink(uint32_t now_ms, uint8_t manual)
 {
     SentryVisionFeedback_s sample = {0};
     if (!SentryVisionReadFeedback(&sample))
         memset(&sample, 0, sizeof(sample));
-    /* Only guarded yaw exists here; pitch/feeding are not initialized. */
-    sample.capabilities &= (SENTRY_VISION_YAW | SENTRY_VISION_ATTITUDE |
+    /* Guarded yaw + DaMiao pitch; firing/feeding remains permanently masked off. */
+    sample.capabilities &= (SENTRY_VISION_YAW | SENTRY_VISION_PITCH | SENTRY_VISION_ATTITUDE |
                             SENTRY_VISION_PIECE_SPEED | SENTRY_VISION_PIECE_COUNT);
     if (!HeadMotorOnline(head_yaw_motor))
         sample.capabilities &= (uint8_t)~SENTRY_VISION_YAW;
+    if (!SentryPitchAvailable())
+        sample.capabilities &= (uint8_t)~SENTRY_VISION_PITCH;
     vision_feedback = sample;
     uint8_t frame[SENTRY_VISION_COMMAND_SIZE];
     uint32_t received_ms = 0u;
@@ -1138,66 +1283,37 @@ static void SlewMotionCommand(uint32_t now_ms,
         CHASSIS_STEER_NAV2_MAX_ANGULAR_ACCEL_MRAD_S2 * dt_s);
 }
 
-static void CalculateSwerveTargets(float vx_mm_s, float vy_mm_s, float wz_mrad_s)
+static bool CalculateSwerveTargets(float vx_mm_s, float vy_mm_s, float wz_mrad_s)
 {
-    float wheel_speed_mm_s[SENTRY_STEER_NAV2_MOTOR_COUNT];
-    float wheel_angle_rad[SENTRY_STEER_NAV2_MOTOR_COUNT];
-    float max_wheel_rpm = 0.0f;
-    const float translation_speed = sqrtf(vx_mm_s * vx_mm_s + vy_mm_s * vy_mm_s);
-    const float wz_rad_s = ClampFloat(
-        wz_mrad_s,
-        -CHASSIS_STEER_NAV2_MAX_ANGULAR_MRAD_S,
-        CHASSIS_STEER_NAV2_MAX_ANGULAR_MRAD_S) * 0.001f;
+    const SentrySwerveLimits_s limits = {
+        .rpm_per_mm_s = 60.0f * REDUCTION_RATIO_WHEEL / (PI2 * RADIUS_WHEEL),
+        .max_rpm = CHASSIS_STEER_NAV2_MAX_DRIVE_RPM,
+        .world_frame = (command_flags & NAV2_COMMAND_WORLD_FRAME_FLAG) != 0,
+        .spin_priority = (command_flags & NAV2_COMMAND_SPIN_PRIORITY_FLAG) != 0,
+        .yaw_rad = yaw_rad,
+        .phase_lead_s = SENTRY_STEER_NAV2_PHASE_LEAD_S,
+    };
+    const SentrySwerveTwist_s command = {vx_mm_s, vy_mm_s, wz_mrad_s * 0.001f};
+    float steering[SENTRY_STEER_NAV2_MOTOR_COUNT];
+    for (size_t i = 0; i < SENTRY_STEER_NAV2_MOTOR_COUNT; ++i)
+        steering[i] = -steer_direction_sign[i] * WrapEcdDelta(
+            (int32_t)steer_motors[i]->measure.ecd - steer_zero_ecd[i]) * (PI2 / DJI_ECD_FULL_RANGE);
 
-    if (translation_speed > CHASSIS_STEER_NAV2_MAX_TRANSLATION_MM_S)
-    {
-        const float scale = CHASSIS_STEER_NAV2_MAX_TRANSLATION_MM_S / translation_speed;
-        vx_mm_s *= scale;
-        vy_mm_s *= scale;
-    }
+    SentrySwerveTargets_s targets;
+    if (!SentrySwerveInverseKinematics(command, &limits, steering, &targets))
+        return false;
 
-    for (uint8_t i = 0u; i < SENTRY_STEER_NAV2_MOTOR_COUNT; ++i)
-    {
-        float module_vx = vx_mm_s - wz_rad_s * module_y_mm[i];
-        const float module_vy_left = vy_mm_s + wz_rad_s * module_x_mm[i];
-        float module_vy_right = -module_vy_left;
-
-        /* Recaptured zeros are ~90 deg from the previous set, so the same
-         * ICR diamond is scheme 2 in the chassis. Rotate yaw-only velocity
-         * +90 deg to restore the previous scheme-1 spin (wheels tangent, the
-         * wheel lines form a square). W/A/S/D keep the new mechanical forward.
-         * From the original NUC tree (92423df); the 2026-11-21 merge dropped
-         * it, which turned Q/E into a "+" of radial wheels. Translation plus
-         * rotation still uses the unrotated math. */
-        if (translation_speed < CHASSIS_STEER_NAV2_STOP_TRANSLATION_MM_S)
-        {
-            const float vx_rot = -module_vy_right;
-            const float vy_rot = module_vx;
-            module_vx = vx_rot;
-            module_vy_right = vy_rot;
-        }
-
-        wheel_speed_mm_s[i] = sqrtf(module_vx * module_vx +
-                                    module_vy_right * module_vy_right);
-        wheel_angle_rad[i] = atan2f(module_vy_right, module_vx);
-        drive_target_rpm[i] = wheel_speed_mm_s[i] * 60.0f * REDUCTION_RATIO_WHEEL /
-                              (2.0f * PI * RADIUS_WHEEL);
-        if (drive_target_rpm[i] > max_wheel_rpm)
-            max_wheel_rpm = drive_target_rpm[i];
-    }
-
-    if (max_wheel_rpm > CHASSIS_STEER_NAV2_MAX_DRIVE_RPM)
-    {
-        const float scale = CHASSIS_STEER_NAV2_MAX_DRIVE_RPM / max_wheel_rpm;
-        for (uint8_t i = 0u; i < SENTRY_STEER_NAV2_MOTOR_COUNT; ++i)
-            drive_target_rpm[i] *= scale;
-    }
-
+    taskENTER_CRITICAL();
+    memcpy(power_settings.spin_fraction, targets.spin_fraction, sizeof(targets.spin_fraction));
+    taskEXIT_CRITICAL();
+    float min_alignment = 1.0f;
     for (uint8_t i = 0u; i < SENTRY_STEER_NAV2_MOTOR_COUNT; ++i)
     {
         const uint8_t wheel_mask = (uint8_t)(1u << i);
-
-        if (wheel_speed_mm_s[i] < CHASSIS_STEER_NAV2_DIRECTION_HOLD_MM_S)
+        const float x = targets.wheels[i].vx_mm_s, y = targets.wheels[i].vy_mm_s;
+        const float speed = sqrtf(x * x + y * y);
+        drive_target_rpm[i] = targets.rpm[i];
+        if (speed < CHASSIS_STEER_NAV2_DIRECTION_HOLD_MM_S)
         {
             drive_target_rpm[i] = 0.0f;
             if ((steer_target_valid_bitmap & wheel_mask) == 0u)
@@ -1209,8 +1325,9 @@ static void CalculateSwerveTargets(float vx_mm_s, float vy_mm_s, float wz_mrad_s
             continue;
         }
 
+        min_alignment = fminf(min_alignment, targets.rpm[i] / (speed * limits.rpm_per_mm_s));
         const int32_t direction_offset_ecd =
-            (int32_t)lroundf(wheel_angle_rad[i] * (float)DJI_ECD_FULL_RANGE /
+            (int32_t)lroundf(atan2f(-y, x) * (float)DJI_ECD_FULL_RANGE /
                              (2.0f * PI));
         uint16_t target_ecd = WrapEcdTarget(
             (int32_t)steer_zero_ecd[i] +
@@ -1247,18 +1364,8 @@ static void CalculateSwerveTargets(float vx_mm_s, float vy_mm_s, float wz_mrad_s
         sentry_steer_nav2_state.target_ecd[i] = target_ecd;
         steer_target_valid_bitmap |= wheel_mask;
     }
-}
-
-static float AlignmentDriveScale(int16_t abs_error_ecd)
-{
-    if (abs_error_ecd >= CHASSIS_STEER_NAV2_DRIVE_START_ALIGNMENT_ECD)
-        return 0.0f;
-    if (abs_error_ecd <= CHASSIS_STEER_NAV2_DRIVE_FULL_ALIGNMENT_ECD)
-        return 1.0f;
-
-    return (float)(CHASSIS_STEER_NAV2_DRIVE_START_ALIGNMENT_ECD - abs_error_ecd) /
-           (float)(CHASSIS_STEER_NAV2_DRIVE_START_ALIGNMENT_ECD -
-                   CHASSIS_STEER_NAV2_DRIVE_FULL_ALIGNMENT_ECD);
+    drive_common_scale_permille = (uint16_t)lroundf(min_alignment * 1000.0f);
+    return true;
 }
 
 static float SteerCurrentLimit(int16_t abs_error_ecd)
@@ -1280,8 +1387,6 @@ static float SteerCurrentLimit(int16_t abs_error_ecd)
 static uint8_t ApplySwerveTargets(void)
 {
     uint8_t aligned_bitmap = 0u;
-    uint8_t active_drive_bitmap = 0u;
-    float common_drive_scale = 1.0f;
 
     for (uint8_t i = 0u; i < SENTRY_STEER_NAV2_MOTOR_COUNT; ++i)
     {
@@ -1299,34 +1404,15 @@ static uint8_t ApplySwerveTargets(void)
 
         const uint8_t wheel_mask = (uint8_t)(1u << i);
 
-        if (fabsf(drive_target_rpm[i]) < 0.5f)
-        {
-            aligned_bitmap |= wheel_mask;
-            continue;
-        }
-
-        active_drive_bitmap |= wheel_mask;
         if (abs_error_ecd <= CHASSIS_STEER_NAV2_DRIVE_FULL_ALIGNMENT_ECD)
-            aligned_bitmap |= (uint8_t)(1u << i);
+            aligned_bitmap |= wheel_mask;
 
-        const float wheel_alignment_scale = AlignmentDriveScale(abs_error_ecd);
-        if (wheel_alignment_scale < common_drive_scale)
-            common_drive_scale = wheel_alignment_scale;
-    }
-
-    if (active_drive_bitmap == 0u)
-        common_drive_scale = 0.0f;
-    drive_common_scale_permille =
-        (uint16_t)lroundf(common_drive_scale * 1000.0f);
-
-    for (uint8_t i = 0u; i < SENTRY_STEER_NAV2_MOTOR_COUNT; ++i)
-    {
-        applied_drive_target_rpm[i] = drive_target_rpm[i] * common_drive_scale;
+        applied_drive_target_rpm[i] = drive_target_rpm[i];
         sentry_steer_nav2_state.drive_target_rpm[i] =
             (int16_t)lroundf(applied_drive_target_rpm[i]);
         const float drive_target = applied_drive_target_rpm[i] * RPM_2_ANGLE_PER_SEC;
         DJIMotorSetRef(drive_motors[i], drive_target);
-        if (common_drive_scale > 0.0f)
+        if (fabsf(drive_target_rpm[i]) >= 0.5f)
             DJIMotorEnable(drive_motors[i]);
         else
             DJIMotorStop(drive_motors[i]);
@@ -1398,10 +1484,9 @@ static void EncodeHealthFrame(uint8_t *f)
 
 static void SendTelemetry(uint32_t now_ms, uint8_t command_fresh)
 {
-    /* Two CRC-protected 29-byte frames fit in one USB FS packet. The original
-       chassis frame stays compatible; type 0x82 adds both yaw limits and
-       motion diagnostics without repurposing its already-full status byte. */
-    static uint8_t frame[3u * NAV2_TELEMETRY_FRAME_SIZE + SENTRY_VISION_TELEMETRY_SIZE + SENTRY_VISION_STATUS_SIZE];
+    static uint8_t frame[3u * NAV2_TELEMETRY_FRAME_SIZE + REFEREE_TELEMETRY_SIZE +
+                         SENTRY_VISION_TELEMETRY_SIZE + SENTRY_VISION_STATUS_SIZE];
+    _Static_assert(sizeof(frame) == 171 && sizeof(frame) <= 2048, "USB telemetry batch size");
     uint8_t status = NAV2_STATUS_HEAD_YAW_FEEDBACK_SUPPORTED;
     uint8_t transmit_result;
 
@@ -1487,9 +1572,12 @@ static void SendTelemetry(uint32_t now_ms, uint8_t command_fresh)
 
     EncodeHealthFrame(&frame[2u * NAV2_TELEMETRY_FRAME_SIZE]);
 
-    SentryVisionEncodeTelemetry(&vision_state, &vision_feedback, &frame[3u * NAV2_TELEMETRY_FRAME_SIZE]);
+    uint8_t *ref_frame = frame + 3u * NAV2_TELEMETRY_FRAME_SIZE;
+    telemetry.power_limit_active = power_limited;
+    SentryEncodeRefereeFrame(ref_frame, telemetry_sequence, &telemetry);
+    SentryVisionEncodeTelemetry(&vision_state, &vision_feedback, ref_frame + REFEREE_TELEMETRY_SIZE);
     SentryVisionEncodeStatus(&vision_state, &vision_feedback,
-                             &frame[3u * NAV2_TELEMETRY_FRAME_SIZE + SENTRY_VISION_TELEMETRY_SIZE]);
+                             ref_frame + REFEREE_TELEMETRY_SIZE + SENTRY_VISION_TELEMETRY_SIZE);
 
     /* Set the flag before submission so an immediate completion interrupt
        cannot race with the task and leave a false pending state behind. */
@@ -1670,6 +1758,14 @@ void SentrySteerNav2Init(void)
 
     _Static_assert(sizeof(SentrySteerNav2Telemetry_s) <= 255u,
                    "Swerve dashboard topic exceeds message-center limit");
+#if SENTRY_STEER_NAV2_INS_ENABLED
+    yaw_sub = SubRegister("swerve_ins_yaw_deg", sizeof(float));
+#endif
+#if SENTRY_STEER_NAV2_REFEREE_ENABLED
+    referee = RefereeInit(&huart6);
+    if (!referee)
+        LOGERROR("[steer-nav2] referee unavailable");
+#endif
     dashboard_pub = PubRegister("sentry_steer_feed", sizeof(SentrySteerNav2Telemetry_s));
 
     for (uint8_t i = 0u; i < SENTRY_STEER_NAV2_MOTOR_COUNT; ++i)
@@ -1697,7 +1793,7 @@ void SentrySteerNav2Init(void)
         LOGINFO("[steer-nav2] head yaw registered id=%u",
                 (unsigned int)SENTRY_HEAD_YAW_MOTOR_ID);
     }
-    DJIMotorRegisterPreCurrentHook(LimitHeadYawOutput);
+    DJIMotorRegisterPreCurrentHook(LimitMotorOutputs);
     LOGINFO("[steer-nav2] head yaw edges R=%u L=%u guards=%u/%u sign=%d",
             (unsigned int)SENTRY_HEAD_YAW_RIGHT_LIMIT_ECD,
             (unsigned int)SENTRY_HEAD_YAW_LEFT_LIMIT_ECD,
@@ -1808,6 +1904,105 @@ void SentrySteerNav2Init(void)
     LOGINFO("[steer-nav2] waiting for motor feedback and USB velocity commands");
 }
 
+static void UpdateChassisSensors(uint32_t now_ms)
+{
+#if SENTRY_STEER_NAV2_INS_ENABLED
+    static uint32_t last_yaw_ms;
+    static SentryGyroWatchdog_s watchdog;
+    float degrees, gyro[3];
+    taskENTER_CRITICAL();
+    const uint8_t updated = SubGetMessage(yaw_sub, &degrees);
+    memcpy(gyro, INS_GetGyro(), sizeof(gyro));
+    taskEXIT_CRITICAL();
+    const bool fresh = SentryGyroFresh(&watchdog, gyro, now_ms, SENTRY_STEER_NAV2_INS_TIMEOUT_MS);
+    if (updated && isfinite(degrees) && fresh)
+    {
+        last_yaw_ms = now_ms;
+        telemetry.ins_online = 1;
+        degrees = remainderf(degrees, 360.0f);
+        yaw_rad = degrees * DEGREE_2_RAD;
+        telemetry.mcu_yaw_cdeg = (int16_t)lroundf(degrees * 100.0f);
+    }
+    else if (!fresh || updated || now_ms - last_yaw_ms > SENTRY_STEER_NAV2_INS_TIMEOUT_MS)
+    {
+        telemetry.ins_online = 0;
+        telemetry.mcu_yaw_cdeg = 0;
+        yaw_rad = 0;
+    }
+#endif
+    float limit = SENTRY_STEER_NAV2_OFFLINE_BUDGET_W, buffer = 40;
+    bool boost = false;
+#if SENTRY_STEER_NAV2_REFEREE_ENABLED
+    SentryFeedReferee_s feed_ref = {0};
+    if (referee)
+    {
+        static uint8_t last_power, last_state;
+        static uint32_t power_ms, state_ms;
+        static bool power_fresh, state_fresh;
+        taskENTER_CRITICAL();
+        const ext_game_state_t game = referee->GameState;
+        const ext_game_robot_state_t state = referee->GameRobotState;
+        const ext_power_heat_data_t data = referee->PowerHeatData;
+        const ext_feed_data_t feed_data = referee->FeedData;
+        const uint8_t online = RefereeIsOnline();
+        const uint8_t power_seq = referee->power_counter, state_seq = referee->state_counter;
+        const uint8_t shot_seq = referee->feed_shot_counter;
+        telemetry.hurt_counter = referee->hurt_counter;
+        telemetry.hurt_event = referee->RobotHurt.armor_id | (referee->RobotHurt.hurt_type << 4);
+        taskEXIT_CRITICAL();
+        if (last_power != power_seq)
+        {
+            last_power = power_seq;
+            power_ms = now_ms;
+            power_fresh = true;
+        }
+        if (last_state != state_seq)
+        {
+            last_state = state_seq;
+            state_ms = now_ms;
+            state_fresh = true;
+        }
+        power_fresh &= online && now_ms - power_ms <= SENTRY_STEER_NAV2_POWER_TIMEOUT_MS;
+        state_fresh &= online && now_ms - state_ms <= SENTRY_STEER_NAV2_POWER_TIMEOUT_MS;
+        telemetry.referee_online = online && state_fresh && power_fresh;
+        telemetry.robot_id = state.robot_id;
+        telemetry.game_progress = game.game_progress;
+        telemetry.stage_remain_time_s = game.stage_remain_time;
+        telemetry.current_hp = state.current_HP;
+        telemetry.max_hp = state.maximum_HP;
+        telemetry.chassis_power_limit_w = state.chassis_power_limit;
+        telemetry.chassis_power_dw = isfinite(data.chassis_power) ?
+            (uint16_t)lroundf(ClampFloat(data.chassis_power * 10, 0, 65535)) : 0;
+        telemetry.buffer_energy_j = data.buffer_energy > 255 ? 255 : (uint8_t)data.buffer_energy;
+        telemetry.barrel_heat = data.feed_17mm_1_barrel_heat > data.feed_17mm_2_barrel_heat ?
+            data.feed_17mm_1_barrel_heat : data.feed_17mm_2_barrel_heat;
+        telemetry.barrel_heat_limit = state.feed_barrel_heat_limit;
+        feed_ref.referee_online = telemetry.referee_online;
+        feed_ref.state_online = (online && state_fresh) ? 1u : 0u;
+        feed_ref.match_active = (game.game_progress == 4u) ? 1u : 0u;
+        feed_ref.pmm_feed_power_on = state.power_management_feed_output ? 1u : 0u;
+        feed_ref.power_counter = power_seq;
+        feed_ref.shot_counter = shot_seq;
+        feed_ref.barrel_heat = telemetry.barrel_heat;
+        feed_ref.barrel_heat_limit = state.feed_barrel_heat_limit;
+        feed_ref.cooling_value = state.feed_barrel_cooling_value;
+        feed_ref.bullet_speed = feed_data.piece_speed;
+        boost = SentryBoostAllowed(command_flags, telemetry.referee_online);
+        if (telemetry.referee_online)
+        {
+            limit = state.chassis_power_limit;
+            buffer = data.buffer_energy;
+        }
+    }
+    SentryFeedSetReferee(now_ms, &feed_ref);
+#endif
+    taskENTER_CRITICAL();
+    power_settings.limit_w = limit;
+    power_settings.buffer_j = buffer;
+    power_settings.boost = boost;
+    taskEXIT_CRITICAL();
+}
+
 void SentrySteerNav2Task(void)
 {
     /* Deadlines must use the RTOS clock: debug attachment and DWT rollover
@@ -1822,27 +2017,8 @@ void SentrySteerNav2Task(void)
     float wz_mrad_s;
 
     UpdateManualHead(now_ms);
-    taskENTER_CRITICAL();
-    if (handled_feed_sequence != rx_feed_sequence)
-    {
-        handled_feed_sequence = rx_feed_sequence;
-        const uint8_t ff = rx_feed_flags;
-        const uint8_t feed_en = (ff & FEED_FLAG_ENABLE) != 0u ? 1u : 0u;
-        const uint8_t feed_mode = (uint8_t)((ff >> 1) & 0x03u);
-        const uint8_t rollers_on = (ff & FEED_FLAG_ROLLERS_ON) != 0u ? 1u : 0u;
-        const uint8_t feed_step = rx_feed_step_request;
-        const float feed_irpm = (float)rx_feed_indexer_rpm_x10 * 0.1f;
-        const float feed_rrpm = (float)rx_feed_roller_rpm;
-        taskEXIT_CRITICAL();
-        SentryFeedSetUsbCommand(now_ms, feed_en, feed_mode, feed_step, rollers_on,
-                                feed_irpm, feed_rrpm);
-    }
-    else
-    {
-        taskEXIT_CRITICAL();
-    }
-    SentryFeedTask(now_ms);
 
+    taskENTER_CRITICAL();
     if (handled_rx_sequence != rx_sequence)
     {
         handled_rx_sequence = rx_sequence;
@@ -1852,9 +2028,61 @@ void SentrySteerNav2Task(void)
 
     command_fresh = command_seen &&
                     (now_ms - last_command_ms) <= CHASSIS_STEER_NAV2_COMMAND_TIMEOUT_MS;
-    vx_mm_s = command_fresh && rx_enable ? (float)rx_vx_mm_s : 0.0f;
-    vy_mm_s = command_fresh && rx_enable ? (float)rx_vy_mm_s : 0.0f;
-    wz_mrad_s = command_fresh && rx_enable ? (float)rx_wz_mrad_s : 0.0f;
+    const uint8_t previous_flags = command_flags;
+    command_flags = command_fresh ? rx_flags : 0;
+    vx_mm_s = rx_vx_mm_s;
+    vy_mm_s = rx_vy_mm_s;
+    wz_mrad_s = rx_wz_mrad_s;
+    taskEXIT_CRITICAL();
+
+    /* Refresh INS and referee power/heat BEFORE feed task consumes them. */
+    UpdateChassisSensors(now_ms);
+
+    taskENTER_CRITICAL();
+    if (handled_feed_sequence != rx_feed_sequence || rx_feed_disable_seen != 0u)
+    {
+        handled_feed_sequence = rx_feed_sequence;
+        const uint8_t ff = rx_feed_flags;
+        const uint8_t feed_en = (ff & FEED_FLAG_ENABLE) != 0u ? 1u : 0u;
+        const uint8_t feed_mode = (uint8_t)((ff >> 1) & 0x03u);
+        const uint8_t rollers_on = (ff & FEED_FLAG_ROLLERS_ON) != 0u ? 1u : 0u;
+        const uint8_t clear_fault = (ff & FEED_FLAG_CLEAR_FAULT) != 0u ? 1u : 0u;
+        const uint8_t disable_seen = rx_feed_disable_seen;
+        rx_feed_disable_seen = 0u;
+        const uint32_t feed_rx_ms = rx_feed_ms;
+        const uint8_t feed_step = rx_feed_step_request;
+        const float feed_irpm = (float)rx_feed_indexer_rpm_x10 * 0.1f;
+        const float feed_rrpm = (float)rx_feed_roller_rpm;
+        taskEXIT_CRITICAL();
+        SentryFeedSetUsbCommandEx(feed_rx_ms, feed_en, feed_mode, feed_step, rollers_on,
+                                  clear_fault, disable_seen, feed_irpm, feed_rrpm);
+    }
+    else
+    {
+        taskEXIT_CRITICAL();
+    }
+    SentryFeedTask(now_ms);
+    const bool enabled = (command_flags & NAV2_COMMAND_ENABLE_FLAG) != 0;
+    /* Never reinterpret an INS-frame velocity as a body command. */
+    if ((command_flags & NAV2_COMMAND_WORLD_FRAME_FLAG) && !telemetry.ins_online)
+        vx_mm_s = vy_mm_s = wz_mrad_s = 0;
+    if ((previous_flags ^ command_flags) & NAV2_COMMAND_WORLD_FRAME_FLAG)
+    {
+        const float angle = yaw_rad + slewed_wz_mrad_s * 0.001f * SENTRY_STEER_NAV2_PHASE_LEAD_S;
+        const SentrySwerveTwist_s ramp = SentrySwerveRotate(
+            (SentrySwerveTwist_s){slewed_vx_mm_s, slewed_vy_mm_s, 0},
+            (command_flags & NAV2_COMMAND_WORLD_FRAME_FLAG) ? angle : -angle);
+        slewed_vx_mm_s = ramp.vx_mm_s;
+        slewed_vy_mm_s = ramp.vy_mm_s;
+    }
+    const float speed = sqrtf(vx_mm_s * vx_mm_s + vy_mm_s * vy_mm_s);
+    if (speed > CHASSIS_STEER_NAV2_MAX_TRANSLATION_MM_S)
+    {
+        vx_mm_s *= CHASSIS_STEER_NAV2_MAX_TRANSLATION_MM_S / speed;
+        vy_mm_s *= CHASSIS_STEER_NAV2_MAX_TRANSLATION_MM_S / speed;
+    }
+    wz_mrad_s = ClampFloat(wz_mrad_s, -CHASSIS_STEER_NAV2_MAX_ANGULAR_MRAD_S,
+                          CHASSIS_STEER_NAV2_MAX_ANGULAR_MRAD_S);
 
     sentry_steer_nav2_state.steer_online_bitmap = steer_online;
     sentry_steer_nav2_state.drive_online_bitmap = drive_online;
@@ -1879,11 +2107,9 @@ void SentrySteerNav2Task(void)
         online_timer_started = 1u;
     }
 
-    if (!command_fresh || !rx_enable ||
-        (now_ms - online_stable_start_ms) < CHASSIS_STEER_KEYBOARD_ONLINE_STABLE_MS)
+    if ((now_ms - online_stable_start_ms) < CHASSIS_STEER_KEYBOARD_ONLINE_STABLE_MS)
     {
-        chassis_state = (!command_fresh || !rx_enable) ? NAV2_CHASSIS_NO_COMMAND
-                                                       : NAV2_CHASSIS_STABILIZING;
+        chassis_state = NAV2_CHASSIS_STABILIZING;
         DisableAllMotors();
         sentry_steer_nav2_state.aligned_bitmap = 0u;
         LEDSetStatus(LED_STATUS_BLUE_ON);
@@ -1893,10 +2119,11 @@ void SentrySteerNav2Task(void)
         return;
     }
 
-    if (!IsMotionCommand(vx_mm_s, vy_mm_s, wz_mrad_s))
+    if (!enabled || drive_brake.disable_pending || !IsMotionCommand(vx_mm_s, vy_mm_s, wz_mrad_s))
     {
-        chassis_state = NAV2_CHASSIS_HOLDING;
-        HoldZeroMotion(now_ms);
+        chassis_state = !enabled || drive_brake.disable_pending ?
+            NAV2_CHASSIS_NO_COMMAND : NAV2_CHASSIS_HOLDING;
+        HoldZeroMotion(now_ms, enabled);
         LEDSetStatus(LED_STATUS_BLUE_ON);
         SendTelemetry(now_ms, command_fresh);
         LogNav2State(now_ms, command_fresh);
@@ -1906,12 +2133,17 @@ void SentrySteerNav2Task(void)
 
     chassis_state = NAV2_CHASSIS_MOVING;
     PrepareClosedLoop();
-    CancelDriveBrake();
+    drive_brake = (SentryDriveBrake_s){0};
     SlewMotionCommand(now_ms, vx_mm_s, vy_mm_s, wz_mrad_s);
     sentry_steer_nav2_state.command_vx_mm_s = (int16_t)lroundf(slewed_vx_mm_s);
     sentry_steer_nav2_state.command_vy_mm_s = (int16_t)lroundf(slewed_vy_mm_s);
     sentry_steer_nav2_state.command_wz_mrad_s = (int16_t)lroundf(slewed_wz_mrad_s);
-    CalculateSwerveTargets(slewed_vx_mm_s, slewed_vy_mm_s, slewed_wz_mrad_s);
+    if (!CalculateSwerveTargets(slewed_vx_mm_s, slewed_vy_mm_s, slewed_wz_mrad_s))
+    {
+        DisableAllMotors();
+        LOGERROR("[steer-nav2] invalid swerve targets");
+        return;
+    }
     sentry_steer_nav2_state.aligned_bitmap = ApplySwerveTargets();
     sentry_steer_nav2_state.control_enabled = 1u;
     control_mode = STEER_NAV2_CONTROL_MOTION;

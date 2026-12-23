@@ -42,12 +42,21 @@ class NavigationGuard(Node):
         cmd_vel_in = str(
             self.declare_parameter('cmd_vel_in_topic', '/cmd_vel_nav_smoothed').value
         )
-        self._freshness = {'odometry': (0, 0.0), 'scan': (0, 0.0)}
-        if self.declare_parameter('require_dual_lidar', False).value:
+        raw_cmd_topic = str(
+            self.declare_parameter('raw_cmd_vel_topic', '/cmd_vel_nav').value
+        )
+        self._raw_cmd_timeout_s = float(
+            self.declare_parameter('raw_cmd_timeout_s', 0.15).value
+        )
+        self._check_raw_cmd = bool(raw_cmd_topic) and raw_cmd_topic != cmd_vel_in
+        self._last_raw_cmd_at = 0.0
+        require_dual = bool(self.declare_parameter('require_dual_lidar', False).value)
+        self._freshness = {'odometry': (0, 0.0)} if require_dual else {'odometry': (0, 0.0), 'scan': (0, 0.0)}
+        if require_dual:
             dual_topics = (
-                ('/lidar/points_fused', '/lidar/points_primary')
+                ('/lidar/points_fused', '/lidar/points_primary', '/perception/non_ground')
                 if allow_fallback
-                else ('/lidar/points_fused', '/lidar/points_primary', '/lidar/points_secondary')
+                else ('/lidar/points_fused', '/lidar/points_primary', '/lidar/points_secondary', '/perception/non_ground')
             )
             for topic in dual_topics:
                 self._freshness[topic] = (0, 0.0)
@@ -64,6 +73,8 @@ class NavigationGuard(Node):
         self._pending_cancel = set()
         self._cancel_attempts = {name: 0 for name in NAVIGATION_ACTIONS}
         self._cancel_requests = {}
+        self._cancel_request_started = {}
+        self._cancel_request_timeout_s = 2.0
         self._canceling = {name: set() for name in NAVIGATION_ACTIONS}
         for name in NAVIGATION_ACTIONS:
             self.create_subscription(
@@ -74,17 +85,20 @@ class NavigationGuard(Node):
         self.create_subscription(
             Bool, '/navigation_manual_override', self._on_manual, persistent_state,
         )
-        # Keep VOLATILE durability so both VOLATILE publishers (CLI / tests) and
-        # TRANSIENT_LOCAL publishers (operator) are guaranteed to match.
+        # Subscribe with BOTH VOLATILE (CLI/tests) and TRANSIENT_LOCAL (late-joiner latched operator E-Stop).
         self.create_subscription(Bool, '/emergency_stop', self._on_stop, 10)
+        self.create_subscription(Bool, '/emergency_stop', self._on_stop, persistent_state)
         self.create_subscription(
             Odometry, '/odom', lambda msg: self._observe('odometry', msg.header.stamp),
             qos_profile_sensor_data,
         )
-        self.create_subscription(
-            LaserScan, '/scan', lambda msg: self._observe('scan', msg.header.stamp),
-            qos_profile_sensor_data,
-        )
+        if not require_dual:
+            self.create_subscription(
+                LaserScan, '/scan', lambda msg: self._observe('scan', msg.header.stamp),
+                qos_profile_sensor_data,
+            )
+        if self._check_raw_cmd:
+            self.create_subscription(Twist, raw_cmd_topic, self._on_raw_velocity, 1)
         self.create_subscription(Twist, cmd_vel_in, self._on_velocity, 1)
         self.create_timer(0.05, self._check_motion, clock=Clock(clock_type=ClockType.STEADY_TIME))
         self.create_timer(0.5, self._cancel_goals, clock=Clock(clock_type=ClockType.STEADY_TIME))
@@ -93,6 +107,9 @@ class NavigationGuard(Node):
             f'monitored={sorted(self._freshness.keys())}, '
             f'single_lidar_fallback={allow_fallback}'
         )
+
+    def _on_raw_velocity(self, _message):
+        self._last_raw_cmd_at = time.monotonic()
 
     def _observe(self, name, stamp):
         stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
@@ -121,6 +138,12 @@ class NavigationGuard(Node):
         if not self._has_executing_goal():
             return 'no executing navigation goal'
         now = time.monotonic()
+        # Catch controller_server hangs BEFORE velocity_smoother finishes coasting (Codex P0-3!).
+        if self._check_raw_cmd and (
+            self._last_raw_cmd_at <= 0.0 or (now - self._last_raw_cmd_at) > self._raw_cmd_timeout_s
+        ):
+            age_ms = (now - self._last_raw_cmd_at) * 1000.0 if self._last_raw_cmd_at > 0.0 else -1.0
+            return f'raw /cmd_vel_nav stale (age={age_ms:.0f}ms > {self._raw_cmd_timeout_s * 1000.0:.0f}ms)'
         ros_now = self.get_clock().now().nanoseconds
         for name, (stamp, received) in self._freshness.items():
             if received <= 0.0:
@@ -198,9 +221,15 @@ class NavigationGuard(Node):
         states = {bytes(goal.goal_info.goal_id.uuid): goal.status for goal in message.status_list}
         previous_states = self._goal_states[name]
         self._goal_states[name] = states
-        finished = {goal for goal, state in states.items() if state in TERMINAL_GOAL_STATES}
-        self._canceling[name].difference_update(finished)
-        if not any(state in ACTIVE_GOAL_STATES for state in states.values()):
+        # Intersect with still-live (active or canceling) UUIDs so goals pruned from status_list
+        # never leave stale UUIDs wedging _canceling or _interrupted_goals forever!
+        still_live = {
+            goal for goal, state in states.items()
+            if state in ACTIVE_GOAL_STATES or state == GoalStatus.STATUS_CANCELING
+        }
+        self._canceling[name].intersection_update(still_live)
+        self._interrupted_goals[name].intersection_update(still_live)
+        if not still_live:
             self._pending_cancel.discard(name)
             self._canceling[name].clear()
         if self._manual_override or self._emergency_stop:
@@ -211,16 +240,36 @@ class NavigationGuard(Node):
                    for goal, state in states.items()):
                 self._pending_cancel.add(name)
                 self._cancel_attempts[name] = 0
-        self._interrupted_goals[name].difference_update(finished)
 
     def _cancel_goals(self):
+        now = time.monotonic()
         for name in list(self._pending_cancel):
-            if not any(state in ACTIVE_GOAL_STATES for state in self._goal_states[name].values()):
+            # Cancel ONLY goals explicitly marked in _interrupted_goals so a delayed retry can
+            # never kill a newly accepted goal after takeover cleared (Codex P1!).
+            active_ids = [
+                goal_id for goal_id, state in self._goal_states[name].items()
+                if state in ACTIVE_GOAL_STATES
+                and goal_id in self._interrupted_goals[name]
+                and goal_id not in self._canceling[name]
+            ]
+            if not active_ids:
                 self._pending_cancel.discard(name)
                 continue
             client = self._cancel_clients[name]
             if name in self._cancel_requests:
-                continue
+                started = self._cancel_request_started.get(name, now)
+                if now - started < self._cancel_request_timeout_s:
+                    continue
+                self.get_logger().warning(
+                    f'{name} cancel request timed out after {self._cancel_request_timeout_s:.1f}s; retrying',
+                    throttle_duration_sec=2.0,
+                )
+                self._cancel_requests.pop(name, None)
+                self._cancel_request_started.pop(name, None)
+                self._cancel_attempts[name] += 1
+                if self._cancel_attempts[name] >= MAX_CANCEL_ATTEMPTS:
+                    self._pending_cancel.discard(name)
+                    continue
             if not client.service_is_ready():
                 self._cancel_attempts[name] += 1
                 if self._cancel_attempts[name] >= MAX_CANCEL_ATTEMPTS:
@@ -230,12 +279,24 @@ class NavigationGuard(Node):
                     )
                     self._pending_cancel.discard(name)
                 continue
-            future = client.call_async(CancelGoal.Request())
+            # Cancel a specific interrupted goal UUID rather than a blank wildcard request
+            # so a late cancel response can never kill a newly accepted goal (Codex P1!).
+            target_id = active_ids[0]
+            req = CancelGoal.Request()
+            req.goal_info.goal_id.uuid = list(target_id)
+            future = client.call_async(req)
             self._cancel_requests[name] = future
-            future.add_done_callback(lambda result, name=name: self._cancel_response(name, result))
+            self._cancel_request_started[name] = now
+            future.add_done_callback(
+                lambda result, name=name, fut=future: self._cancel_response(name, fut, result)
+            )
 
-    def _cancel_response(self, name, future):
-        self._cancel_requests.pop(name, None)
+    def _cancel_response(self, name, expected_future, future):
+        if self._cancel_requests.get(name) is expected_future:
+            self._cancel_requests.pop(name, None)
+            self._cancel_request_started.pop(name, None)
+        else:
+            return
         try:
             result = future.result()
         except Exception as error:
@@ -261,15 +322,18 @@ class NavigationGuard(Node):
             if self._cancel_attempts[name] >= MAX_CANCEL_ATTEMPTS:
                 self._pending_cancel.discard(name)
             return
-        self._pending_cancel.discard(name)
         for goal in result.goals_canceling:
             goal_id = bytes(goal.goal_id.uuid)
             if self._goal_states[name].get(goal_id) not in TERMINAL_GOAL_STATES:
                 self._interrupted_goals[name].add(goal_id)
                 self._canceling[name].add(goal_id)
-        if (self._manual_override or self._emergency_stop) and any(
-                state in ACTIVE_GOAL_STATES and goal_id not in self._canceling[name]
-                for goal_id, state in self._goal_states[name].items()):
+        remaining_uncanceled = any(
+            state in ACTIVE_GOAL_STATES and goal_id not in self._canceling[name]
+            for goal_id, state in self._goal_states[name].items()
+        )
+        if not remaining_uncanceled:
+            self._pending_cancel.discard(name)
+        elif self._manual_override or self._emergency_stop or not self._localized:
             self._pending_cancel.add(name)
 
 

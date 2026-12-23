@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.4
+
+- Expanded friction roller speed range to **1000–9000 RPM** (with continuous slider + `2.5k / 5k / 7k / 9k` quick presets and `40 RPM/LSB` `0x83` telemetry up to `10,200 RPM`) and raised C620 peak output to `15000` (`~18.3 A`) for full-power launch speed.
+- Added continuous **Fire Rate (`射频`)** slider **1–30 Hz** (`6–180` indexer output RPM) with `3 / 8 / 15 / 25 Hz` quick presets and live adjustment while firing.
+
 ## 0.3.3
 
 - Added dedicated **NYUSH Hikrobot Camera** Foxglove panel (`sentry-operator.NYUSH Hikrobot Camera`) with live JPEG stream rendering, aiming crosshair reticle, `Low 480p / Smooth 640p / HD 1280p` bandwidth presets, `Auto / Armor 3ms / Manual` exposure & gain controls, PNG snapshot export, and actionable USB/driver diagnostics.
