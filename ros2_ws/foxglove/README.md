@@ -1,12 +1,16 @@
-# Foxglove robot operator
+# Foxglove Robot Operator (`v0.3.4`)
 
-The NUC runs `foxglove_bridge` directly on loopback port `8766` alongside `sentry_operator.py` (workflow supervisor + direct low-latency teleop). The **NYUSH Sentry Console** (`0.3.0`) extension is a zero-scroll operator sidebar designed to sit beside Foxglove's native **3D** panel — subscribing to zero point-cloud or TF streams inside the extension while letting native WebGL render all LiDAR, costmap, plan, and goal markers.
+The NUC runs `foxglove_bridge` directly on loopback port `8766` alongside `sentry_operator.py` (workflow supervisor + direct low-latency teleop) and `hik_camera_node.py` (on-demand Hikrobot USB3 Vision preview).
+
+The **NYUSH Sentry Operator** (`0.3.4`) extension provides two docked panels:
+1. **NYUSH Sentry Console** — Zero-scroll operator sidebar sitting beside Foxglove's native **3D** panel (subscribes to zero PointCloud2/TF streams inside the extension). Features mission launch (`Navigation` / `Mapping` / `LiDAR preview`), direct low-latency teleop (`W A S D`, `Q/E` `1.5 rad/s` spin, `J/L` yaw with active lease hold, `I/K` pitch), continuous **Friction Roller RPM (`1000–9000 RPM`)** and **Fire Rate (`1–30 Hz`)** sliders + quick presets (`R/F/G/V` shortcuts), clickable hardware health drawer, pitch gauge, RTT logger workspace, and one-click `Stop`/`Resume`.
+2. **NYUSH Hikrobot Camera** — Live JPEG preview of the Hikrobot USB3 Vision camera (`2bdf:0001`) with `Low 480p / Smooth 640p / HD 1280p` profiles, `Auto / Armor 3ms / Manual` exposure & gain controls, aiming reticle, PNG snapshot export, and automatic USB ownership release when stopped so `nyush-rm-vision` can claim the camera cleanly.
 
 ## Install on the NUC
 
-Set up the [ROS 2 Humble robot workspace](../README.md). The NUC needs Bash, Just, `python3-venv`, and `ros-humble-foxglove-bridge` (v3.x with `client_topic_whitelist`, or set `FOXGLOVE_BRIDGE_PREFIX`).
+Set up the [ROS 2 Humble robot workspace](../README.md) and install udev rules (`ros2_ws/system/70-nyush-sentry.rules`, covering STM32 CDC, DFU, J-Link, and Hikrobot `2bdf` USB3 Vision) plus Aravis (`libaravis-0.8-0 gir1.2-aravis-0.8`) or `/opt/MVS` for the Hikrobot camera.
 
-For optional RTT WebSocket telemetry forwarding in `logger_feed.py`, install `websockets` into `.venv`. From the checkout, run `just foxglove` for a foreground session, or use the user systemd unit:
+From the checkout, run `just foxglove` for a foreground session, or install the user systemd unit:
 
 ```bash
 install -Dm644 ros2_ws/foxglove/nyush-foxglove.service \
@@ -20,19 +24,18 @@ Ensure CycloneDDS uses `ros2_ws/system/cyclonedds.xml` (`AllowMulticast=false`, 
 
 ## Connect
 
-1. Install `ros2_ws/foxglove/panel/nyushrobotics.sentry-operator-0.3.0.foxe` in Foxglove Desktop / Web.
-2. Import `ros2_ws/foxglove/nyush-sentry-console.foxglove-layout.json` (65% native 3D panel pre-wired to `/sentry/operator/goal`, `/sentry/operator/initialpose`, and `/sentry/operator/staged_goal` + 35% **NYUSH Sentry Console**).
+1. Install `ros2_ws/foxglove/panel/nyushrobotics.sentry-operator-0.3.4.foxe` (also copied to `~/.local/share/sentry-foxglove/`) in Foxglove Desktop / Web.
+2. Import `ros2_ws/foxglove/nyush-sentry-console.foxglove-layout.json` (3D Nav + Hikrobot Camera + NYUSH Sentry Console pre-wired to `/sentry/operator/goal`, `/sentry/operator/initialpose`, and `/sentry/operator/staged_goal`).
 3. Open the SSH loopback tunnel (`ssh -N -L 127.0.0.1:8766:127.0.0.1:8766 <nuc-alias>`) and connect Foxglove WebSocket to `ws://127.0.0.1:8766`.
 
-## Architecture & latency optimizations (v0.3.0)
+## Architecture & Safety Highlights
 
-- **Zero-compression, 4 MiB write-buffer WebSocket gateway (`ws_filter.py` + `foxglove_bridge` on `18766`)**: Live testing showed `ros-humble-foxglove-bridge 3.6.3` does not enforce `client_topic_whitelist` on local WebSocket `clientAdvertise`, so `ws_filter.py` remains the hard 4-topic write boundary (`command`, `drive`, `goal`, `initialpose`) in front of a read-only `foxglove_bridge` (`capabilities: [connectionGraph]`), while eliminating the `permessage-deflate` CPU stall (`compression=None`, `write_limit=4 MiB`, `TCP_NODELAY`, `max_queue=32` -> **0.48 ms** overhead per 625 KB PointCloud2 frame vs **14.54 ms** before). `foxglove_bridge` is tuned with `use_compression: false`, `send_buffer_limit: 4000000`, `message_backlog_size: 32`, `best_effort_qos_topic_whitelist`, and `sysinfo: false`.
-- **Direct in-process teleop**: `sentry_operator.py` publishes `/cmd_vel_teleop`, `/sentry/gimbal_manual`, and `/navigation_manual_override` (`TRANSIENT_LOCAL`) directly on incoming `/sentry/operator/drive` events (preserving exact `wasd_web_teleop.py` kinematics, head-yaw limit checks, `350 ms` deadman watchdog, and 4-frame zero bursts). Acquiring manual control during navigation or mapping is instant (<15 ms, zero subprocess); standalone idle drive launches only `teleop_base.launch.py`.
+- **Zero-compression, 4 MiB write-buffer WebSocket gateway (`ws_filter.py` + `foxglove_bridge` on `18766`)**: Enforces a hard write whitelist (`command`, `drive`, `goal`, `initialpose`) in front of a read-only `foxglove_bridge`, eliminating `permessage-deflate` CPU stalls (**0.48 ms** vs **14.54 ms** per 625 KB PointCloud2 frame).
+- **Direct in-process teleop & feed control**: `sentry_operator.py` publishes `/cmd_vel_teleop`, `/sentry/gimbal_manual`, `/sentry/feed_command`, and `/navigation_manual_override` (`TRANSIENT_LOCAL`) directly on incoming `/sentry/operator/drive` events with a `350 ms` deadman watchdog, 4-frame zero stop bursts, active Head Yaw hold during lease, and strict finite/range validation (`1000–9000 RPM` rollers, `6–180 RPM` = `1–30 Hz` indexer).
 - **Zero-deserialization LiDAR watchdog**: Subscribes to `/lidar/points_fused` with `raw=True` and reads only the 8-byte CDR `header.stamp`.
-- **Persistent 3D staged goal marker**: Publishes a `TRANSIENT_LOCAL` `visualization_msgs/msg/Marker` arrow on `/sentry/operator/staged_goal` (violet when staged, emerald when active, deleted on clear/completion).
-- **Zero-scroll Console Mode**: Custom panel subscribes only to lightweight JSON/telemetry topics (<5 KB/s), combines dark/light semantic tokens with clickable hardware health chips + inline diagnostics drawer, pitch travel gauge, plain-language `goal_reason`, and one-click `Stop` / `Resume`.
+- **Dual-backend Hikrobot USB3 camera (`hik_camera_node.py`)**: Automatically selects MVS SDK or Aravis 0.8 (`BayerGB8` → calibrated BGR JPEG), releases USB cleanly when stopped, and refuses to contend with `nyush-rm-vision`.
 
-## Rebuild the panel & offline demo
+## Rebuild the Panel & Offline Demo
 
 ```bash
 cd ros2_ws/foxglove/panel
