@@ -31,11 +31,11 @@
 // Logical +yaw means left; this mechanism's encoder increases toward right.
 #define SENTRY_HEAD_YAW_COMMAND_SIGN (-1)
 #define SENTRY_HEAD_YAW_MAX_RATE_MRAD_S 600.0f
-#define SENTRY_HEAD_YAW_VISION_MAX_RATE_MRAD_S 3000.0f
+#define SENTRY_HEAD_YAW_VISION_MAX_RATE_MRAD_S 2800.0f
 #define SENTRY_HEAD_YAW_ACCEL_RAD_S2 6.0f
 #define SENTRY_HEAD_YAW_BRAKE_RAD_S2 10.0f
-#define SENTRY_HEAD_YAW_VISION_ACCEL_RAD_S2 20.0f
-#define SENTRY_HEAD_YAW_VISION_BRAKE_RAD_S2 28.0f
+#define SENTRY_HEAD_YAW_VISION_ACCEL_RAD_S2 35.0f
+#define SENTRY_HEAD_YAW_VISION_BRAKE_RAD_S2 52.0f
 #define SENTRY_HEAD_YAW_SPEED_FEEDFORWARD_GAIN 1.0f
 #define SENTRY_HEAD_YAW_ANGLE_PID_KP 24.0f
 #define SENTRY_HEAD_YAW_ANGLE_PID_MAX_OUT 360.0f
@@ -50,9 +50,9 @@
 #define SENTRY_HEAD_YAW_SPEED_PID_INT_LIMIT 6000.0f
 #define SENTRY_HEAD_YAW_SPEED_PID_MAX_OUT 16000.0f
 #define SENTRY_HEAD_YAW_SPEED_PID_OUTPUT_LPF_RC 0.006f
-#define SENTRY_HEAD_YAW_RIGHT_LIMIT_ECD 7309u
-// Operator-confirmed left mechanical edge, captured 2026-10-30 while stopped.
-#define SENTRY_HEAD_YAW_LEFT_LIMIT_ECD 4569u
+#define SENTRY_HEAD_YAW_RIGHT_LIMIT_ECD 98u
+// Operator-confirmed left/right mechanical edges, recaptured 2026-12-23 while stopped.
+#define SENTRY_HEAD_YAW_LEFT_LIMIT_ECD 6351u
 // A six-count release/backlash was observed after reset; keep a wider inward guard.
 #define SENTRY_HEAD_YAW_RIGHT_GUARD_ECD 16u
 #define SENTRY_HEAD_YAW_LEFT_GUARD_ECD 16u
@@ -75,7 +75,7 @@
 #define SENTRY_HEAD_PITCH_ENABLED 0
 #define SENTRY_HEAD_PITCH_CAN_BUS hfdcan2
 #define SENTRY_HEAD_PITCH_MOTOR_ID 7
-// The physical span is 120.410 degrees; both guards are applied in the controller.
+// The physical span is 85.210 degrees (1939 ECD, wrapping across 0); both guards are applied in the controller.
 #define SENTRY_HEAD_YAW_TRAVEL_DEG \
     ((float)SENTRY_HEAD_YAW_TRAVEL_ECD * (360.0f / 8192.0f))
 #define SENTRY_HEAD_PITCH_TRAVEL_DEG 5.0f
@@ -133,7 +133,7 @@
 // Nav2 command and telemetry settings. ROS autonomous navigation remains
 // limited separately; these limits also allow faster high-priority teleop.
 #define CHASSIS_STEER_NAV2_COMMAND_TIMEOUT_MS 300u
-#define CHASSIS_STEER_NAV2_TELEMETRY_PERIOD_MS 50u
+#define CHASSIS_STEER_NAV2_TELEMETRY_PERIOD_MS 5u
 #define CHASSIS_STEER_NAV2_TELEMETRY_TX_TIMEOUT_MS 250u
 #define CHASSIS_STEER_NAV2_TELEMETRY_RECOVERY_LOG_PERIOD_MS 2000u
 #define CHASSIS_STEER_NAV2_LOG_PERIOD_MS 500u
@@ -254,9 +254,9 @@
 #define SENTRY_PITCH_DM_CAN_BUS hfdcan3
 #define SENTRY_PITCH_DM_MOTOR_ID 7u
 #define SENTRY_PITCH_DM_MASTER_ID 0u
-#define SENTRY_PITCH_DM_UPPER_STOP_RAD (-0.939f) /* hand-pushed upper hard stop, 2026-12-06 */
-#define SENTRY_PITCH_DM_LOWER_STOP_RAD (-0.221f) /* hand-pushed lower hard stop, 2026-12-06 */
-/* Upward is decreasing position. Span 0.718 rad = 41.1 deg between the hard
+#define SENTRY_PITCH_DM_UPPER_STOP_RAD (-0.980f) /* hand-pushed upper hard stop, 2026-12-23 */
+#define SENTRY_PITCH_DM_LOWER_STOP_RAD (-0.224f) /* hand-pushed lower hard stop, 2026-12-23 */
+/* Upward is decreasing position. Span 0.756 rad = 43.3 deg between the hard
  * stops; software limits must sit a margin inside both. */
 /* Pitch control (application/sentry/sentry_pitch_dm.c): DaMiao speed mode with a
  * position loop here. The USB head frame's pitch rate (positive = up) moves a
@@ -265,10 +265,12 @@
 #define SENTRY_PITCH_DM_UP_SIGN (-1.0f)              /* up = decreasing position */
 #define SENTRY_PITCH_DM_LIMIT_MARGIN_RAD 0.05f       /* 2.9 deg inside each hard stop */
 #define SENTRY_PITCH_DM_VALID_TOLERANCE_RAD 0.10f    /* outside stops+this = frame shifted: fault */
-#define SENTRY_PITCH_DM_MAX_RATE_RAD_S 0.6f
+#define SENTRY_PITCH_DM_MAX_RATE_RAD_S 1.5f
 #define SENTRY_PITCH_DM_POSITION_KP 14.0f            /* (rad/s) per rad of error */
 #define SENTRY_PITCH_DM_VEL_FF 0.85f                 /* target-rate velocity feedforward */
 #define SENTRY_PITCH_DM_MAX_SPEED_RAD_S 2.2f
+#define SENTRY_PITCH_DM_ZERO_RAD (-0.50f)            /* horizontal zero matching camera/SP frame */
+#define SENTRY_PITCH_DM_VISION_MAX_RATE_RAD_S 1.5f   /* direct SP vision pitch slew cap */
 /* Keep holding the last target when head commands stop (gravity load). */
 #define SENTRY_PITCH_DM_HOLD_WITHOUT_COMMAND 1
 
@@ -290,5 +292,14 @@
 /* Checked on the robot: with both NORMAL the left roller spun the wrong way. */
 #define SENTRY_FEED_ROLLER_L_REVERSE MOTOR_DIRECTION_REVERSE
 #define SENTRY_FEED_ROLLER_R_REVERSE MOTOR_DIRECTION_NORMAL
+/* Wide tunable firing envelope:
+ * - Rollers (2x M3508/C620): up to 9000 RPM rotor, 15000 (~18.3 A) max output.
+ * - Indexer (M2006/C610, 36:1, 10 pieces/rev): up to 180 output RPM (30 Hz), 8000 (8 A). */
+#define SENTRY_FEED_ROLLER_MAX_RPM 9000.0f
+#define SENTRY_FEED_ROLLER_MAX_OUT 15000.0f
+#define SENTRY_FEED_ROLLER_SPEED_KP 5.0f
+#define SENTRY_FEED_ROLLER_SPEED_KI 25.0f
+#define SENTRY_FEED_INDEXER_MAX_RPM 180.0f
+#define SENTRY_FEED_INDEXER_MAX_OUT 8000.0f
 
 #endif // ROBOT_SENTRY_SWERVE_CONFIG_H

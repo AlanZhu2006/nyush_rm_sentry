@@ -108,35 +108,45 @@ if (root/"application/sentry/sentry_head_yaw_limit.h").is_file():
 #include <math.h>
 #include <string.h>
 #define portTICK_PERIOD_MS 1u
-static uint32_t xTaskGetTickCount(void){return 100u;}
+#define RAD_2_DEGREE 57.295779513f
+#define DEGREE_2_RAD 0.01745329252f
+static float ClampFloat(float v, float lo, float hi){return v < lo ? lo : (v > hi ? hi : v);}
+static uint32_t sim_tick_ms = 100u;
+static uint32_t xTaskGetTickCount(void){return sim_tick_ms;}
 static SentryVisionState_s vision_state;
 static SentryVisionFeedback_s vision_feedback;
 """
     wrapper=r"""
 static float Adapter(uint16_t ecd,int16_t manual,uint8_t *was_enabled){
  const float relative=SentryYawRelativeDeg(ecd,SENTRY_HEAD_YAW_RIGHT_LIMIT_ECD);
+ const float head_yaw_origin_deg=0.0f;
+ const float previous_target=relative;
  uint8_t enabled=1u;
  float motor_rate=(float)manual*(float)SENTRY_HEAD_YAW_COMMAND_SIGN;
 """+branch+r"""
  *was_enabled=enabled;return motor_rate;
 }
 static void Prepare(float target){
+ sim_tick_ms=100u;
  memset(&vision_state,0,sizeof(vision_state));memset(&vision_feedback,0,sizeof(vision_feedback));
  vision_state.active=1;vision_state.seen=1;vision_state.flags=SENTRY_VISION_ACTIVE;
  vision_state.command.mode=1;vision_state.command.yaw=target;vision_state.command_ms=100;
 }
 int main(void){
- const uint16_t middle=(SENTRY_HEAD_YAW_RIGHT_LIMIT_ECD+8192u-1365u)%8192u;
+ const uint16_t middle=(SENTRY_HEAD_YAW_RIGHT_LIMIT_ECD+8192u-(SENTRY_HEAD_YAW_TRAVEL_ECD/2u))%8192u;
  const float relative=SentryYawRelativeDeg(middle,SENTRY_HEAD_YAW_RIGHT_LIMIT_ECD);
- assert(relative<-59&&relative>-61);uint8_t enabled;
+ assert(relative < -HEAD_YAW_RIGHT_GUARD_DEG - 5.0f && relative > -HEAD_YAW_LEFT_TRAVEL_DEG + 5.0f);
+ uint8_t enabled;
  Prepare(0);float rate=Adapter(middle,0,&enabled);assert(enabled&&vision_state.active&&fabsf(rate)<1e-6f);
- Prepare(.1f);rate=Adapter(middle,0,&enabled);assert(enabled&&vision_state.active&&rate>0); /* SP positive yaw is RIGHT, encoder increases RIGHT. */
- assert(fabsf(rate-400)<.01f);
- Prepare(-.1f);rate=Adapter(middle,0,&enabled);assert(enabled&&rate<0&&fabsf(rate+400)<.01f);
+ Prepare(.1f);rate=Adapter(middle,0,&enabled);assert(enabled&&vision_state.active&&rate>1000.0f&&rate<=SENTRY_HEAD_YAW_VISION_MAX_RATE_MRAD_S+1e-3f); /* SP positive yaw is RIGHT, encoder increases RIGHT. */
+ Prepare(-.1f);rate=Adapter(middle,0,&enabled);assert(enabled&&vision_state.active&&rate<-1000.0f&&rate>=-SENTRY_HEAD_YAW_VISION_MAX_RATE_MRAD_S-1e-3f);
+ /* Soft edges clamp outward vision targets and velocity feedforward cleanly to 0. */
  const uint16_t right=(SENTRY_HEAD_YAW_RIGHT_LIMIT_ECD+8192u-SENTRY_HEAD_YAW_RIGHT_GUARD_ECD)%8192u;
- Prepare(.1f);rate=Adapter(right,0,&enabled);assert(!enabled&&!vision_state.active&&rate==0);
+ Prepare(.1f);vision_state.command.yaw_rate=1.0f;rate=Adapter(right,0,&enabled);assert(fabsf(rate)<1e-3f);
  const uint16_t left=(SENTRY_HEAD_YAW_RIGHT_LIMIT_ECD+8192u-(SENTRY_HEAD_YAW_TRAVEL_ECD-SENTRY_HEAD_YAW_LEFT_GUARD_ECD))%8192u;
- Prepare(-.1f);rate=Adapter(left,0,&enabled);assert(!enabled&&!vision_state.active&&rate==0);
+ Prepare(-.1f);vision_state.command.yaw_rate=-1.0f;rate=Adapter(left,0,&enabled);assert(fabsf(rate)<1e-3f);
+ /* Stale vision command times out and revokes control. */
+ Prepare(.1f);sim_tick_ms=100u+SENTRY_VISION_TIMEOUT_MS+10u;rate=Adapter(middle,0,&enabled);assert(!enabled&&!vision_state.active&&fabsf(rate)<1e-6f);
  Prepare(0);vision_state.active=0;rate=Adapter(middle,100,&enabled);assert(enabled&&rate==-100); /* Existing manual positive LEFT stays unchanged. */
  return 0;
 }

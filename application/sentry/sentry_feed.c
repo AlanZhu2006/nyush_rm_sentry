@@ -1936,7 +1936,8 @@ void SentryFeedGetRuntimeStatus(uint8_t *flags_out, uint16_t *steps_done_out,
                                   fabsf(st.motor[SENTRY_FEED_ROLLER_R].rpm));
     if (isfinite(avg_rpm) && avg_rpm > 0.0f)
     {
-        const long scaled = lroundf(avg_rpm / 25.0f);
+        /* 40 RPM per LSB covers 0..10,200 RPM across the full M3508 range. */
+        const long scaled = lroundf(avg_rpm / 40.0f);
         rpm_25 = scaled >= 255L ? 255u : (uint8_t)scaled;
     }
 #endif
