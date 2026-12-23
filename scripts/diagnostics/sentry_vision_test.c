@@ -60,9 +60,21 @@ int main(void)
     assert(sp[2] == 1);
     assert(SentryVisionReadFloat(sp + 3) == 1);
     SentryVisionUpdate(&s, &f, 101, 1);
-    assert(!s.active && (s.flags & SENTRY_VISION_MANUAL_OVERRIDE));
+    assert(!s.active && !s.seen && (s.flags & SENTRY_VISION_MANUAL_OVERRIDE));
+    /* Ending manual override MUST NOT revive the pre-override cached command. */
+    SentryVisionUpdate(&s, &f, 102, 0);
+    assert(!s.active && !s.seen);
+    /* A fresh command after manual release cleanly restores active tracking. */
+    assert(SentryVisionAccept(&s, p, 29, 102, &f));
     SentryVisionUpdate(&s, &f, 102, 0);
     assert(s.active);
+    /* 1 ms future tick skew between ISR/feedback and task snapshot must not underflow. */
+    f.timestamp_ms = 103;
+    s.command_ms = 103;
+    SentryVisionUpdate(&s, &f, 102, 0);
+    assert(s.active && !(s.flags & SENTRY_VISION_TIMEOUT));
+    f.timestamp_ms = 102;
+    s.command_ms = 102;
     SentryVisionUpdate(&s, &f, 500, 0);
     assert(!s.active && (s.flags & SENTRY_VISION_TIMEOUT));
     f.timestamp_ms = 501;

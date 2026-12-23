@@ -14,7 +14,7 @@ typedef struct
 {
     uint32_t timestamp_ms;
     uint8_t capabilities, armed, work_mode;
-    float quaternion[4], yaw, pitch, roll, yaw_rate, pitch_rate, piece_speed;
+    float quaternion[4], yaw, pitch, roll, yaw_rate, pitch_rate, chassis_yaw_rate, piece_speed;
     uint16_t piece_count;
 } SentryVisionFeedback_s;
 typedef struct

@@ -104,9 +104,24 @@ static void Quaternion(const SentryVisionFeedback_s *f, float q[4])
     q[2] = cz * sy * cx + sz * cy * sx;
     q[3] = sz * cy * cx - cz * sy * sx;
 }
+static uint8_t AgeWithin(uint32_t now, uint32_t stamp, uint32_t limit_ms)
+{
+    const int32_t diff = (int32_t)(now - stamp);
+    /* Allow small negative skew (up to 10 ms) when an ISR or feedback sampler reads
+       a 1 ms newer RTOS tick than the caller's snapshot, preventing uint32 underflow. */
+    return diff >= -10 && diff <= (int32_t)limit_ms;
+}
+static float ClampedAgeSeconds(uint32_t now, uint32_t stamp, float max_s)
+{
+    const int32_t diff = (int32_t)(now - stamp);
+    if (diff <= 0)
+        return 0.0f;
+    const float age_s = (float)diff * 0.001f;
+    return age_s > max_s ? max_s : age_s;
+}
 uint8_t SentryVisionFeedbackValid(const SentryVisionFeedback_s *f, uint32_t now)
 {
-    if (!f || f->work_mode > 3 || (uint32_t)(now - f->timestamp_ms) > SENTRY_VISION_FEEDBACK_TIMEOUT_MS ||
+    if (!f || f->work_mode > 3 || !AgeWithin(now, f->timestamp_ms, SENTRY_VISION_FEEDBACK_TIMEOUT_MS) ||
         !(f->capabilities & SENTRY_VISION_ATTITUDE))
         return 0;
     if (!Bounded(f->yaw, 3.15f) || !Bounded(f->pitch, 3.15f) || !Bounded(f->roll, 3.15f) ||
@@ -181,8 +196,14 @@ void SentryVisionUpdate(SentryVisionState_s *s, const SentryVisionFeedback_s *f,
     if (fresh && f->armed)
         s->flags |= SENTRY_VISION_ARMED;
     if (manual)
+    {
         s->flags |= SENTRY_VISION_MANUAL_OVERRIDE;
-    if (s->seen && s->command.mode && (uint32_t)(now - s->command_ms) > SENTRY_VISION_TIMEOUT_MS)
+        /* Manual takeover immediately revokes any cached vision command so releasing
+           manual control cannot revive a stale pre-override setpoint. */
+        s->seen = 0;
+        s->command.mode = 0;
+    }
+    if (s->seen && s->command.mode && !AgeWithin(now, s->command_ms, SENTRY_VISION_TIMEOUT_MS))
         s->flags |= SENTRY_VISION_TIMEOUT;
     if (s->seen && s->command.mode && fresh && f->armed && !manual && !(s->flags & SENTRY_VISION_TIMEOUT) &&
         Supported(&s->command, f))
@@ -238,9 +259,9 @@ uint8_t SentryVisionYawRate(const SentryVisionState_s *s, const SentryVisionFeed
 {
     if (!s || !f || !rate || !s->active || (sign != -1 && sign != 1) || !isfinite(relative) || !isfinite(min) ||
         !isfinite(max) || min >= max || !isfinite(max_rate) || max_rate <= 0 ||
-        (uint32_t)(now - s->command_ms) > SENTRY_VISION_TIMEOUT_MS)
+        !AgeWithin(now, s->command_ms, SENTRY_VISION_TIMEOUT_MS))
         return 0;
-    const float age = (float)(uint32_t)(now - s->command_ms) * .001f;
+    const float age = ClampedAgeSeconds(now, s->command_ms, (float)SENTRY_VISION_TIMEOUT_MS * .001f);
     const float target = s->command.yaw + s->command.yaw_rate * age + .5f * s->command.yaw_accel * age * age;
     const float error = remainderf(target - f->yaw, 6.283185307f);
     const float joint_target = relative + error * 57.29577951f * (float)sign;

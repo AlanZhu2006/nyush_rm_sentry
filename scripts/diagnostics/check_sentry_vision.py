@@ -145,6 +145,8 @@ int main(void){
  Prepare(.1f);vision_state.command.yaw_rate=1.0f;rate=Adapter(right,0,&enabled);assert(fabsf(rate)<1e-3f);
  const uint16_t left=(SENTRY_HEAD_YAW_RIGHT_LIMIT_ECD+8192u-(SENTRY_HEAD_YAW_TRAVEL_ECD-SENTRY_HEAD_YAW_LEFT_GUARD_ECD))%8192u;
  Prepare(-.1f);vision_state.command.yaw_rate=-1.0f;rate=Adapter(left,0,&enabled);assert(fabsf(rate)<1e-3f);
+ /* Beyblade counter-rotation: chassis spinning LEFT (CCW, SP rate -2 rad/s) requires head to spin RIGHT (+2000 mrad/s) to hold stationary world target. */
+ Prepare(0);vision_feedback.chassis_yaw_rate=-2.0f;rate=Adapter(middle,0,&enabled);assert(enabled&&vision_state.active&&fabsf(rate-2000.0f)<1e-2f);
  /* Stale vision command times out and revokes control. */
  Prepare(.1f);sim_tick_ms=100u+SENTRY_VISION_TIMEOUT_MS+10u;rate=Adapter(middle,0,&enabled);assert(!enabled&&!vision_state.active&&fabsf(rate)<1e-6f);
  Prepare(0);vision_state.active=0;rate=Adapter(middle,100,&enabled);assert(enabled&&rate==-100); /* Existing manual positive LEFT stays unchanged. */

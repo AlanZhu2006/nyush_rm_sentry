@@ -131,21 +131,34 @@ class TxQueue:
     Expired partial frames require transport reset: dropping their tail would corrupt
     the receiver. Entire unsent expired frames can safely be dropped.
     """
-    def __init__(self): self.pending = deque()
-    def clear(self): self.pending.clear()
+    def __init__(self):
+        self.pending = deque()
+        self._in_flight_aborted = False
+    def clear(self):
+        self.pending.clear()
+        self._in_flight_aborted = False
     def cancel_unsent(self): self.pending = deque(p for p in self.pending if p[2])
+    def cancel_unsent_key(self, key):
+        self.pending = deque(p for p in self.pending if p[2] or p[3] != key)
     def abort_in_flight(self):
-        # On E-Stop, invalidate any partially transmitted frame tail (guaranteed bad CRC on MCU)
-        # and drop all queued unsent frames so an already-started enable frame can never complete
-        # with a valid CRC (fixes Codex P0-2!).
+        # Idempotent E-Stop invalidation: corrupt any partially transmitted frame tail
+        # AT MOST ONCE (repeated aborts before USB drains must NEVER XOR back to valid CRC!)
+        # and drop all queued unsent frames.
         aborted = deque()
-        for frame, stamp, offset, key in self.pending:
+        for idx, (frame, stamp, offset, key) in enumerate(self.pending):
             if offset > 0:
                 rem = len(frame) - offset
-                corrupted = bytearray(frame[:offset])
-                corrupted.extend(bytes((b ^ 0xFF) for b in frame[offset:]))
                 if rem > 0:
-                    aborted.append([bytes(corrupted), stamp, offset, key])
+                    if idx == 0 and self._in_flight_aborted:
+                        aborted.append([frame, stamp, offset, key])
+                    else:
+                        corrupted = bytearray(frame[:offset])
+                        corrupted.extend(bytes((b ^ 0xFF) for b in frame[offset:]))
+                        aborted.append([bytes(corrupted), stamp, offset, key])
+                        if idx == 0:
+                            self._in_flight_aborted = True
+        if not aborted:
+            self._in_flight_aborted = False
         self.pending = aborted
     def put(self, frame, now, key):
         self.pending = deque(p for p in self.pending if p[3] != key or p[2])
@@ -162,7 +175,9 @@ class TxQueue:
             if count is None or count == 0: return
             if count < 0 or count > len(frame)-offset: raise OSError('invalid write count')
             self.pending[0][2] += count
-            if self.pending[0][2] == len(frame): self.pending.popleft()
+            if self.pending[0][2] == len(frame):
+                self.pending.popleft()
+                self._in_flight_aborted = False
             return
 
 

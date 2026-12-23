@@ -73,6 +73,7 @@ static DMMotorInstance *pitch_motor;
 static uint8_t state = SENTRY_PITCH_OFF;
 static uint8_t fault = SENTRY_PITCH_FAULT_NONE;
 static uint8_t last_enabled;
+static uint8_t last_vision_active;
 static uint32_t arm_start_ms;
 static uint32_t arm_rx_count;
 static uint32_t retry_after_ms;
@@ -268,6 +269,14 @@ void SentryPitchUpdate(uint32_t now_ms, float dt_s, uint8_t enabled, int16_t rat
         }
 
         const float clamped_dt = ClampF(dt_s, 0.0f, 0.05f);
+        /* On EVERY transition away from vision tracking (idle OR manual takeover),
+           re-anchor target_rad to current measured angle for bumpless gravity hold. */
+        if (last_vision_active)
+        {
+            target_rad = ClampF(position, soft_min_rad, soft_max_rad);
+            last_rate_cmd = 0.0f;
+            last_vision_active = 0u;
+        }
         const float prev_target = target_rad;
         const float step = SENTRY_PITCH_DM_UP_SIGN * rate * clamped_dt;
         target_rad = ClampF(target_rad + step, soft_min_rad, soft_max_rad);
@@ -299,7 +308,9 @@ void SentryPitchUpdateVision(uint32_t now_ms, float dt_s, uint8_t active,
         return;
 
     const uint8_t rising = active && !last_enabled;
+    const uint8_t falling = !active && last_enabled;
     last_enabled = active;
+    last_vision_active = active;
     const float position = pitch_motor->measure.position;
 
     switch (state)
@@ -347,6 +358,9 @@ void SentryPitchUpdateVision(uint32_t now_ms, float dt_s, uint8_t active,
 
     case SENTRY_PITCH_FAULT:
         Stop();
+        /* Permanent CAN-ID clash or registration fault can NEVER be cleared by vision! */
+        if (fault == SENTRY_PITCH_FAULT_CAN_ID || fault == SENTRY_PITCH_FAULT_REGISTER)
+            break;
         if (rising && (int32_t)(now_ms - retry_after_ms) >= 0)
         {
             DMMotorEnable(pitch_motor);
@@ -361,7 +375,7 @@ void SentryPitchUpdateVision(uint32_t now_ms, float dt_s, uint8_t active,
 
     case SENTRY_PITCH_ACTIVE:
     {
-        if (!DMMotorIsOnline(pitch_motor))
+        if (!DMMotorIsOnline(pitch_motor) || !DMMotorIsEnabled(pitch_motor))
         {
             Fail(SENTRY_PITCH_FAULT_LOST, now_ms);
             break;
@@ -379,6 +393,10 @@ void SentryPitchUpdateVision(uint32_t now_ms, float dt_s, uint8_t active,
         }
 
         const float clamped_dt = ClampF(dt_s, 0.0f, 0.05f);
+        if (falling)
+        {
+            target_rad = ClampF(position, soft_min_rad, soft_max_rad);
+        }
         const float prev_target = target_rad;
         if (active && isfinite(sp_pitch_rad))
         {
