@@ -486,8 +486,8 @@ class SentryNav2Bridge(Node):
         mode_code = FEED_MODE_CODES.get(str(indexer_mode), 0)
         irpm = float(indexer_rpm) if math.isfinite(float(indexer_rpm)) else 0.0
         rrpm = float(roller_rpm) if math.isfinite(float(roller_rpm)) else 0.0
-        irpm = max(-60.0, min(60.0, irpm))
-        rrpm = max(-4000.0, min(4000.0, rrpm))
+        irpm = max(-180.0, min(180.0, irpm))
+        rrpm = max(-9000.0, min(9000.0, rrpm))
         step = int(step_request) & 0xFF
         flags = (
             FEED_FLAG_ENABLE
@@ -705,10 +705,10 @@ class SentryNav2Bridge(Node):
     def _handle_health(self, body: bytes) -> None:
         # f: magic, version, type, seq, [6] online, [7] chassis, [8] feed, [9] pitch
         # state/fault, [10] pitch flags, [11..18] four int16 mrad, [19..21] TEC, [22] bus flags,
-        # [23] feed runtime flags, [24..25] feed steps_done, [26] roller avg abs RPM / 25.
+        # [23] feed runtime flags, [24..25] feed steps_done, [26] roller avg abs RPM / 40.
         (_, _, _, _, online, chassis, feed, pitch_sf, pitch_flags,
          position, target, soft_upper, soft_lower, tec1, tec2, tec3, bus_flags,
-         feed_flags, feed_steps, roller_rpm_25) = HEALTH_BODY.unpack(body)
+         feed_flags, feed_steps, roller_rpm_40) = HEALTH_BODY.unpack(body)
         steer, drive = online & 0x0F, online >> 4
         pick = lambda names, i: names[i] if i < len(names) else f"unknown_{i}"
         mrad = lambda value: round(value * 0.001, 3)
@@ -728,7 +728,7 @@ class SentryNav2Bridge(Node):
                 "mode": pick(FEED_MODES, (feed_flags >> 4) & 0x03),
                 "inhibited": bool(feed_flags & 0x40),
                 "steps_done": int(feed_steps),
-                "roller_rpm": int(roller_rpm_25) * 25,
+                "roller_rpm": int(roller_rpm_40) * 40,
             },
             "pitch": {
                 "state": pick(PITCH_STATES, pitch_sf & 0x0F),

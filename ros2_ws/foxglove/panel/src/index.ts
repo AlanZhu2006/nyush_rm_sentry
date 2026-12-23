@@ -127,9 +127,14 @@ const zeroDrive: Drive = { forward: 0, left: 0, turn: 0, pitch: 0 };
 const driveSpeedScales = [0.2, 0.35, 0.5] as const;
 type DriveSpeedScale = (typeof driveSpeedScales)[number];
 const defaultDriveSpeedScale: DriveSpeedScale = 0.5;
-const feedRollerRpms = [1500, 2500, 3500] as const;
-type FeedRollerRpm = (typeof feedRollerRpms)[number];
-const defaultFeedRollerRpm: FeedRollerRpm = 1500;
+const feedRollerPresets = [2500, 5000, 7000, 9000] as const;
+const feedRollerRpmMin = 1000;
+const feedRollerRpmMax = 9000;
+const defaultFeedRollerRpm = 4500;
+const feedFireHzPresets = [3, 8, 15, 25] as const;
+const feedFireHzMin = 1;
+const feedFireHzMax = 30;
+const defaultFeedFireHz = 5; // 5 pieces/s = 30 output RPM (10 pieces per output rev)
 const feedKeys = new Set<string>(["KeyR", "KeyF", "KeyG", "KeyV"]);
 const moveKeys = new Set<string>([
   "KeyW",
@@ -487,10 +492,35 @@ function initPanel(
           <div class="feed-strip" data-ref="feed-strip" hidden>
             <div class="feed-head">
               <span class="feed-title">Feed <span class="feed-badge" data-ref="feed-badge" data-level="idle">Idle</span></span>
-              <div class="segmented feed-rpm" role="radiogroup" aria-label="Roller speed RPM">
-                <button type="button" role="radio" data-feed-rpm="1500" aria-checked="true">1500</button>
-                <button type="button" role="radio" data-feed-rpm="2500" aria-checked="false">2500</button>
-                <button type="button" role="radio" data-feed-rpm="3500" aria-checked="false">3500</button>
+            </div>
+            <div class="feed-sliders">
+              <div class="feed-slider-row">
+                <div class="feed-slider-meta">
+                  <label class="feed-slider-label" for="feed-rpm-range-${owner}">射速 Roller</label>
+                  <strong class="feed-slider-val" data-ref="feed-rpm-val">4500 rpm</strong>
+                  <div class="segmented feed-rpm" role="radiogroup" aria-label="Roller speed presets">
+                    <button type="button" role="radio" data-feed-rpm="2500" aria-checked="false">2.5k</button>
+                    <button type="button" role="radio" data-feed-rpm="5000" aria-checked="false">5k</button>
+                    <button type="button" role="radio" data-feed-rpm="7000" aria-checked="false">7k</button>
+                    <button type="button" role="radio" data-feed-rpm="9000" aria-checked="false">9k</button>
+                  </div>
+                </div>
+                <input id="feed-rpm-range-${owner}" class="feed-range" data-ref="feed-rpm-range"
+                  type="range" min="1000" max="9000" step="100" value="4500" aria-label="Friction roller RPM">
+              </div>
+              <div class="feed-slider-row">
+                <div class="feed-slider-meta">
+                  <label class="feed-slider-label" for="feed-hz-range-${owner}">射频 Rate</label>
+                  <strong class="feed-slider-val" data-ref="feed-hz-val">5 Hz · 30 rpm</strong>
+                  <div class="segmented feed-rpm" role="radiogroup" aria-label="Fire rate presets">
+                    <button type="button" role="radio" data-feed-hz="3" aria-checked="false">3Hz</button>
+                    <button type="button" role="radio" data-feed-hz="8" aria-checked="false">8Hz</button>
+                    <button type="button" role="radio" data-feed-hz="15" aria-checked="false">15Hz</button>
+                    <button type="button" role="radio" data-feed-hz="25" aria-checked="false">25Hz</button>
+                  </div>
+                </div>
+                <input id="feed-hz-range-${owner}" class="feed-range" data-ref="feed-hz-range"
+                  type="range" min="1" max="30" step="1" value="5" aria-label="Fire rate Hz">
               </div>
             </div>
             <div class="feed-actions">
@@ -623,7 +653,12 @@ function initPanel(
   const feedStepBtn = element<HTMLButtonElement>("feed-step");
   const feedFireBtn = element<HTMLButtonElement>("feed-fire");
   const feedUnjamBtn = element<HTMLButtonElement>("feed-unjam");
+  const feedRpmRange = element<HTMLInputElement>("feed-rpm-range");
+  const feedRpmVal = element("feed-rpm-val");
   const feedRpmButtons = Array.from(root.querySelectorAll<HTMLButtonElement>("[data-feed-rpm]"));
+  const feedHzRange = element<HTMLInputElement>("feed-hz-range");
+  const feedHzVal = element("feed-hz-val");
+  const feedHzButtons = Array.from(root.querySelectorAll<HTMLButtonElement>("[data-feed-hz]"));
 
   const runtimeDetails = element<HTMLDetailsElement>("runtime-details");
   const diagSource = element("diag-source");
@@ -778,7 +813,8 @@ function initPanel(
 
   let manualSpeedScale: DriveSpeedScale = defaultDriveSpeedScale;
   let feedRollers = false;
-  let feedRollerRpm: FeedRollerRpm = defaultFeedRollerRpm;
+  let feedRollerRpm = defaultFeedRollerRpm;
+  let feedFireHz = defaultFeedFireHz;
   let feedStepCounter = 0;
   const feedHoldPointers = new Map<number, "fire" | "unjam">();
 
@@ -804,6 +840,7 @@ function initPanel(
     if (status?.feedControlSupported === true) {
       body.feed_rollers = feedRollers;
       body.feed_roller_rpm = feedRollerRpm;
+      body.feed_indexer_rpm = feedFireHz * 6;
       body.feed_mode = activeFeedMode();
       body.feed_step = feedStepCounter;
     }
@@ -1451,7 +1488,7 @@ function initPanel(
         badgeText = `Inhibited · ${fs?.rollerRpm ?? 0} rpm`;
         badgeLevel = "warning";
       } else if (activeFeedMode() === "fire" || (fs?.indexerOn && fs.mode === "speed")) {
-        badgeText = `Firing · ${fs?.rollerRpm ?? feedRollerRpm} rpm`;
+        badgeText = `Firing ${feedFireHz}Hz · ${fs?.rollerRpm ?? feedRollerRpm} rpm`;
         badgeLevel = "active";
       } else if (fs?.rollersOn || feedRollers) {
         badgeText = `Rollers ${fs?.rollerRpm ?? feedRollerRpm} rpm`;
@@ -1462,11 +1499,25 @@ function initPanel(
       textIfChanged(feedBadge, badgeText);
       feedBadge.dataset.level = badgeLevel;
 
+      const feedSlidersLocked = !manualDockActive() || !writable;
+      if (feedRpmRange.value !== String(feedRollerRpm)) feedRpmRange.value = String(feedRollerRpm);
+      feedRpmRange.disabled = feedSlidersLocked;
+      textIfChanged(feedRpmVal, `${feedRollerRpm} rpm`);
       for (const button of feedRpmButtons) {
         const checked = Number(button.dataset.feedRpm) === feedRollerRpm;
         button.setAttribute("aria-checked", String(checked));
         button.tabIndex = checked ? 0 : -1;
-        button.disabled = !manualDockActive() || !writable;
+        button.disabled = feedSlidersLocked;
+      }
+
+      if (feedHzRange.value !== String(feedFireHz)) feedHzRange.value = String(feedFireHz);
+      feedHzRange.disabled = feedSlidersLocked;
+      textIfChanged(feedHzVal, `${feedFireHz} Hz · ${feedFireHz * 6} rpm`);
+      for (const button of feedHzButtons) {
+        const checked = Number(button.dataset.feedHz) === feedFireHz;
+        button.setAttribute("aria-checked", String(checked));
+        button.tabIndex = checked ? 0 : -1;
+        button.disabled = feedSlidersLocked;
       }
 
       feedRollersBtn.disabled = !canFeed;
@@ -1901,14 +1952,36 @@ function initPanel(
     button.addEventListener("lostpointercapture", endPointer);
   }
 
+  const setFeedRollerRpm = (next: number) => {
+    const clamped = Math.max(feedRollerRpmMin, Math.min(feedRollerRpmMax, Math.round(next / 100) * 100));
+    feedRollerRpm = clamped;
+    if (feedRollers && driveAllowed()) sendDrive(zeroDrive, 0);
+    draw();
+  };
+  const setFeedFireHz = (next: number) => {
+    const clamped = Math.max(feedFireHzMin, Math.min(feedFireHzMax, Math.round(next)));
+    feedFireHz = clamped;
+    if (feedRollers && driveAllowed()) sendDrive(zeroDrive, 0);
+    draw();
+  };
+
+  feedRpmRange.addEventListener("input", () => {
+    if (!feedRpmRange.disabled) setFeedRollerRpm(Number(feedRpmRange.value));
+  });
+  feedHzRange.addEventListener("input", () => {
+    if (!feedHzRange.disabled) setFeedFireHz(Number(feedHzRange.value));
+  });
+
   for (const button of feedRpmButtons) {
     button.addEventListener("click", () => {
-      const rpm = feedRollerRpms.find((value) => value === Number(button.dataset.feedRpm));
-      if (!button.disabled && rpm) {
-        feedRollerRpm = rpm;
-        if (feedRollers && driveAllowed()) sendDrive(zeroDrive, 0);
-      }
-      draw();
+      const rpm = feedRollerPresets.find((value) => value === Number(button.dataset.feedRpm));
+      if (!button.disabled && rpm) setFeedRollerRpm(rpm);
+    });
+  }
+  for (const button of feedHzButtons) {
+    button.addEventListener("click", () => {
+      const hz = feedFireHzPresets.find((value) => value === Number(button.dataset.feedHz));
+      if (!button.disabled && hz) setFeedFireHz(hz);
     });
   }
 

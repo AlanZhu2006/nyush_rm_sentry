@@ -751,10 +751,42 @@ export const panelStyle = `
   .nyush-operator .feed-badge[data-level="active"] { color: var(--danger); border-color: var(--danger-line); background: var(--danger-soft); }
   .nyush-operator .feed-badge[data-level="warning"] { color: var(--warn); border-color: var(--warn-line); background: var(--warn-soft); }
   .nyush-operator .feed-badge[data-level="offline"] { color: var(--danger); border-color: var(--danger-line); background: var(--danger-soft); }
-  .nyush-operator .feed-rpm {
-    grid-auto-columns: minmax(38px, 1fr);
+  .nyush-operator .feed-sliders {
+    display: grid;
+    gap: 6px;
   }
-  .nyush-operator .feed-rpm button { min-height: 22px; padding: 1px 5px; font-size: 10px; }
+  .nyush-operator .feed-slider-row {
+    display: grid;
+    gap: 3px;
+  }
+  .nyush-operator .feed-slider-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .nyush-operator .feed-slider-label {
+    font: 700 10.5px var(--font-sans);
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .nyush-operator .feed-slider-val {
+    font: 600 11px var(--font-mono);
+    color: var(--ink);
+    white-space: nowrap;
+    margin-right: auto;
+  }
+  .nyush-operator .feed-range {
+    width: 100%;
+    height: 16px;
+    margin: 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+  .nyush-operator .feed-range:disabled { opacity: .45; cursor: default; }
+  .nyush-operator .feed-rpm {
+    grid-auto-columns: minmax(32px, 1fr);
+  }
+  .nyush-operator .feed-rpm button { min-height: 20px; padding: 1px 4px; font-size: 9.5px; }
   .nyush-operator .feed-actions {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));

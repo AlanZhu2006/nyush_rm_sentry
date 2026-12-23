@@ -90,9 +90,13 @@ TELEOP_ANGULAR_SPEED = 2.40
 BEYBLADE_SPIN_RATE_RAD_S = 1.50
 HEAD_YAW_RATE_RAD_S = 0.60
 HEAD_PITCH_RATE_RAD_S = 0.20
-FEED_ROLLER_RPMS = (1500, 2500, 3500)
-FEED_DEFAULT_ROLLER_RPM = 1500
-FEED_FIRE_INDEXER_RPM = 20.0
+FEED_ROLLER_RPM_MIN = 1000
+FEED_ROLLER_RPM_MAX = 9000
+FEED_ROLLER_RPMS = (2500, 5000, 7000, 9000)
+FEED_DEFAULT_ROLLER_RPM = 4500
+FEED_INDEXER_RPM_MIN = 6.0   # 1 piece/s (10 pieces per output rev)
+FEED_INDEXER_RPM_MAX = 180.0 # 30 pieces/s
+FEED_FIRE_INDEXER_RPM = 30.0 # default 5 pieces/s
 FEED_UNJAM_INDEXER_RPM = -15.0
 FEED_STEP_ARM_S = 0.04
 FEED_STEP_HOLD_S = 0.55
@@ -172,6 +176,7 @@ class Operator(Node):
         self.gimbal_zero_frames = 0
         self.feed_rollers = False
         self.feed_roller_rpm = FEED_DEFAULT_ROLLER_RPM
+        self.feed_indexer_rpm = FEED_FIRE_INDEXER_RPM
         self.feed_mode = 'stop'
         self.feed_requested_step = None
         self.feed_sent_step = 0
@@ -730,7 +735,8 @@ class Operator(Node):
                     self.feed_pending_steps = 0
                     self.feed_step_armed_at = 0.0
                     self.feed_step_hold_until = 0.0
-                    idx_mode, idx_rpm = 'speed', FEED_FIRE_INDEXER_RPM
+                    idx_mode = 'speed'
+                    idx_rpm = float(getattr(self, 'feed_indexer_rpm', FEED_FIRE_INDEXER_RPM))
                 elif rollers_on and (self.feed_pending_steps > 0 or now < self.feed_step_hold_until):
                     if self.feed_step_armed_at == 0.0:
                         self.feed_step_armed_at = now
@@ -1281,6 +1287,7 @@ class Operator(Node):
         pan = data.get('camera_pan', 0)  # -1 = left (j), +1 = right (l)
         feed_rollers = data.get('feed_rollers', False)
         feed_roller_rpm = data.get('feed_roller_rpm', FEED_DEFAULT_ROLLER_RPM)
+        feed_indexer_rpm = data.get('feed_indexer_rpm', None)
         feed_mode = data.get('feed_mode', 'stop')
         feed_step = data.get('feed_step')
         if type(seq) is not int or not all(type(axis) in (int, float) and axis in (-1, 0, 1)
@@ -1291,8 +1298,13 @@ class Operator(Node):
         if (type(feed_roller_rpm) not in (int, float)
                 or not math.isfinite(feed_roller_rpm)
                 or feed_roller_rpm != int(feed_roller_rpm)
-                or int(feed_roller_rpm) not in FEED_ROLLER_RPMS):
+                or not (FEED_ROLLER_RPM_MIN <= int(feed_roller_rpm) <= FEED_ROLLER_RPM_MAX)):
             return
+        if feed_indexer_rpm is not None:
+            if (type(feed_indexer_rpm) not in (int, float)
+                    or not math.isfinite(feed_indexer_rpm)
+                    or not (FEED_INDEXER_RPM_MIN <= float(feed_indexer_rpm) <= FEED_INDEXER_RPM_MAX)):
+                return
         if feed_mode not in ('stop', 'fire', 'unjam'):
             return
         if feed_step is not None and (type(feed_step) is not int or not (0 <= feed_step <= 1_000_000_000)):
@@ -1320,6 +1332,8 @@ class Operator(Node):
                 self.teleop_pan = int(pan)
                 self.feed_rollers = feed_rollers
                 self.feed_roller_rpm = int(feed_roller_rpm)
+                if feed_indexer_rpm is not None:
+                    self.feed_indexer_rpm = float(feed_indexer_rpm)
                 self.feed_mode = feed_mode
                 if feed_step is not None:
                     if self.feed_requested_step is None:

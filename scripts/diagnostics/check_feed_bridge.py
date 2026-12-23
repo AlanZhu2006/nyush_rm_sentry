@@ -252,7 +252,7 @@ class FeedBridgeSafetyTest(unittest.TestCase):
         self.assertTrue(fs["rollers_on"])
         self.assertEqual(fs["mode"], "speed")
         self.assertEqual(fs["steps_done"], 42)
-        self.assertEqual(fs["roller_rpm"], 1500)
+        self.assertEqual(fs["roller_rpm"], 2400)
 
     def test_r2_dual_estop_sources_and_unconditional_vision_release(self):
         b = _make_bridge()
@@ -407,18 +407,33 @@ class FeedBridgeSafetyTest(unittest.TestCase):
         self.assertIsInstance(op.health, dict)
         self.assertIsNone(op.health["mcu"])
 
-        # Malformed feed_roller_rpm (NaN / unsupported) must be rejected without raising or changing state
+        # Malformed feed_roller_rpm / feed_indexer_rpm (NaN / out-of-range) must be rejected cleanly
         op.owner = "panel-1"
         op.motion_stop_active = False
         op.external_estop = False
         op.mode = "manual"
-        op.feed_roller_rpm = 1500
-        for bad_rpm in (float("nan"), float("inf"), 9999, "2500", True):
+        op.feed_roller_rpm = 4500
+        op.feed_indexer_rpm = 30.0
+        for bad_rpm in (float("nan"), float("inf"), 9999, 500, "2500", True):
             raw = json.dumps({"seq": 1, "speed_scale": 0.50, "forward": 0, "left": 0, "turn": 0,
                               "feed_rollers": True, "feed_roller_rpm": bad_rpm, "feed_mode": "stop"},
                              allow_nan=True)
             op.drive(bridge_mod.String(data=raw))
-            self.assertEqual(op.feed_roller_rpm, 1500)
+            self.assertEqual(op.feed_roller_rpm, 4500)
+        for bad_irpm in (float("nan"), float("inf"), 0.0, 250.0, "30", True):
+            raw = json.dumps({"seq": 1, "speed_scale": 0.50, "forward": 0, "left": 0, "turn": 0,
+                              "feed_rollers": True, "feed_roller_rpm": 7000,
+                              "feed_indexer_rpm": bad_irpm, "feed_mode": "fire"},
+                             allow_nan=True)
+            op.drive(bridge_mod.String(data=raw))
+            self.assertEqual(op.feed_indexer_rpm, 30.0)
+        # Valid high-range roller (9000 RPM) and indexer (180 RPM = 30 Hz) must pack cleanly on wire
+        hi_frame = bridge_mod.SentryNav2Bridge._pack_feed_frame(
+            _make_bridge(), True, True, 9000.0, "speed", 180.0, 0
+        )
+        _, _, _, _, irpm_x10, rrpm_wire, _, _ = bridge_mod.COMMAND_BODY.unpack(hi_frame[:-2])
+        self.assertEqual(irpm_x10, 1800)
+        self.assertEqual(rrpm_wire, 9000)
 
         # End-to-end _publish_teleop_locked: fresh observe_health() MUST publish /sentry/feed_command,
         # and stale health (> 1.0 s) MUST stop publishing!
