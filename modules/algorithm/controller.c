@@ -156,6 +156,21 @@ float PIDCalculate(PIDInstance *pid, float measure, float ref)
     else if (pid->dt > 0.05f)
         pid->dt = 0.05f;
 
+    if (!isfinite(measure) || !isfinite(ref))
+    {
+        pid->Pout = 0.0f;
+        pid->ITerm = 0.0f;
+        pid->Dout = 0.0f;
+        if (!isfinite(pid->Iout))
+            pid->Iout = 0.0f;
+        pid->Output = 0.0f;
+        pid->Last_Output = 0.0f;
+        pid->Last_Dout = 0.0f;
+        pid->Last_Err = 0.0f;
+        pid->Last_ITerm = 0.0f;
+        return 0.0f;
+    }
+
     // 保存上次的测量值和误差,计算当前error
     pid->Measure = measure;
     pid->Ref = ref;

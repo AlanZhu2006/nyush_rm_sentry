@@ -216,6 +216,12 @@ void SentryPitchUpdate(uint32_t now_ms, float dt_s, uint8_t enabled, int16_t rat
         break;
 
     case SENTRY_PITCH_ARMING:
+        if (!enabled && !SENTRY_PITCH_DM_HOLD_WITHOUT_COMMAND)
+        {
+            Stop();
+            state = SENTRY_PITCH_IDLE;
+            break;
+        }
         DMMotorSetRef(pitch_motor, 0.0f);
         if (pitch_motor->rx_count - arm_rx_count >= SENTRY_PITCH_ARM_MIN_FEEDBACK &&
             DMMotorIsEnabled(pitch_motor))
@@ -237,7 +243,7 @@ void SentryPitchUpdate(uint32_t now_ms, float dt_s, uint8_t enabled, int16_t rat
 
     case SENTRY_PITCH_ACTIVE:
     {
-        if (!DMMotorIsOnline(pitch_motor))
+        if (!DMMotorIsOnline(pitch_motor) || !DMMotorIsEnabled(pitch_motor))
         {
             Fail(SENTRY_PITCH_FAULT_LOST, now_ms);
             break;

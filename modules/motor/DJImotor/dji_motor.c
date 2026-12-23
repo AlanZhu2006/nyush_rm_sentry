@@ -135,6 +135,9 @@ static void MotorSenderGrouping(DJIMotorInstance *motor, CAN_Init_Config_s *conf
  */
 static void DecodeDJIMotor(CANInstance *_instance)
 {
+    if (_instance == NULL || _instance->rx_len != 8u)
+        return;
+
     // 这里对can instance的id进行了强制转换,从而获得电机的instance实例地址
     // _instance指针指向的id是对应电机instance的地址,通过强制转换为电机instance的指针,再通过->运算符访问电机的成员motor_measure,最后取地址获得指针
     uint8_t *rxbuff = _instance->rx_buff;
@@ -208,6 +211,12 @@ DJIMotorInstance *DJIMotorInit(Motor_Init_Config_s *config)
     config->can_init_config.can_module_callback = DecodeDJIMotor; // set callback
     config->can_init_config.id = instance;                        // set id,eq to address(it is identity)
     instance->motor_can_instance = CANRegister(&config->can_init_config);
+    if (instance->motor_can_instance == NULL)
+    {
+        LOGERROR("[dji_motor] CANRegister failed for motor id [%u].", (unsigned int)config->can_init_config.tx_id);
+        free(instance);
+        return NULL;
+    }
 
     // 注册守护线程
     Daemon_Init_Config_s daemon_config = {
@@ -216,6 +225,12 @@ DJIMotorInstance *DJIMotorInit(Motor_Init_Config_s *config)
         .reload_count = 2, // 20ms未收到数据则丢失
     };
     instance->daemon = DaemonRegister(&daemon_config);
+    if (instance->daemon == NULL)
+    {
+        LOGERROR("[dji_motor] DaemonRegister failed for motor id [%u].", (unsigned int)config->can_init_config.tx_id);
+        free(instance);
+        return NULL;
+    }
 
     DJIMotorEnable(instance);
     dji_motor_instance[idx++] = instance;
@@ -225,6 +240,8 @@ DJIMotorInstance *DJIMotorInit(Motor_Init_Config_s *config)
 /* 电流只能通过电机自带传感器监测,后续考虑加入力矩传感器应变片等 */
 void DJIMotorChangeFeed(DJIMotorInstance *motor, Closeloop_Type_e loop, Feedback_Source_e type)
 {
+    if (motor == NULL)
+        return;
     if (loop == ANGLE_LOOP)
         motor->motor_settings.angle_feedback_source = type;
     else if (loop == SPEED_LOOP)
@@ -235,23 +252,31 @@ void DJIMotorChangeFeed(DJIMotorInstance *motor, Closeloop_Type_e loop, Feedback
 
 void DJIMotorStop(DJIMotorInstance *motor)
 {
+    if (motor == NULL)
+        return;
     motor->stop_flag = MOTOR_STOP;
 }
 
 void DJIMotorEnable(DJIMotorInstance *motor)
 {
+    if (motor == NULL)
+        return;
     motor->stop_flag = MOTOR_ENALBED;
 }
 
 /* 修改电机的实际闭环对象 */
 void DJIMotorOuterLoop(DJIMotorInstance *motor, Closeloop_Type_e outer_loop)
 {
+    if (motor == NULL)
+        return;
     motor->motor_settings.outer_loop_type = outer_loop;
 }
 
 // 设置参考值
 void DJIMotorSetRef(DJIMotorInstance *motor, float ref)
 {
+    if (motor == NULL)
+        return;
     motor->motor_controller.pid_ref = ref;
 }
 

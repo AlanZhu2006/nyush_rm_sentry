@@ -124,7 +124,7 @@
 #define SENTRY_FEED_LOW_SPEED_STALL_MS 300u /* STEP near-target residual stall fallback */
 #endif
 #ifndef SENTRY_FEED_RX_STALE_MS
-#define SENTRY_FEED_RX_STALE_MS 30u /* require fresh CAN RX before judging jam */
+#define SENTRY_FEED_RX_STALE_MS 50u /* require fresh CAN RX before judging jam or authorizing torque */
 #endif
 #ifndef SENTRY_FEED_BLANK_MS
 #if SENTRY_FEED_DOB_ACTUATE
@@ -167,9 +167,6 @@
 #endif
 #ifndef SENTRY_FEED_FAULT_EXPLICIT_COOLDOWN_MS
 #define SENTRY_FEED_FAULT_EXPLICIT_COOLDOWN_MS 500u
-#endif
-#ifndef SENTRY_FEED_FAULT_STOP_COOLDOWN_MS
-#define SENTRY_FEED_FAULT_STOP_COOLDOWN_MS 1000u
 #endif
 
 /* ---- roller-ready interlock & diagnostic shot detector ---------------- */
@@ -262,6 +259,7 @@ typedef struct
 {
     uint8_t valid;
     uint8_t clear_fault;
+    uint32_t rx_ms;
     SentryFeedCommand_s cmd;
 } JlinkMailbox_s;
 
@@ -313,6 +311,9 @@ static JlinkMailbox_s jlink_mailbox;
 static UsbMailbox_s usb_mailbox;
 static SentryFeedReferee_s ref_mailbox;
 static uint8_t ref_mailbox_valid;
+static volatile uint8_t usb_isr_disable_flag;
+static uint32_t jlink_task_last_hb;
+static uint8_t jlink_task_hb_seen;
 
 /* Published snapshots (written by 1 kHz motor tick, read by 200 Hz task & health). */
 static SentryFeedStatus_s status_shadow;
@@ -329,10 +330,13 @@ static uint32_t jlink_heartbeat_seen_total;
 
 static uint8_t usb_blocked_until_new_seq;
 static uint32_t usb_blocked_seq;
+static uint8_t usb_expired_latched;
+static uint32_t usb_expired_seq;
 static uint8_t active_source;
 static uint8_t was_active;
 
 static uint8_t indexer_mode;
+static int8_t last_speed_dir;
 static uint8_t last_step_request;
 static uint8_t indexer_angle_synced;
 static float indexer_target_deg;
@@ -343,6 +347,7 @@ static uint8_t unjam_state;
 static uint8_t unjam_level;
 static uint8_t unjam_attempts;
 static uint8_t stall_latched;
+static uint8_t fault_ack_armed;
 static uint32_t fault_latched_ms;
 static uint32_t total_unjams_count;
 static uint32_t unjam_phase_ms;
@@ -488,6 +493,7 @@ static void StopAllMotors(void)
     for (uint8_t i = 0u; i < SENTRY_FEED_MOTOR_COUNT; ++i)
         StopMotorSafe((SentryFeedMotor_e)i, feed_motors[i]);
     indexer_mode = SENTRY_FEED_INDEXER_STOP;
+    last_speed_dir = 0;
     if (unjam_state != SENTRY_FEED_UNJAM_HARD_JAM)
     {
         unjam_state = SENTRY_FEED_UNJAM_NORMAL;
@@ -600,15 +606,13 @@ static void UpdateRefereeAndHeat(uint32_t now_ms, float dt_s, const SentryFeedRe
     *heat_inhibit_out = 0u;
     *heat_max_rpm_out = SENTRY_FEED_INDEXER_MAX_RPM;
 
-    if (ref_valid && ref->referee_online)
+    const uint8_t state_ok = ref_valid && (ref->state_online || ref->referee_online);
+    if (state_ok)
     {
         ref_ever_seen = 1u;
         if (ref->match_active)
             match_active_seen = 1u;
-        if (!ref->pmm_feed_power_on)
-            pmm_latched_off = 1u;
-        else
-            pmm_latched_off = 0u;
+        pmm_latched_off = ref->pmm_feed_power_on ? 0u : 1u;
 
         if (ref->barrel_heat_limit > 0u)
             active_heat_limit = ref->barrel_heat_limit;
@@ -630,7 +634,7 @@ static void UpdateRefereeAndHeat(uint32_t now_ms, float dt_s, const SentryFeedRe
     }
 
     const uint8_t heat_enforced =
-        ((ref_valid && ref->referee_online) || match_active_seen) && active_heat_limit > 0u;
+        (state_ok || match_active_seen) && active_heat_limit > 0u;
 
     /* Cool local estimate continuously. */
     if (active_cooling_rate > 0u && dt_s > 0.0f)
@@ -653,7 +657,7 @@ static void UpdateRefereeAndHeat(uint32_t now_ms, float dt_s, const SentryFeedRe
     else if (unjam_state == SENTRY_FEED_UNJAM_NORMAL && indexer_mode != SENTRY_FEED_INDEXER_STOP)
     {
         uint8_t guard = 0u;
-        while ((logical_angle - heat_high_water_deg) >= piece_rotor_deg && guard < 4u)
+        while ((logical_angle - heat_high_water_deg) >= 0.75f * piece_rotor_deg && guard < 4u)
         {
             heat_high_water_deg += piece_rotor_deg;
             high_water_shots++;
@@ -714,7 +718,8 @@ static void UpdateRefereeAndHeat(uint32_t now_ms, float dt_s, const SentryFeedRe
 }
 
 static void UpdateRollers1kHz(uint32_t now_ms, const SentryFeedCommand_s *cmd,
-                              const MotorSample_s samples[SENTRY_FEED_MOTOR_COUNT])
+                              const MotorSample_s samples[SENTRY_FEED_MOTOR_COUNT],
+                              const uint8_t rx_fresh[SENTRY_FEED_MOTOR_COUNT])
 {
     if (cmd == NULL || pmm_latched_off || !cmd->rollers_on)
     {
@@ -736,7 +741,7 @@ static void UpdateRollers1kHz(uint32_t now_ms, const SentryFeedCommand_s *cmd,
         DJIMotorInstance *m = feed_motors[i];
         if (m == NULL)
             continue;
-        if (!samples[i].online)
+        if (!samples[i].online || !rx_fresh[i])
         {
             StopMotorSafe((SentryFeedMotor_e)i, m);
             continue;
@@ -754,12 +759,12 @@ static void UpdateRollers1kHz(uint32_t now_ms, const SentryFeedCommand_s *cmd,
         }
     }
 
-    /* Roller-ready interlock with 80%/65% hysteresis and 60 ms qualification. */
+    /* Roller-ready interlock: strictly forward positive RPM with 80%/65% hysteresis & 60 ms qualification. */
     const uint8_t both_online =
         feed_motors[SENTRY_FEED_ROLLER_L] != NULL && feed_motors[SENTRY_FEED_ROLLER_R] != NULL &&
-        samples[SENTRY_FEED_ROLLER_L].online && samples[SENTRY_FEED_ROLLER_R].online;
-    const float abs_target = fabsf(rpm);
-    if (!both_online || abs_target < SENTRY_FEED_ROLLER_MIN_READY_RPM)
+        samples[SENTRY_FEED_ROLLER_L].online && samples[SENTRY_FEED_ROLLER_R].online &&
+        rx_fresh[SENTRY_FEED_ROLLER_L] && rx_fresh[SENTRY_FEED_ROLLER_R];
+    if (!both_online || rpm < SENTRY_FEED_ROLLER_MIN_READY_RPM)
     {
         rollers_ready = 0u;
         roller_ready_timer_active = 0u;
@@ -767,11 +772,10 @@ static void UpdateRollers1kHz(uint32_t now_ms, const SentryFeedCommand_s *cmd,
         return;
     }
 
-    const float sign_t = rpm >= 0.0f ? 1.0f : -1.0f;
     const float rpm_l = Sign(feed_motors[SENTRY_FEED_ROLLER_L]) * samples[SENTRY_FEED_ROLLER_L].speed_aps / RPM_2_ANGLE_PER_SEC;
     const float rpm_r = Sign(feed_motors[SENTRY_FEED_ROLLER_R]) * samples[SENTRY_FEED_ROLLER_R].speed_aps / RPM_2_ANGLE_PER_SEC;
-    const float ratio_l = (sign_t * rpm_l) / abs_target;
-    const float ratio_r = (sign_t * rpm_r) / abs_target;
+    const float ratio_l = rpm_l / rpm;
+    const float ratio_r = rpm_r / rpm;
     const float ratio_min = fminf(ratio_l, ratio_r);
 
     if (!rollers_ready)
@@ -803,10 +807,10 @@ static void UpdateRollers1kHz(uint32_t now_ms, const SentryFeedCommand_s *cmd,
     /* Diagnostic-only dual-roller simultaneous dip detector (never feeds heat). */
     if (rollers_ready)
     {
-        const float cur_l = sign_t * Sign(feed_motors[SENTRY_FEED_ROLLER_L]) * (float)samples[SENTRY_FEED_ROLLER_L].real_current;
-        const float cur_r = sign_t * Sign(feed_motors[SENTRY_FEED_ROLLER_R]) * (float)samples[SENTRY_FEED_ROLLER_R].real_current;
-        const float spd_l = sign_t * rpm_l;
-        const float spd_r = sign_t * rpm_r;
+        const float cur_l = Sign(feed_motors[SENTRY_FEED_ROLLER_L]) * (float)samples[SENTRY_FEED_ROLLER_L].real_current;
+        const float cur_r = Sign(feed_motors[SENTRY_FEED_ROLLER_R]) * (float)samples[SENTRY_FEED_ROLLER_R].real_current;
+        const float spd_l = rpm_l;
+        const float spd_r = rpm_r;
 
         if (!roller_base_init)
         {
@@ -856,9 +860,11 @@ static void EnterBackoff(DJIMotorInstance *m, uint32_t now_ms, float logical_ang
     {
         StopMotorSafe(SENTRY_FEED_INDEXER, m);
         indexer_mode = SENTRY_FEED_INDEXER_STOP;
+        last_speed_dir = 0;
         unjam_state = SENTRY_FEED_UNJAM_HARD_JAM;
         unjam_level = 3u;
         stall_latched = 1u;
+        fault_ack_armed = 0u;
         fault_latched_ms = now_ms;
         saved_step_valid = 0u;
         ResetObserverState();
@@ -885,6 +891,7 @@ static void EnterBackoff(DJIMotorInstance *m, uint32_t now_ms, float logical_ang
 
     /* Immediate torque cut on trigger tick, switch to SPEED_LOOP for bounded-time backoff. */
     StopMotorSafe(SENTRY_FEED_INDEXER, m);
+    last_speed_dir = 0;
     DJIMotorOuterLoop(m, SPEED_LOOP);
     DJIMotorSetRef(m, -backoff_rpm * RPM_2_ANGLE_PER_SEC);
     DJIMotorEnable(m);
@@ -902,6 +909,7 @@ static void EnterBackoff(DJIMotorInstance *m, uint32_t now_ms, float logical_ang
 static void EnterSettle(DJIMotorInstance *m, uint32_t now_ms)
 {
     StopMotorSafe(SENTRY_FEED_INDEXER, m);
+    last_speed_dir = 0;
     unjam_state = SENTRY_FEED_UNJAM_SETTLE;
     unjam_phase_ms = now_ms;
     jam_energy = 0.0f;
@@ -918,7 +926,7 @@ static void UpdateIndexer1kHz(uint32_t now_ms, float dt_s, uint32_t dt_ms,
 {
     DJIMotorInstance *m = feed_motors[SENTRY_FEED_INDEXER];
     uint8_t inhibit = SENTRY_FEED_INHIBIT_NONE;
-    if (m == NULL || !sample->online)
+    if (m == NULL || !sample->online || !rx_fresh)
         inhibit |= SENTRY_FEED_INHIBIT_OFFLINE;
     if (pmm_latched_off)
         inhibit |= SENTRY_FEED_INHIBIT_PMM_OFF;
@@ -938,11 +946,12 @@ static void UpdateIndexer1kHz(uint32_t now_ms, float dt_s, uint32_t dt_ms,
     const float i_meas_logical = s * (float)sample->real_current;
     const float omega_ref_rad_s = s * m->motor_controller.speed_PID.Ref * FEED_DEG_TO_RAD;
 
-    /* 1. Hard-offline or PMM-off: stop immediately and discard queued steps (prevents reconnect burst). */
-    if (!sample->online || pmm_latched_off)
+    /* 1. Hard-offline, stale CAN feedback, or PMM-off: stop immediately and discard queued steps. */
+    if (!sample->online || !rx_fresh || pmm_latched_off)
     {
         StopMotorSafe(SENTRY_FEED_INDEXER, m);
         indexer_mode = SENTRY_FEED_INDEXER_STOP;
+        last_speed_dir = 0;
         if (unjam_state != SENTRY_FEED_UNJAM_HARD_JAM)
         {
             unjam_state = SENTRY_FEED_UNJAM_NORMAL;
@@ -1010,14 +1019,19 @@ static void UpdateIndexer1kHz(uint32_t now_ms, float dt_s, uint32_t dt_ms,
             }
             else
             {
-                /* Near-target low-speed residual stall check (e.g. STEP mode stuck just short of target). */
+                /* Low-speed stall fallback (covers both slow SPEED < 5.3 rpm and near-target STEP). */
                 jam_energy = fmaxf(0.0f, jam_energy - SENTRY_FEED_JAM_DECAY * dt_s);
                 rev_jam_energy = fmaxf(0.0f, rev_jam_energy - SENTRY_FEED_JAM_DECAY * dt_s);
                 const float abs_cur = fabsf(i_meas_logical);
                 const float abs_rpm = fabsf(sample->speed_aps) / RPM_2_ANGLE_PER_SEC;
+                const uint8_t step_stalled =
+                    (indexer_mode == SENTRY_FEED_INDEXER_STEP) &&
+                    ((indexer_target_deg - logical_angle) > 0.05f * piece_rotor_deg);
+                const uint8_t slow_speed_stalled =
+                    (indexer_mode == SENTRY_FEED_INDEXER_SPEED) &&
+                    (fabsf(omega_ref_rad_s) > 0.5f);
                 if (unjam_state == SENTRY_FEED_UNJAM_NORMAL &&
-                    indexer_mode == SENTRY_FEED_INDEXER_STEP &&
-                    (indexer_target_deg - logical_angle) > 0.25f * piece_rotor_deg &&
+                    (step_stalled || slow_speed_stalled) &&
                     abs_cur >= 0.85f * SENTRY_FEED_INDEXER_MAX_OUT && abs_rpm < 100.0f)
                 {
                     low_speed_stall_ms += dt_ms;
@@ -1080,26 +1094,37 @@ static void UpdateIndexer1kHz(uint32_t now_ms, float dt_s, uint32_t dt_ms,
     {
         last_step_request = cmd->step_request;
         indexer_target_deg = logical_angle;
+        saved_step_valid = 0u;
+        if (unjam_state != SENTRY_FEED_UNJAM_HARD_JAM)
+        {
+            StopMotorSafe(SENTRY_FEED_INDEXER, m);
+            unjam_state = SENTRY_FEED_UNJAM_NORMAL;
+            unjam_level = 0u;
+            indexer_mode = SENTRY_FEED_INDEXER_STOP;
+            last_speed_dir = 0;
+            ResetObserverState();
+        }
     }
 
-    /* 4. L3 Hard-jam fault latch: requires cooldown + explicit STOP ack (never auto-clears from operator post-shot STOP). */
+    /* 4. L3 Hard-jam fault latch: requires cooldown + one-shot rising-edge explicit clear_fault + STOP. */
     if (stall_latched)
     {
         StopMotorSafe(SENTRY_FEED_INDEXER, m);
         indexer_mode = SENTRY_FEED_INDEXER_STOP;
+        last_speed_dir = 0;
         unjam_state = SENTRY_FEED_UNJAM_HARD_JAM;
         last_step_request = cmd->step_request;
         indexer_target_deg = logical_angle;
+        if (!clear_fault)
+            fault_ack_armed = 1u;
         const uint32_t fault_age = (uint32_t)(now_ms - fault_latched_ms);
         const uint8_t explicit_ack =
-            (mode == SENTRY_FEED_INDEXER_STOP) && clear_fault &&
+            (mode == SENTRY_FEED_INDEXER_STOP) && clear_fault && fault_ack_armed &&
             (fault_age >= SENTRY_FEED_FAULT_EXPLICIT_COOLDOWN_MS);
-        const uint8_t jlink_stop_ack =
-            (src == SENTRY_FEED_SRC_JLINK) && (mode == SENTRY_FEED_INDEXER_STOP) &&
-            (fault_age >= SENTRY_FEED_FAULT_STOP_COOLDOWN_MS);
-        if (explicit_ack || jlink_stop_ack)
+        if (explicit_ack)
         {
             stall_latched = 0u;
+            fault_ack_armed = 0u;
             unjam_state = SENTRY_FEED_UNJAM_NORMAL;
             unjam_level = 0u;
             unjam_attempts = 0u;
@@ -1213,6 +1238,7 @@ static void UpdateIndexer1kHz(uint32_t now_ms, float dt_s, uint32_t dt_ms,
     {
         StopMotorSafe(SENTRY_FEED_INDEXER, m);
         indexer_mode = mode;
+        last_speed_dir = 0;
         indexer_target_deg = logical_angle;
         last_step_request = cmd->step_request;
         jam_energy = 0.0f;
@@ -1228,6 +1254,17 @@ static void UpdateIndexer1kHz(uint32_t now_ms, float dt_s, uint32_t dt_ms,
     if (mode == SENTRY_FEED_INDEXER_SPEED)
     {
         const float eff_rpm = (req_rpm > 0.0f) ? fminf(req_rpm, heat_max_rpm) : req_rpm;
+        const int8_t speed_dir = (eff_rpm > 0.0f) ? 1 : ((eff_rpm < 0.0f) ? -1 : 0);
+        if (speed_dir != 0 && last_speed_dir != 0 && speed_dir != last_speed_dir)
+        {
+            blanking_ms = SENTRY_FEED_BLANK_MS;
+            jam_energy = 0.0f;
+            rev_jam_energy = 0.0f;
+            low_speed_stall_ms = 0u;
+        }
+        if (speed_dir != 0)
+            last_speed_dir = speed_dir;
+
         const uint8_t was_stopped = (m->stop_flag != MOTOR_ENALBED);
         DJIMotorOuterLoop(m, SPEED_LOOP);
         DJIMotorSetRef(m, eff_rpm * SENTRY_FEED_INDEXER_RATIO * RPM_2_ANGLE_PER_SEC);
@@ -1239,13 +1276,17 @@ static void UpdateIndexer1kHz(uint32_t now_ms, float dt_s, uint32_t dt_ms,
         }
 
         /* Manual reverse stall protection (stops and latches fault; never auto-forwards). */
-        if (eff_rpm < 0.0f && rev_jam_energy >= SENTRY_FEED_JAM_E_TRIG)
+        if (eff_rpm < 0.0f &&
+            (rev_jam_energy >= SENTRY_FEED_JAM_E_TRIG ||
+             low_speed_stall_ms >= SENTRY_FEED_LOW_SPEED_STALL_MS))
         {
             StopMotorSafe(SENTRY_FEED_INDEXER, m);
             indexer_mode = SENTRY_FEED_INDEXER_STOP;
+            last_speed_dir = 0;
             unjam_state = SENTRY_FEED_UNJAM_HARD_JAM;
             unjam_level = 3u;
             stall_latched = 1u;
+            fault_ack_armed = 0u;
             fault_latched_ms = now_ms;
             ResetObserverState();
             inhibit |= SENTRY_FEED_INHIBIT_HARD_JAM;
@@ -1383,6 +1424,9 @@ void SentryFeedInit(SentryFeedRxIdTakenFn rx_id_taken)
     memset(&usb_mailbox, 0, sizeof(usb_mailbox));
     memset(&ref_mailbox, 0, sizeof(ref_mailbox));
     ref_mailbox_valid = 0u;
+    usb_isr_disable_flag = 0u;
+    jlink_task_last_hb = 0u;
+    jlink_task_hb_seen = 0u;
     memset(&status_shadow, 0, sizeof(status_shadow));
     memset(&diag_shadow, 0, sizeof(diag_shadow));
     status_shadow.magic = SENTRY_FEED_CMD_MAGIC;
@@ -1399,10 +1443,13 @@ void SentryFeedInit(SentryFeedRxIdTakenFn rx_id_taken)
     jlink_heartbeat_seen_total = 0u;
     usb_blocked_until_new_seq = 0u;
     usb_blocked_seq = 0u;
+    usb_expired_latched = 0u;
+    usb_expired_seq = 0u;
     active_source = SENTRY_FEED_SRC_NONE;
     was_active = 0u;
 
     indexer_mode = SENTRY_FEED_INDEXER_STOP;
+    last_speed_dir = 0;
     last_step_request = 0u;
     indexer_angle_synced = 0u;
     indexer_target_deg = 0.0f;
@@ -1412,6 +1459,7 @@ void SentryFeedInit(SentryFeedRxIdTakenFn rx_id_taken)
     unjam_level = 0u;
     unjam_attempts = 0u;
     stall_latched = 0u;
+    fault_ack_armed = 0u;
     fault_latched_ms = 0u;
     total_unjams_count = 0u;
     unjam_phase_ms = 0u;
@@ -1481,6 +1529,9 @@ void SentryFeedSetUsbCommandEx(uint32_t rx_ms, uint8_t enabled, uint8_t mode,
                                float indexer_rpm, float roller_rpm)
 {
 #if SENTRY_FEED_ENABLED
+    /* Reject malformed enabled frames with reserved mode without renewing authority or clearing faults. */
+    if (enabled && mode > SENTRY_FEED_INDEXER_STEP)
+        return;
     taskENTER_CRITICAL();
     usb_mailbox.cmd.magic = SENTRY_FEED_CMD_MAGIC;
     usb_mailbox.cmd.indexer_mode = mode <= SENTRY_FEED_INDEXER_STEP ? mode : SENTRY_FEED_INDEXER_STOP;
@@ -1501,6 +1552,13 @@ void SentryFeedSetUsbCommandEx(uint32_t rx_ms, uint8_t enabled, uint8_t mode,
     (void)rx_ms; (void)enabled; (void)mode; (void)step_request;
     (void)rollers_on; (void)clear_fault; (void)disable_seen;
     (void)indexer_rpm; (void)roller_rpm;
+#endif
+}
+
+void SentryFeedNotifyUsbDisableFromIsr(void)
+{
+#if SENTRY_FEED_ENABLED
+    usb_isr_disable_flag = 1u;
 #endif
 }
 
@@ -1549,10 +1607,13 @@ void SentryFeedMotorTick(uint32_t now_ms)
     MotorSample_s samples[SENTRY_FEED_MOTOR_COUNT];
     memset(samples, 0, sizeof(samples));
 
+    uint8_t isr_disable = 0u;
     taskENTER_CRITICAL();
     jm = jlink_mailbox;
     um = usb_mailbox;
     usb_mailbox.disable_latched = 0u;
+    isr_disable = usb_isr_disable_flag;
+    usb_isr_disable_flag = 0u;
     rm = ref_mailbox;
     rm_valid = ref_mailbox_valid;
     for (uint8_t i = 0u; i < SENTRY_FEED_MOTOR_COUNT; ++i)
@@ -1571,7 +1632,7 @@ void SentryFeedMotorTick(uint32_t now_ms)
     taskEXIT_CRITICAL();
 
     /* Track per-motor CAN RX freshness using rx_seq (independent of DWT feed_cnt). */
-    uint8_t idx_rx_fresh = 0u;
+    uint8_t motor_rx_fresh[SENTRY_FEED_MOTOR_COUNT] = {0};
     for (uint8_t i = 0u; i < SENTRY_FEED_MOTOR_COUNT; ++i)
     {
         if (!samples[i].online)
@@ -1596,15 +1657,23 @@ void SentryFeedMotorTick(uint32_t now_ms)
             motor_rx[i].last_rx_ms = now_ms;
             motor_rx[i].feedback_frames += delta;
         }
+        if (motor_rx[i].valid)
+        {
+            motor_rx_fresh[i] =
+                ((uint32_t)(now_ms - motor_rx[i].last_rx_ms) <= SENTRY_FEED_RX_STALE_MS) ? 1u : 0u;
+        }
     }
-    if (samples[SENTRY_FEED_INDEXER].online && motor_rx[SENTRY_FEED_INDEXER].valid)
-    {
-        idx_rx_fresh = ((uint32_t)(now_ms - motor_rx[SENTRY_FEED_INDEXER].last_rx_ms) <= SENTRY_FEED_RX_STALE_MS);
-    }
+    const uint8_t idx_rx_fresh = motor_rx_fresh[SENTRY_FEED_INDEXER];
 
     /* Evaluate J-Link session freshness (session-scoped arming; magic=0 resets session). */
     uint8_t jlink_fresh = 0u;
-    if (!jm.valid || jm.cmd.magic != SENTRY_FEED_CMD_MAGIC)
+    if (isr_disable)
+    {
+        /* USB disable received in ISR dominates all sources on the very next 1 kHz tick. */
+        jlink_session_armed = 0u;
+        jlink_session_active = 0u;
+    }
+    else if (!jm.valid || jm.cmd.magic != SENTRY_FEED_CMD_MAGIC)
     {
         jlink_session_armed = 0u;
         jlink_session_active = 0u;
@@ -1617,27 +1686,27 @@ void SentryFeedMotorTick(uint32_t now_ms)
             jlink_session_armed = 1u;
             jlink_session_active = 0u;
             jlink_last_hb = hb;
-            jlink_last_hb_ms = now_ms;
+            jlink_last_hb_ms = jm.rx_ms;
         }
         else if (hb != jlink_last_hb)
         {
             jlink_session_active = 1u;
             jlink_last_hb = hb;
-            jlink_last_hb_ms = now_ms;
+            jlink_last_hb_ms = jm.rx_ms;
             jlink_heartbeat_seen_total++;
         }
-        else if (jlink_session_active &&
-                 (uint32_t)(now_ms - jlink_last_hb_ms) > SENTRY_FEED_CMD_TIMEOUT_MS)
+        const int32_t j_age_s = (int32_t)(now_ms - jlink_last_hb_ms);
+        const uint32_t j_age_ms = (j_age_s < 0 && j_age_s >= -5) ? 0u : (uint32_t)j_age_s;
+        if (jlink_session_active && j_age_ms > SENTRY_FEED_CMD_TIMEOUT_MS)
         {
             jlink_session_armed = 0u;
             jlink_session_active = 0u;
         }
-        jlink_fresh = jlink_session_active &&
-                      ((uint32_t)(now_ms - jlink_last_hb_ms) <= SENTRY_FEED_CMD_TIMEOUT_MS);
+        jlink_fresh = jlink_session_active && (j_age_ms <= SENTRY_FEED_CMD_TIMEOUT_MS);
     }
 
-    /* Evaluate USB freshness (respect sticky disable and explicit handover after J-Link release). */
-    if (um.disable_latched)
+    /* Evaluate USB freshness (respect ISR disable, sticky disable, wrap-safe expiry, and handover). */
+    if (um.disable_latched || isr_disable)
     {
         usb_blocked_until_new_seq = 1u;
         usb_blocked_seq = um.seq;
@@ -1648,12 +1717,22 @@ void SentryFeedMotorTick(uint32_t now_ms)
         usb_blocked_until_new_seq = 1u;
         usb_blocked_seq = um.seq;
     }
-    if (usb_blocked_until_new_seq && um.seen && um.enabled && um.seq != usb_blocked_seq)
+    if (usb_blocked_until_new_seq && !isr_disable && um.seen && um.enabled && um.seq != usb_blocked_seq)
         usb_blocked_until_new_seq = 0u;
+    if (usb_expired_latched && um.seq != usb_expired_seq)
+        usb_expired_latched = 0u;
+
+    const int32_t u_age_s = (int32_t)(now_ms - um.rx_ms);
+    const uint32_t u_age_ms = (u_age_s < 0 && u_age_s >= -5) ? 0u : (uint32_t)u_age_s;
+    if (um.seen && um.enabled && u_age_ms > SENTRY_FEED_CMD_TIMEOUT_MS)
+    {
+        usb_expired_latched = 1u;
+        usb_expired_seq = um.seq;
+    }
 
     const uint8_t usb_fresh =
-        !jlink_fresh && !usb_blocked_until_new_seq && um.seen && um.enabled &&
-        ((uint32_t)(now_ms - um.rx_ms) <= SENTRY_FEED_CMD_TIMEOUT_MS);
+        !isr_disable && !jlink_fresh && !usb_blocked_until_new_seq && !usb_expired_latched &&
+        um.seen && um.enabled && (u_age_ms <= SENTRY_FEED_CMD_TIMEOUT_MS);
 
     const uint8_t new_source =
         jlink_fresh ? SENTRY_FEED_SRC_JLINK : (usb_fresh ? SENTRY_FEED_SRC_USB : SENTRY_FEED_SRC_NONE);
@@ -1696,12 +1775,15 @@ void SentryFeedMotorTick(uint32_t now_ms)
         if (pmm_latched_off)
             inhibit_flags |= SENTRY_FEED_INHIBIT_PMM_OFF;
         if (stall_latched)
+        {
+            fault_ack_armed = 1u;
             inhibit_flags |= SENTRY_FEED_INHIBIT_HARD_JAM;
+        }
     }
     else
     {
         was_active = 1u;
-        UpdateRollers1kHz(now_ms, cmd, samples);
+        UpdateRollers1kHz(now_ms, cmd, samples, motor_rx_fresh);
         UpdateIndexer1kHz(now_ms, dt_s, dt_ms, new_source, source_changed, clear_fault,
                           cmd, &samples[SENTRY_FEED_INDEXER], idx_rx_fresh,
                           heat_inhibit, heat_max_rpm, &inhibit_flags);
@@ -1715,9 +1797,8 @@ void SentryFeedMotorTick(uint32_t now_ms)
 
 void SentryFeedTask(uint32_t now_ms)
 {
-    (void)now_ms;
 #if SENTRY_FEED_ENABLED
-    /* Poll J-Link command block with double-read heartbeat check to reject torn writes. */
+    /* Poll J-Link command block: commit ONLY on a new heartbeat (writer updates body before heartbeat). */
     FetchCommand();
     const uint32_t magic1 = CMD.magic;
     const uint32_t hb1 = CMD.heartbeat;
@@ -1736,18 +1817,25 @@ void SentryFeedTask(uint32_t now_ms)
 
     if (magic1 != SENTRY_FEED_CMD_MAGIC || magic2 != SENTRY_FEED_CMD_MAGIC)
     {
+        jlink_task_hb_seen = 0u;
         taskENTER_CRITICAL();
         jlink_mailbox.valid = 0u;
         jlink_mailbox.cmd.magic = 0u;
         taskEXIT_CRITICAL();
     }
-    else if (hb1 == hb2)
+    else if (hb1 == hb2 && (!jlink_task_hb_seen || hb1 != jlink_task_last_hb))
     {
-        taskENTER_CRITICAL();
-        jlink_mailbox.valid = 1u;
-        jlink_mailbox.clear_fault = (snap.reserved & 0x01u) ? 1u : 0u;
-        jlink_mailbox.cmd = snap;
-        taskEXIT_CRITICAL();
+        if (snap.indexer_mode <= SENTRY_FEED_INDEXER_STEP)
+        {
+            jlink_task_last_hb = hb1;
+            jlink_task_hb_seen = 1u;
+            taskENTER_CRITICAL();
+            jlink_mailbox.valid = 1u;
+            jlink_mailbox.clear_fault = (snap.reserved & 0x01u) ? 1u : 0u;
+            jlink_mailbox.rx_ms = now_ms;
+            jlink_mailbox.cmd = snap;
+            taskEXIT_CRITICAL();
+        }
     }
 
     /* Copy published 1 kHz status & diagnostics out to J-Link memory and flush cache. */
@@ -1885,6 +1973,7 @@ void SentryFeedSetReferee(uint32_t now_ms, const SentryFeedReferee_s *ref)
 {
     (void)now_ms; (void)ref;
 }
+void SentryFeedNotifyUsbDisableFromIsr(void) {}
 uint8_t SentryFeedUsesRxId(const FDCAN_HandleTypeDef *bus, uint32_t rx_id)
 {
     (void)bus; (void)rx_id;

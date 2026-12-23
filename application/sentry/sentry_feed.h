@@ -162,7 +162,8 @@ typedef struct
 
 typedef struct
 {
-    uint8_t referee_online;
+    uint8_t referee_online;    /* both 0x0201 state and 0x0202 power/heat fresh */
+    uint8_t state_online;      /* 0x0201 robot state fresh (PMM 24V & limits valid) */
     uint8_t match_active;      /* game_progress == 4 */
     uint8_t pmm_feed_power_on; /* 0x0201 power_management_feed_output */
     uint8_t power_counter;     /* 0x0202 packet sequence counter */
@@ -176,6 +177,7 @@ typedef struct
 _Static_assert(sizeof(SentryFeedCommand_s) == 20u, "SentryFeedCommand_s ABI changed");
 _Static_assert(sizeof(SentryFeedMotorStatus_s) == 28u, "SentryFeedMotorStatus_s ABI changed");
 _Static_assert(sizeof(SentryFeedStatus_s) == 112u, "SentryFeedStatus_s ABI changed");
+_Static_assert(sizeof(SentryFeedDiag_s) == 76u, "SentryFeedDiag_s ABI changed");
 
 /**
  * Returns non-zero if (bus, rx_id) is already taken by another motor. The
@@ -196,6 +198,8 @@ void SentryFeedSetUsbCommandEx(uint32_t rx_ms, uint8_t enabled, uint8_t indexer_
                                uint8_t step_request, uint8_t rollers_on,
                                uint8_t clear_fault, uint8_t disable_seen,
                                float indexer_rpm, float roller_rpm);
+/* Immediate ISR notification when USB 0x03 disable arrives (dominates at 1 kHz). */
+void SentryFeedNotifyUsbDisableFromIsr(void);
 /* Push latest referee power/heat/shot telemetry from StartROBOTTASK. */
 void SentryFeedSetReferee(uint32_t now_ms, const SentryFeedReferee_s *ref);
 /* 1 if a registered feed motor sends feedback on rx_id on this bus. */

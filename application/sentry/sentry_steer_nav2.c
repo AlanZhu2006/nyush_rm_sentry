@@ -643,7 +643,10 @@ static void DecodeCommandFrame(const uint8_t *frame)
         rx_feed_step_request = frame[10];
         rx_feed_flags = frame[12];
         if ((frame[12] & FEED_FLAG_ENABLE) == 0u)
+        {
             rx_feed_disable_seen = 1u;
+            SentryFeedNotifyUsbDisableFromIsr();
+        }
         rx_feed_ms = (uint32_t)(xTaskGetTickCountFromISR() * portTICK_PERIOD_MS);
         rx_feed_sequence = (uint16_t)(rx_feed_sequence + 1u);
         return;
@@ -1847,6 +1850,7 @@ static void UpdateChassisSensors(uint32_t now_ms)
             data.feed_17mm_1_barrel_heat : data.feed_17mm_2_barrel_heat;
         telemetry.barrel_heat_limit = state.feed_barrel_heat_limit;
         feed_ref.referee_online = telemetry.referee_online;
+        feed_ref.state_online = (online && state_fresh) ? 1u : 0u;
         feed_ref.match_active = (game.game_progress == 4u) ? 1u : 0u;
         feed_ref.pmm_feed_power_on = state.power_management_feed_output ? 1u : 0u;
         feed_ref.power_counter = power_seq;

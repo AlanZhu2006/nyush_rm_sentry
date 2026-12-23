@@ -193,6 +193,12 @@ void PIDInit(PIDInstance *pid, PID_Init_Config_s *c)
 float PIDCalculate(PIDInstance *pid, float measure, float ref)
 {
     const float dt = 0.001f;
+    if (!isfinite(measure) || !isfinite(ref))
+    {
+        pid->Output = 0.0f;
+        pid->ITerm = 0.0f;
+        return 0.0f;
+    }
     pid->Measure = measure;
     pid->Ref = ref;
     pid->Err = ref - measure;
@@ -217,8 +223,10 @@ float PIDCalculate(PIDInstance *pid, float measure, float ref)
     }
     else
     {
-        pid->Output = 0.0f;
+        pid->Pout = 0.0f;
         pid->ITerm = 0.0f;
+        pid->Dout = 0.0f;
+        pid->Output = pid->Iout;
     }
     pid->Last_Measure = pid->Measure;
     pid->Last_Output = pid->Output;
@@ -321,6 +329,8 @@ void h_measure(int i, float speed_aps, float total_angle, int current, int advan
     if (advance_rx)
         motors[i].rx_seq++;
 }
+void h_bump_rx(int i) { motors[i].rx_seq++; }
+void h_usb_isr_disable(void) { SentryFeedNotifyUsbDisableFromIsr(); }
 void h_pre_current(int i, float v) { motors[i].motor_controller.pre_current_ref = v; }
 void h_cmd(uint32_t magic, uint32_t hb, int mode, int step, int rollers, int clear_fault, float irpm, float rrpm)
 {
@@ -337,11 +347,12 @@ void h_usb_cmd(uint32_t rx_ms, int enabled, int mode, int step, int rollers, int
                               (uint8_t)rollers, (uint8_t)clear_fault, (uint8_t)disable_seen,
                               irpm, rrpm);
 }
-void h_referee(uint32_t now_ms, int online, int match_active, int pmm_on, int pwr_cnt, int shot_cnt,
-               int heat, int limit, int cooling, float speed)
+void h_referee_ex(uint32_t now_ms, int online, int state_online, int match_active, int pmm_on,
+                  int pwr_cnt, int shot_cnt, int heat, int limit, int cooling, float speed)
 {
     SentryFeedReferee_s r = {
         .referee_online = (uint8_t)online,
+        .state_online = (uint8_t)state_online,
         .match_active = (uint8_t)match_active,
         .pmm_feed_power_on = (uint8_t)pmm_on,
         .power_counter = (uint8_t)pwr_cnt,
@@ -352,6 +363,11 @@ void h_referee(uint32_t now_ms, int online, int match_active, int pmm_on, int pw
         .bullet_speed = speed,
     };
     SentryFeedSetReferee(now_ms, &r);
+}
+void h_referee(uint32_t now_ms, int online, int match_active, int pmm_on, int pwr_cnt, int shot_cnt,
+               int heat, int limit, int cooling, float speed)
+{
+    h_referee_ex(now_ms, online, online, match_active, pmm_on, pwr_cnt, shot_cnt, heat, limit, cooling, speed);
 }
 uint32_t h_runtime_status(void)
 {
@@ -403,6 +419,7 @@ float h_diag_f(int idx)
 int h_sizeof_cmd(void) { return (int)sizeof(SentryFeedCommand_s); }
 int h_sizeof_motor(void) { return (int)sizeof(SentryFeedMotorStatus_s); }
 int h_sizeof_status(void) { return (int)sizeof(SentryFeedStatus_s); }
+int h_sizeof_diag(void) { return (int)sizeof(SentryFeedDiag_s); }
 """
 
 MAGIC = 0x46454544
@@ -442,6 +459,7 @@ def build_shared_lib(tmp: Path, tag: str, indexer_reverse: str = "MOTOR_DIRECTIO
     L.h_motor_step_1ms.argtypes = [ctypes.c_uint32]
     L.h_task.argtypes = [ctypes.c_uint32]
     L.h_measure.argtypes = [ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_int]
+    L.h_bump_rx.argtypes = [ctypes.c_int]
     L.h_pre_current.argtypes = [ctypes.c_int, ctypes.c_float]
     L.h_cmd.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int, ctypes.c_int,
                         ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_float]
@@ -450,6 +468,9 @@ def build_shared_lib(tmp: Path, tag: str, indexer_reverse: str = "MOTOR_DIRECTIO
     L.h_referee.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                             ctypes.c_int, ctypes.c_float]
+    L.h_referee_ex.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                               ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                               ctypes.c_int, ctypes.c_int, ctypes.c_float]
     return L
 
 
@@ -574,12 +595,12 @@ class FeedControlTest(unittest.TestCase):
         L = L or self.L
         for _ in range(total_ms):
             self.now = (self.now + 1) & 0xFFFFFFFF
+            if refresh_rx:
+                for i in range(3):
+                    L.h_bump_rx(i)
             if run_task and (self.now % 5 == 0):
                 L.h_task(self.now)
             L.h_motor_step_1ms(self.now)
-            if refresh_rx:
-                for i in range(3):
-                    pass
         if run_task:
             L.h_task(self.now)
 
@@ -608,6 +629,7 @@ class FeedControlTest(unittest.TestCase):
         self.assertEqual(self.L.h_sizeof_cmd(), 20)
         self.assertEqual(self.L.h_sizeof_motor(), 28)
         self.assertEqual(self.L.h_sizeof_status(), 112)
+        self.assertEqual(self.L.h_sizeof_diag(), 76)
         self.assertEqual(self.L.h_diag_u32(0), DIAG_MAGIC)
         self.assertEqual(self.L.h_diag_u32(1), 1)
         self.assertEqual(self.L.h_crit_depth(), 0)
@@ -626,18 +648,20 @@ class FeedControlTest(unittest.TestCase):
                 void SCB_InvalidateDCache_by_Addr(void *a, int32_t s) { (void)a; (void)s; }
                 void SCB_CleanDCache_by_Addr(void *a, int32_t s) { (void)a; (void)s; }
                 int main(void) {
-                    uint8_t f = 0, r = 0; uint16_t st = 0;
+                    uint8_t f = 0xAA, r = 0xBB; uint16_t st = 0xCCDD;
                     SentryFeedReferee_s ref = {0};
                     SentryFeedInit(0);
                     SentryFeedSetUsbCommand(0, 1, 1, 0, 1, 10.0f, 1000.0f);
                     SentryFeedSetUsbCommandEx(0, 1, 1, 0, 1, 0, 0, 10.0f, 1000.0f);
+                    SentryFeedNotifyUsbDisableFromIsr();
                     SentryFeedSetReferee(0, &ref);
                     SentryFeedMotorTick(1);
                     SentryFeedTask(5);
-                    (void)SentryFeedUsesRxId(&hfdcan3, 0x206);
-                    (void)SentryFeedOnlineBitmap();
+                    if (SentryFeedUsesRxId(&hfdcan3, 0x206) != 0) return 1;
+                    if (SentryFeedOnlineBitmap() != 0) return 2;
                     SentryFeedGetRuntimeStatus(&f, &st, &r);
-                    return f != 0;
+                    if (f != 0 || st != 0 || r != 0) return 3;
+                    return 0;
                 }
             """))
             out = d / "test_bin"
@@ -1063,6 +1087,162 @@ class FeedControlTest(unittest.TestCase):
         self.L.h_measure(M_IDX, +1000.0, 3.0 * PIECE_ROTOR_DEG, +500, 1)
         self.step_ms(5)
         self.assertEqual(self.L.h_diag_u32(11), shots_before, "re-crossing backed-off angle must not double count")
+
+    # --- 11. Round-2 Safety Regressions (Claude + Codex) --------------------
+    def test_r2_p0_usb_isr_disable_dominates_all_sources_with_robottask_paused(self):
+        # Active USB command -> ISR disable stops output on next 1 kHz tick even with ROBOTTASK paused!
+        self.L.h_usb_cmd(self.now, 1, 0, 0, 1, 0, 0, 0.0, 1500.0)
+        self.step_ms(5, run_task=False)
+        self.assertTrue(self.L.h_enabled(M_RL))
+        self.L.h_usb_isr_disable()
+        self.step_ms(1, run_task=False)
+        self.assertFalse(self.L.h_enabled(M_RL))
+        self.assertEqual(self.L.h_tx_cmd(M_RL), 0)
+
+        # Active J-Link session -> USB ISR disable ALSO dominates J-Link on the very next 1 kHz tick!
+        self.jlink_cmd(mode=1, rollers=0, irpm=20.0, beats=2)
+        self.assertTrue(self.L.h_enabled(M_IDX))
+        self.L.h_usb_isr_disable()
+        self.step_ms(1, run_task=False)
+        self.assertFalse(self.L.h_enabled(M_IDX))
+        self.assertEqual(self.L.h_tx_cmd(M_IDX), 0)
+
+    def test_r2_p0_pmm_off_latches_from_state_online_during_heat_outage(self):
+        self.L.h_usb_cmd(self.now, 1, 1, 0, 1, 0, 0, 20.0, 1500.0)
+        self.spin_up_rollers(1500.0, 75)
+        self.assertTrue(self.L.h_enabled(M_IDX))
+
+        # 0x0202 heat packet lost (referee_online=0), but 0x0201 state_online=1 reports PMM 24V OFF!
+        self.L.h_referee_ex(self.now, 0, 1, 1, 0, 0, 0, 0, 200, 40, 0.0)
+        self.step_ms(5)
+        self.assertEqual(self.L.h_diag_u32(8), 1, "PMM off must latch from 0x0201 state_online alone")
+        self.assertFalse(self.L.h_enabled(M_IDX))
+        self.assertFalse(self.L.h_enabled(M_RL))
+
+    def test_r2_p1_reverse_rollers_not_ready_and_slow_speed_stall_trips(self):
+        # Negative roller target tracking -1500 rpm MUST NOT qualify rollers_ready!
+        self.L.h_usb_cmd(self.now, 1, 1, 0, 1, 0, 0, 20.0, -1500.0)
+        self.spin_up_rollers(-1500.0, 90)
+        self.assertEqual(self.L.h_diag_u32(6), 0, "reverse rollers must never qualify ready")
+        self.assertFalse(self.L.h_enabled(M_IDX))
+
+        # Slow forward SPEED (3.0 output rpm < 5.3 rpm OMEGA_MIN) blocked -> low_speed_stall_ms trips!
+        self._reset(self.L)
+        plant = IndexerPlant(reverse=False)
+        plant.wall_deg = 20.0
+        plant.wall_clears_below = None
+        self.jlink_cmd(mode=1, rollers=0, irpm=3.0, beats=2)
+        tripped = False
+        for k in range(500):
+            if k % 50 == 0:
+                self.hb += 1
+                self.L.h_cmd(MAGIC, self.hb, 1, 0, 0, 0, 3.0, 0.0)
+            self._run_plant_step(self.L, plant)
+            if self.L.h_diag_u32(9) >= 1:
+                tripped = True
+                break
+        self.assertTrue(tripped, "slow SPEED (<5.3 rpm) stall must trigger anti-jam backoff")
+
+    def test_r2_p1_l3_requires_rising_edge_clear_and_rejects_ordinary_jlink_stop(self):
+        plant = IndexerPlant(reverse=False)
+        plant.wall_deg = 50.0
+        plant.rev_wall_deg = 20.0
+        self.jlink_cmd(mode=1, rollers=0, irpm=20.0, beats=2)
+        for k in range(1500):
+            if k % 50 == 0:
+                self.hb += 1
+                # Hold clear_fault=1 ALREADY during jam -> must NOT auto-clear!
+                self.L.h_cmd(MAGIC, self.hb, 1, 0, 0, 1, 20.0, 0.0)
+            self._run_plant_step(self.L, plant)
+            if self.L.h_status_u32(5) == 1:
+                break
+        self.assertEqual(self.L.h_status_u32(5), 1, "L3 must latch")
+
+        # Held clear_fault=1 + STOP for 800 ms without dropping clear_fault to 0 first -> MUST stay latched!
+        for _ in range(16):
+            self.hb += 1
+            self.L.h_cmd(MAGIC, self.hb, 0, 0, 0, 1, 0.0, 0.0)
+            self.step_ms(50)
+        self.assertEqual(self.L.h_status_u32(5), 1, "held clear_fault=1 without rising edge must not clear")
+
+        # Ordinary J-Link STOP with clear_fault=0 for 1200 ms -> MUST NOT clear (jlink_stop_ack removed)!
+        for _ in range(24):
+            self.hb += 1
+            self.L.h_cmd(MAGIC, self.hb, 0, 0, 0, 0, 0.0, 0.0)
+            self.step_ms(50)
+        self.assertEqual(self.L.h_status_u32(5), 1, "ordinary J-Link STOP must not clear L3")
+
+        # Now rising edge clear_fault 0 -> 1 with STOP clears L3 cleanly!
+        self.hb += 1
+        self.L.h_cmd(MAGIC, self.hb, 0, 0, 0, 1, 0.0, 0.0)
+        self.step_ms(10)
+        self.assertEqual(self.L.h_status_u32(5), 0, "rising-edge explicit clear_fault+STOP must clear L3")
+
+    def test_r2_p1_source_change_aborts_backoff_and_discards_saved_step(self):
+        plant = IndexerPlant(reverse=False)
+        self.L.h_usb_cmd(self.now, 1, 2, 0, 1, 0, 0, 0.0, 1500.0)
+        self.spin_up_rollers(1500.0, 75)
+        plant.wall_deg = 200.0
+        self.L.h_usb_cmd(self.now, 1, 2, 1, 1, 0, 0, 0.0, 1500.0)
+        for k in range(400):
+            if k % 50 == 0:
+                self.L.h_usb_cmd(self.now, 1, 2, 1, 1, 0, 0, 0.0, 1500.0)
+            self.L.h_measure(M_RL, -1500.0 * 6.0, 0.0, -400, 1)
+            self.L.h_measure(M_RR, +1500.0 * 6.0, 0.0, +400, 1)
+            self._run_plant_step(self.L, plant)
+            if self.L.h_diag_u32(2) == 1:
+                break
+        self.assertEqual(self.L.h_diag_u32(2), 1, "USB STEP entered backoff")
+
+        # J-Link takes over mid-backoff -> must immediately abort backoff and discard saved USB target!
+        self.jlink_cmd(mode=0, rollers=0, beats=2)
+        self.assertEqual(self.L.h_diag_u32(2), 0, "source change must abort active backoff")
+        self.assertFalse(self.L.h_enabled(M_IDX))
+
+    def test_r2_p1_tick_skew_49day_wrap_expiry_and_reserved_mode_rejection(self):
+        # 1. Tick skew: rx_ms = now + 2 ms must NOT falsely expire!
+        self.L.h_usb_cmd((self.now + 2) & 0xFFFFFFFF, 1, 0, 0, 1, 0, 0, 0.0, 1500.0)
+        self.step_ms(1, run_task=False)
+        self.assertTrue(self.L.h_enabled(M_RL), "small negative tick skew must not falsely expire")
+
+        # 2. Expire command (> 300 ms), then simulate 32-bit full wrap back to age 50 ms -> MUST stay expired!
+        cmd_t = self.now
+        self.L.h_usb_cmd(cmd_t, 1, 0, 0, 1, 0, 0, 0.0, 1500.0)
+        self.step_ms(5, run_task=False)
+        self.assertTrue(self.L.h_enabled(M_RL))
+        self.step_ms(305, run_task=False)
+        self.assertFalse(self.L.h_enabled(M_RL))
+        # Wrap now back to cmd_t + 50 (simulating 49.7-day wrap without new seq)
+        self.now = (cmd_t + 50) & 0xFFFFFFFF
+        self.step_ms(5, run_task=False)
+        self.assertFalse(self.L.h_enabled(M_RL), "expired USB lease must never reactivate after 32-bit wrap")
+
+        # 3. Reserved mode=3 while enabled MUST be rejected without renewing authority!
+        self.L.h_usb_cmd(self.now, 1, 3, 0, 1, 1, 0, 0.0, 1500.0)
+        self.step_ms(5, run_task=False)
+        self.assertFalse(self.L.h_enabled(M_RL), "reserved mode=3 must not renew authority")
+
+    def test_r2_p2_speed_sign_flip_blanking_and_stale_rx_output_cutoff(self):
+        plant = IndexerPlant(reverse=False)
+        self.jlink_cmd(mode=1, rollers=0, irpm=25.0, beats=2)
+        for k in range(150):
+            if k % 50 == 0:
+                self.hb += 1
+                self.L.h_cmd(MAGIC, self.hb, 1, 0, 0, 0, 25.0, 0.0)
+            self._run_plant_step(self.L, plant)
+        # Abruptly reverse from +25 rpm to -25 rpm -> sign-flip blanking prevents false L3 latch!
+        for k in range(150):
+            if k % 50 == 0:
+                self.hb += 1
+                self.L.h_cmd(MAGIC, self.hb, 1, 0, 0, 0, -25.0, 0.0)
+            self._run_plant_step(self.L, plant)
+        self.assertEqual(self.L.h_status_u32(5), 0, "abrupt forward->reverse flip must not false-latch L3")
+
+        # Freeze rx_seq for 60 ms (> SENTRY_FEED_RX_STALE_MS=50) -> motor stops safely with INHIBIT_OFFLINE!
+        self.step_ms(60, refresh_rx=False)
+        self.assertFalse(self.L.h_enabled(M_IDX), "stale CAN RX > 50 ms must cut indexer torque")
+        self.assertTrue(self.L.h_diag_u32(5) & 0x01, "INHIBIT_OFFLINE must be asserted on stale CAN RX")
+        self.assertEqual(self.L.h_diag_u32(9), 0, "stale CAN RX must not count as jam")
 
 
 if __name__ == "__main__":
