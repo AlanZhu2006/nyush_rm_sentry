@@ -1424,7 +1424,11 @@ function initPanel(
       const stalled = fs?.stalled === true;
       const inhibitedFeed = fs?.inhibited === true;
       const canFeed = allowChassis && healthKnown && mcuUsbSupported && feedOnline;
-      if (!canFeed && feedRollers) feedRollers = false;
+      if (!canFeed) {
+        if (feedRollers) feedRollers = false;
+        feedHoldPointers.clear();
+        for (const k of feedKeys) keys.delete(k);
+      }
 
       let badgeText = "Idle";
       let badgeLevel = "idle";
@@ -1934,7 +1938,7 @@ function initPanel(
       try {
         button.setPointerCapture(event.pointerId);
       } catch {
-        // Ignore capture rejection
+        return; // Do not arm dead-man hold if pointer capture was rejected
       }
       feedHoldPointers.set(event.pointerId, mode);
       tick();
@@ -1946,6 +1950,11 @@ function initPanel(
     button.addEventListener("pointercancel", endFeedPointer);
     button.addEventListener("lostpointercapture", endFeedPointer);
   }
+  const endWindowFeedPointer = (event: PointerEvent) => {
+    if (feedHoldPointers.delete(event.pointerId)) tick();
+  };
+  window.addEventListener("pointerup", endWindowFeedPointer);
+  window.addEventListener("pointercancel", endWindowFeedPointer);
 
   keyboard.addEventListener("click", () => {
     root.focus({ preventScroll: true });
@@ -1999,13 +2008,17 @@ function initPanel(
   });
 
   root.addEventListener("keyup", (event) => {
+    // Always remove an already-held key even if focus moved to an editable control.
+    if (keys.delete(event.code)) {
+      tick();
+      return;
+    }
     if ((!moveKeys.has(event.code) && !feedKeys.has(event.code) && event.code !== "Space") || typing(event.target)) {
       return;
     }
     event.preventDefault();
     event.stopPropagation();
     if (event.code === "Space") release(true);
-    else keys.delete(event.code);
     tick();
   });
 

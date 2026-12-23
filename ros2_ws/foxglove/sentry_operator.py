@@ -179,6 +179,7 @@ class Operator(Node):
         self.feed_step_armed_at = 0.0
         self.feed_step_hold_until = 0.0
         self.feed_unjam_clear_until = 0.0
+        self.feed_clear_fault_armed = True
         self.feed_was_armed = False
         self.feed_zero_frames = 0
         self.manual_override_active = False
@@ -256,6 +257,7 @@ class Operator(Node):
         self.create_subscription(String, '/sentry/health', self.observe_health, 5)
         self.create_subscription(String, '/hik_camera/status', self.observe_camera_status, latched_qos)
         self.create_subscription(Log, '/rosout', self.observe_rosout, 100)
+        self.create_subscription(Bool, '/emergency_stop', self.observe_estop, latched_qos)
         self.create_subscription(Bool, '/emergency_stop', self.observe_estop, 10)
         self.create_subscription(Bool, '/sentry/head_yaw_online', self.observe_head_yaw_online, 10)
         self.create_subscription(Bool, '/sentry/head_yaw_left_limit', self.observe_head_yaw_left_limit, 10)
@@ -370,6 +372,12 @@ class Operator(Node):
             self.external_estop = bool(msg.data)
             if self.external_estop:
                 self.spin_requires_release = True
+                self.feed_rollers = False
+                self.feed_mode = 'stop'
+                self.feed_pending_steps = 0
+                self.feed_step_armed_at = 0.0
+                self.feed_step_hold_until = 0.0
+                self.feed_clear_fault_armed = True
 
     def observe_head_yaw_online(self, msg):
         with self.lock:
@@ -685,25 +693,39 @@ class Operator(Node):
                 self.gimbal_pub.publish(Vector3())
                 self.gimbal_zero_frames -= 1
 
-        feed_requested = allow_motion and (self.feed_rollers or self.feed_mode == 'unjam')
+        health_fresh = (
+            isinstance(self.health, dict)
+            and self.health_at > 0.0
+            and (now - self.health_at) <= 1.0
+        )
+        mcu_health = ((self.health or {}).get('mcu') or {}) if health_fresh else {}
+        feed_state = mcu_health.get('feed_state') or {}
+        feed_requested = (
+            allow_motion
+            and health_fresh
+            and bool(feed_state)
+            and (self.feed_rollers or self.feed_mode == 'unjam')
+        )
         if feed_requested:
             rollers_on = bool(self.feed_rollers)
             roller_rpm = self.feed_roller_rpm if rollers_on else 0
-            mcu_health = (self.health or {}).get('mcu') or {}
-            feed_state = mcu_health.get('feed_state') or {}
             stalled = bool(feed_state.get('stalled', False))
             clear_fault = False
             if self.feed_mode == 'unjam':
                 self.feed_pending_steps = 0
                 self.feed_step_armed_at = 0.0
                 self.feed_step_hold_until = 0.0
-                if stalled:
-                    # Wait for MCU confirmation that hard-jam latch cleared before reversing.
+                if stalled and getattr(self, 'feed_clear_fault_armed', True):
+                    # One-shot clear_fault per Hold Unjam press; wait for MCU !stalled confirmation.
                     idx_mode, idx_rpm, clear_fault = 'stop', 0.0, True
+                elif stalled:
+                    idx_mode, idx_rpm, clear_fault = 'stop', 0.0, False
                 else:
+                    self.feed_clear_fault_armed = False
                     idx_mode, idx_rpm = 'speed', FEED_UNJAM_INDEXER_RPM
             else:
                 self.feed_unjam_clear_until = 0.0
+                self.feed_clear_fault_armed = True
                 if self.feed_mode == 'fire' and rollers_on:
                     self.feed_pending_steps = 0
                     self.feed_step_armed_at = 0.0
@@ -1266,11 +1288,14 @@ class Operator(Node):
             return
         if type(feed_rollers) is not bool:
             return
-        if type(feed_roller_rpm) not in (int, float) or int(feed_roller_rpm) not in FEED_ROLLER_RPMS:
-            feed_roller_rpm = FEED_DEFAULT_ROLLER_RPM
+        if (type(feed_roller_rpm) not in (int, float)
+                or not math.isfinite(feed_roller_rpm)
+                or feed_roller_rpm != int(feed_roller_rpm)
+                or int(feed_roller_rpm) not in FEED_ROLLER_RPMS):
+            return
         if feed_mode not in ('stop', 'fire', 'unjam'):
-            feed_mode = 'stop'
-        if feed_step is not None and type(feed_step) is not int:
+            return
+        if feed_step is not None and (type(feed_step) is not int or not (0 <= feed_step <= 1_000_000_000)):
             return
         now = time.monotonic()
         with self.lock:
@@ -1599,7 +1624,9 @@ class Operator(Node):
     def observe_health(self, msg):
         try:
             health = json.loads(msg.data)
-        except ValueError:
+        except (ValueError, TypeError):
+            return
+        if not isinstance(health, dict):
             return
         with self.lock:
             self.health, self.health_at = health, time.monotonic()

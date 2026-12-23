@@ -225,13 +225,14 @@ function pitchSummary(mcu: Health["mcu"]): Summary {
 
 function feedSummary(mcu: Health["mcu"]): Summary | undefined {
   if (!mcu) return undefined;
-  const parts = Object.entries(mcu.feed).filter(([, v]) => v !== null) as [string, boolean][];
-  if (parts.length === 0) return undefined;
-  const off = parts.filter(([, v]) => !v).map(([k]) => k.replace("_", " "));
-  if (off.length > 0) {
-    return { level: "offline", text: `${off.length} off`, detail: `Feed offline: ${off.join(", ")}.` };
-  }
   const fs = mcu.feedState;
+  const entries = Object.entries(mcu.feed) as [string, boolean | null][];
+  const expected = fs?.usbSupported ? entries : entries.filter(([, v]) => v !== null);
+  if (expected.length === 0) return undefined;
+  const off = expected.filter(([, v]) => v !== true).map(([k]) => k.replace("_", " "));
+  if (off.length > 0) {
+    return { level: "offline", text: `${off.length} off`, detail: `Feed offline or unregistered: ${off.join(", ")}.` };
+  }
   if (fs?.stalled) {
     return { level: "warning", text: "Stalled", detail: "Indexer hard-jam latched. Hold Unjam to clear." };
   }
@@ -249,7 +250,7 @@ function feedSummary(mcu: Health["mcu"]): Summary | undefined {
       detail: `Rollers active (${fs.rollerRpm} rpm), indexer ${fs.indexerOn ? fs.mode : "idle"}.`,
     };
   }
-  return { level: "ready", text: `${parts.length}/${parts.length}`, detail: "Indexer and feed rollers online." };
+  return { level: "ready", text: `${expected.length}/${expected.length}`, detail: "Indexer and feed rollers online." };
 }
 
 function canSummary(mcu: Health["mcu"]): Summary {

@@ -592,13 +592,17 @@ class BridgeTests(ClockedTest):
 
         node._serial.written.clear()
         receive_stop(node, bridge.Bool(data=True))
+        nav_frames = [f for f in node._serial.written if f[:2] == bridge.MAGIC]
+        vision_frames = [f for f in node._serial.written if f[:2] == b"SP"]
         written_by_type = {
             self.unpack_command(f)[2]: self.unpack_command(f)[4:]
-            for f in node._serial.written
+            for f in nav_frames
         }
         self.assertEqual(written_by_type.get(bridge.COMMAND_TYPE), (0, 0, 0, 0))
         self.assertEqual(written_by_type.get(bridge.GIMBAL_COMMAND_TYPE), (0, 0, 0, 0))
         self.assertEqual(written_by_type.get(bridge.FEED_COMMAND_TYPE), (0, 0, 0, 0))
+        self.assertTrue(any(f == bridge.RELEASE for f in vision_frames),
+                        "E-stop must unconditionally emit vision RELEASE")
 
         # Commands received during E-Stop must be ignored and never replayed after release.
         receive_twist(node, motion)
